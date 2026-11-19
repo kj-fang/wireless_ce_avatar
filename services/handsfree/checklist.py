@@ -237,6 +237,10 @@ def deterministic_fills(analysis, fills: dict) -> None:
         # for a reproduction time when the dump is there (Charles, 2026-10-14).
         mark("general_info", r"reproduction time|issue reproduction time",
              "not required — the crash dump carries the crash time")
+    exempt = str(getattr(analysis, "issue_time_exempt", "") or "")
+    if exempt:
+        mark("general_info", r"reproduction time|issue reproduction time",
+             f"not required — {exempt}")
     # issue_times may be the runner's last-resort fallback to the attachment
     # upload time — that is not a customer-stated reproduction time. Domain
     # "exact time" questions (e.g. WowLAN wake-trigger time) are a different

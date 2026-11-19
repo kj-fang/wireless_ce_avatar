@@ -850,6 +850,39 @@ def smoke_runner(tmp: Path) -> None:
               f"mode={analysis6.mode} times={analysis6.issue_times} "
               f"missing={analysis6.missing_info} stages={[s.name for s in analysis6.stages]}")
 
+        # Issue-time exemption list: HLK (01038105) and registry-value
+        # (01037537) issues continue without an issue time.
+        from .runner import _issue_time_exempt
+        exempt_runs = {}
+        for tag, extra in (("hlk", {"issue_domain": "HLK"}),
+                           ("registry", {"issue_domain": "Others", "clean_description":
+                                         "The registry value DmaRemappingCompatible is 1 instead of 2."})):
+            reply = json.loads(time_gap_reply)
+            reply.update({"issue_times": [], "missing_info": [
+                {"item": "issue_time", "reason": "no failure time stated"}]}, **extra)
+            fake_llm.chat_text = lambda messages, system_content=None, _r=json.dumps(reply): _r
+            exempt_runs[tag] = r.analyze_case("01234567")
+        from .checklist import _blank_fills as _bfx, deterministic_fills as _dfx
+        fills_x = _bfx("HLK")
+        _dfx(exempt_runs["hlk"], fills_x)
+        rep_time = next((e for e in fills_x["general_info"]
+                         if "reproduction time" in e["item"].lower()), {})
+        check("S9.x HLK / registry-value issues are exempt from the issue-time gate "
+              "(gap retracted, pipeline continues past pick_zip, General Info "
+              "reproduction time ticked 'not required'); others are not",
+              rep_time.get("provided") and "not required" in rep_time.get("value", "")
+              and all(a.mode != "request_info"
+                  and "pick_zip" in [s.name for s in a.stages]
+                  and a.issue_time_exempt
+                  and any(g.get("item") == "issue_time" and g.get("action") == "retracted"
+                          for g in a.time_decision.get("gaps", []))
+                  for a in exempt_runs.values())
+              and _issue_time_exempt("HLK").startswith("HLK")
+              and "registry" in _issue_time_exempt("Others", "", "HKLM\\SYSTEM\\... wrong value")
+              and _issue_time_exempt("Connectivity", "disconnects after resume") == "",
+              str({k: (a.mode, a.issue_time_exempt, [s.name for s in a.stages][-3:])
+                   for k, a in exempt_runs.items()}))
+
         # LLM outage (e.g. gateway 403): the reader raises -> reviewer-only
         # error, never a public request for the issue time.
         def _llm_down(messages, system_content=None):

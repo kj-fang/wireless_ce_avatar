@@ -138,6 +138,24 @@ _ENV_REPRO_KEY_RE = re.compile(r"(?i)steps to reproduce|repro")
 _ENV_BRIEF_KEY_RE = re.compile(
     r"(?i)platform|found in build|operating system|frequency|tested hardware|computer model")
 
+# Issue-time exemption list (Wi-Fi and BT): issues judged on a test verdict or
+# a static setting, not on a moment in a log, never wait for an issue time.
+# Debug-checklist domains (both checklists have an "HLK" tab):
+_ISSUE_TIME_EXEMPT_DOMAINS = {"HLK": "HLK test failure: the failing job's log is the evidence"}
+# Case-text patterns (subject / description) -> reason:
+_ISSUE_TIME_EXEMPT_TEXT = [
+    (re.compile(r"(?i)\bregistry\b|\bregedit\b|\breg(?:istry)?[ _-]?(?:value|key)\b|\bHKLM\\|\bHKEY_"),
+     "registry value issue: a static setting, not a moment in a log"),
+]
+
+
+def _issue_time_exempt(issue_domain: str, *texts: str) -> str:
+    """Reason this case needs no issue time, or "" when it does."""
+    if issue_domain in _ISSUE_TIME_EXEMPT_DOMAINS:
+        return _ISSUE_TIME_EXEMPT_DOMAINS[issue_domain]
+    blob = " ".join(str(t or "") for t in texts)
+    return next((reason for rx, reason in _ISSUE_TIME_EXEMPT_TEXT if rx.search(blob)), "")
+
 
 def _classify_wireless_domain(subcategory: str) -> str:
     """Return wifi/bt only when the IPS subcategory explicitly identifies it."""
@@ -451,6 +469,8 @@ class CaseAnalysis:
                                                        #   this case (later rounds skip it)
     bsod_case: bool = False                            # BSOD issue: the crash dump replaces
                                                        #   the issue time (no WRT pipeline)
+    issue_time_exempt: str = ""                        # why no issue time is needed (HLK,
+                                                       #   registry ...); "" = needed
     bsod: dict = field(default_factory=dict)           # dumps, dumps_path, email, submitted,
                                                        #   status/detail, skipped, previous
     # The driver the failure was seen on vs the latest released driver
@@ -1199,6 +1219,18 @@ class HandsfreeRunner:
                                   "BSOD case with dump upload(s) "
                                   f"{', '.join(str(i[0]) for i in dump_items)} — "
                                   "issue time not required, gap retracted")
+            if not analysis.bsod_case:
+                analysis.issue_time_exempt = _issue_time_exempt(
+                    analysis.issue_domain, analysis.subject, analysis.description,
+                    analysis.clean_description)
+                if (analysis.issue_time_exempt
+                        and any(m.get("item") == "issue_time" for m in missing)):
+                    missing = [m for m in missing if m.get("item") != "issue_time"]
+                    gaps.append({"item": "issue_time", "action": "retracted",
+                                 "reason": analysis.issue_time_exempt})
+                    self.progress("check_case_info",
+                                  f"issue time not required ({analysis.issue_time_exempt}) "
+                                  "— gap retracted")
             analysis.missing_info = missing
             td["gate"] = ("request_info" if any(m.get("item") == "issue_time" for m in missing)
                           and not analysis.bsod_case else "ok")

@@ -112,6 +112,8 @@ Your tasks:
     last-known-good one. Never invent one.
 Output ONLY a valid JSON object (no markdown, no code fences):
 {{
+  "request_type": "<'question' | 'debug' | 'mixed'>",
+  "customer_question": "<verbatim question, or '' for debug>",
   "clean_description": "<one-paragraph current issue statement>",
   "issue_times": ["<time exactly as written>", "..."],
   "issue_time_source": "<'description' or 'comment #N' that stated the time>",
@@ -139,6 +141,9 @@ Output ONLY a valid JSON object (no markdown, no code fences):
 
 === COMMENTS (chronological; #1 is oldest) ===
 {comments_block}
+
+=== REQUEST CLASSIFICATION SOURCE (authoritative input for task 9) ===
+{classification_source}
 
 === ATTACHMENTS (candidate log uploads) ===
 {attachments_block}

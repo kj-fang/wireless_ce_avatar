@@ -102,6 +102,11 @@ Your tasks:
     given). "Worked before" WITHOUT a version is not a version — return "".
     The version the failure was observed on (task 7) is never the
     last-known-good one. Never invent one.
+ 9. State whether the case is already RESOLVED: "resolved" ONLY when the
+    LATEST comments say the issue no longer reproduces / the fix or new
+    driver was verified as passing, or someone states the case can be
+    closed, and no open failure is still being reported; otherwise "open"
+    (a workaround, a fix still being tested, or silence is "open").
 
 Output ONLY a valid JSON object (no markdown, no code fences):
 {{
@@ -118,7 +123,8 @@ Output ONLY a valid JSON object (no markdown, no code fences):
   "action_owner": "<'intel' | 'customer' | 'unknown'>",
   "next_action": "<one sentence>",
   "driver_version": "<x.y.z.w the failure was observed on, or ''>",
-  "last_good_version": "<version the issue did NOT reproduce on, or ''>"
+  "last_good_version": "<version the issue did NOT reproduce on, or ''>",
+  "case_status": "<'open' | 'resolved'>"
 }}
 
 === SUBJECT ===
@@ -388,6 +394,8 @@ def read_case_history(llm, *, subject: str, description: str,
         # the last driver the issue did NOT reproduce on (x.y[.z[.w]]; a
         # statement without a version -> ""), never the failing one itself
         "last_good_version": _last_good_version(res),
+        "case_status": ("resolved" if str(res.get("case_status") or "").strip().lower()
+                        == "resolved" else "open"),
     }
 
 

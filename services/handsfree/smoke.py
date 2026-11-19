@@ -1071,6 +1071,27 @@ def smoke_runner(tmp: Path) -> None:
               and "Customer to upload the WRT log" in drafts[0]["draft_plain"]
               and drafts[0]["confidence"] is None,
               str([(d["mode"], d["draft_plain"][:80]) for d in drafts]))
+
+        # Thread says the issue is fixed (01034956): reviewer note only.
+        resolved_reply = json.loads(reader_reply)
+        resolved_reply.update({
+            "issue_times": [], "case_status": "resolved",
+            "next_action": "Intel to close the case: passing after the BT driver upgrade"})
+        fake_llm.chat_text = lambda messages, system_content=None: json.dumps(resolved_reply)
+        cis.CaseService.process_case = staticmethod(_fake_process)
+        store14r = HandsfreeStore(tmp / "handsfree_s14r")
+        orch._analyze_and_enqueue(store14r, "01234567")
+        drafts_r = [store14r.get(d["draft_id"])
+                    for d in store14r.list_drafts(include_closed=True)]
+        a14r = drafts_r[0]["analysis"] if drafts_r else {}
+        check("S14.r thread reports the case resolved -> 'resolved' note only, no "
+              "request_info for the missing issue time, stopped before pick_zip",
+              [d["mode"] for d in drafts_r] == ["resolved"]
+              and "pick_zip" not in [s["name"] for s in a14r.get("stages", [])]
+              and "reports this case as resolved" in drafts_r[0]["draft_plain"]
+              and "passing after the BT driver upgrade" in drafts_r[0]["draft_plain"],
+              str([(d["mode"], d["draft_plain"][:80]) for d in drafts_r]))
+        fake_llm.chat_text = lambda messages, system_content=None: json.dumps(waiting_reply)
         # Intel spoke but asked for nothing (internal status note only, as in
         # _fake_process): the reader's "customer owns" is not trusted.
         cis.CaseService.process_case = staticmethod(_fake_process)

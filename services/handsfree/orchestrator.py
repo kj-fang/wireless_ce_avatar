@@ -223,10 +223,10 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
     # primary draft already IS the first response (the request modes render
     # the same pre-filled checklist themselves), the case could not even be
     # fetched (mode "error": nothing to base a customer reply on), Intel is
-    # waiting on the customer (nothing to ask), or the overview was already
-    # sent in an earlier round.
+    # waiting on the customer (nothing to ask), the thread reports the case
+    # resolved, or the overview was already sent in an earlier round.
     if (analysis.mode not in ("request_logs", "request_info", "error",
-                              "waiting_customer")
+                              "waiting_customer", "resolved")
             and not analysis.first_response_done):
         from dataclasses import replace
         fr = replace(analysis, mode="first_response")

@@ -488,6 +488,19 @@ def compose_plain(analysis: CaseAnalysis) -> str:
         ]
         return "\n".join(parts).strip() + "\n"
 
+    if analysis.mode == "resolved":
+        # Private reviewer note only: the thread says the issue is fixed.
+        parts += [
+            f"Case {analysis.case_nbr}"
+            + (f" — {analysis.subject}" if analysis.subject else ""),
+            "The thread reports this case as resolved — no analysis run, no request sent.",
+            f"Next action: {analysis.next_action or '(not stated)'}",
+            "Please confirm and close the case, or re-open it if the issue still occurs.",
+            "",
+            _FOOTER,
+        ]
+        return "\n".join(parts).strip() + "\n"
+
     # Time-coverage warning first — the reviewer must see it before the
     # findings, because findings from a log that does not cover the reported
     # issue time may describe a DIFFERENT occurrence.

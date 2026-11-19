@@ -231,7 +231,8 @@ def _checklist_body(analysis: CaseAnalysis) -> list[str]:
     from .checklist import FALLBACK_DOMAIN, render_checklist_body
     domain = getattr(analysis, "issue_domain", "") or FALLBACK_DOMAIN
     return render_checklist_body(domain, _checklist_fills(analysis),
-                                 getattr(analysis, "issue_subcategory", ""))
+                                 getattr(analysis, "issue_subcategory", ""),
+                                 getattr(analysis, "wifi_or_bt", ""))
 
 
 def _info_ask_bullets(analysis: CaseAnalysis, numbered: bool = False) -> list[str]:

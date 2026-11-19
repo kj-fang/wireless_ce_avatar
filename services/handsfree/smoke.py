@@ -2599,6 +2599,84 @@ def smoke_checklist() -> None:
           , seen.get("prompt", "")[:400])
 
 
+def smoke_checklist_bt() -> None:
+    print("[S12.bt] Bluetooth debug checklist selected by wifi_or_bt")
+    import types
+    from .runner import CaseAnalysis, _resolve_issue_domain
+    from .checklist import (FALLBACK_DOMAIN, _blank_fills, build_fills,
+                            load_checklist, resolve_domain)
+    from .composer import compose
+
+    bt = load_checklist("bt")
+    check("S12.bt.a BT JSON: 7 domains + 12 general questions, Wi-Fi file untouched",
+          list(bt["domains"]) == ["Audio", "HLK", "Connection", "BSOD", "Coex",
+                                  "PLDR", "Others"]
+          and len(bt["general_info"]) == 12 and bt["revision"] == "Rev0_2"
+          and len(load_checklist()["domains"]) == 14
+          and len(load_checklist("wifi")["domains"]) == 14,
+          f"bt={list(bt['domains'])} rev={bt['revision']}")
+    check("S12.bt.b BT wording resolves to BT tabs; Wi-Fi tabs never leak in",
+          resolve_domain("Bluetooth Audio", "bt") == "Audio"
+          and resolve_domain("A2DP stutter", "bt") == "Audio"
+          and resolve_domain("pairing failure", "bt") == "Connection"
+          and resolve_domain("BT/Wi-Fi coex", "bt") == "Coex"
+          and resolve_domain("Yellow Bang", "bt") == FALLBACK_DOMAIN
+          and resolve_domain("weird thing", "bt") == FALLBACK_DOMAIN
+          and _resolve_issue_domain("", "Bluetooth Audio", "", "bt") == "Audio"
+          and _resolve_issue_domain("", "Bluetooth Audio", "") != "Audio")
+    f = _blank_fills("Audio", "No sound", "bt")
+    check("S12.bt.c BT fills: BT general info + the sub-category's BT logs",
+          len(f["general_info"]) == 12
+          and [e["item"] for e in f["required_log"]][:2]
+          == ["WRT log (Preset = Hamal)", "Audio log (captured by SSTDebugStudio)"],
+          str([e["item"] for e in f["required_log"]]))
+
+    seen = {}
+
+    def _capture(messages, system_content=None):
+        seen["prompt"] = messages[0]["content"]
+        return '{"fills": {}}'
+    a = CaseAnalysis(case_nbr="7", mode="first_response", ok=True, wifi_or_bt="bt",
+                     subject="LE Audio headset no sound", issue_domain="Audio",
+                     description="No sound from the headset after pairing.")
+    a.checklist_fills = build_fills(a, llm=types.SimpleNamespace(chat=_capture))
+    plain = compose(a)["plain"]
+    check("S12.bt.d BT first response renders the BT checklist",
+          "treating this as a Audio issue" in plain
+          and "=== Required Log (Audio — No sound) ===" in plain
+          and "WRT log (Preset = Hamal)" in plain
+          and "WPP driver log" not in plain
+          and "Intel Bluetooth support case" in seen.get("prompt", ""),
+          plain[plain.find("=== Required Log"):][:300])
+
+    from configs.global_configs import app_config
+    from .runner import HandsfreeRunner
+    saved = {k: getattr(app_config, k, None)
+             for k in ("log_chatbot_agent", "bt_chatbot_agent", "llm_helper")}
+    try:
+        wifi_ace, bt_ace = types.SimpleNamespace(playbooks_dir="wifi"), \
+            types.SimpleNamespace(playbooks_dir="bt")
+        app_config.log_chatbot_agent = types.SimpleNamespace(
+            skills={"wifi_skill": object()}, ace_runner=wifi_ace)
+        app_config.bt_chatbot_agent = types.SimpleNamespace(
+            skills={"bt_skill": object()}, ace_runner=bt_ace)
+        app_config.llm_helper = types.SimpleNamespace(client=object(), model="m", skills={})
+        r = HandsfreeRunner()
+        bt_agent, wifi_agent = r._build_agent("bt"), r._build_agent("wifi")
+        app_config.bt_chatbot_agent = None
+        fallback = r._build_agent("bt")
+        check("S12.bt.e BT agent borrows the BT base agent's skills + ACE runner "
+              "(Wi-Fi base only when no BT agent was loaded)",
+              type(bt_agent).__name__ == "BtLogAgentSystem"
+              and list(bt_agent.skills) == ["bt_skill"] and bt_agent.ace_runner is bt_ace
+              and list(wifi_agent.skills) == ["wifi_skill"] and wifi_agent.ace_runner is wifi_ace
+              and list(fallback.skills) == ["wifi_skill"],
+              f"bt={list(bt_agent.skills)} wifi={list(wifi_agent.skills)}")
+    finally:
+        for k, v in saved.items():
+            setattr(app_config, k, v)
+
+
 # ---------------------------------------------------------------- S15
 def _mini_xlsx(path: Path, sheets: list) -> None:
     """Minimal workbook from [(sheet_name, [{col: text}, ...])]. Cells
@@ -5942,6 +6020,7 @@ def run_smoke() -> int:
         smoke_yb_etl_pick()
         smoke_env_detail()
         smoke_checklist()
+        smoke_checklist_bt()
         smoke_checklist_convert(tmp)
         smoke_auto_scan(tmp)
         smoke_comment_images(tmp)

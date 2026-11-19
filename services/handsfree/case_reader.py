@@ -309,14 +309,14 @@ def _format_attachments(attachment_list: Any) -> str:
 
 def read_case_history(llm, *, subject: str, description: str,
                       comments: Any, attachment_list: Any,
-                      env_detail: Any = None) -> Optional[dict]:
+                      env_detail: Any = None, radio: str = "wifi") -> Optional[dict]:
     """One LLM call. Returns the parsed reader dict, or None on any failure
     (callers fall back to description-only organize_issue_context)."""
     from services.ace.roles import _extract_json
 
     from .checklist import load_checklist, resolve_domain
 
-    checklist = load_checklist()
+    checklist = load_checklist(radio)
     domains_block = "\n".join(
         f"    - {name}" + (f": {d.get('description', '')}" if d.get("description") else "")
         for name, d in checklist["domains"].items())
@@ -380,7 +380,7 @@ def read_case_history(llm, *, subject: str, description: str,
         "attachment_reason": str(res.get("attachment_reason") or ""),
         "reasoning": str(res.get("reasoning") or ""),
         "missing_info": missing,
-        "issue_domain": resolve_domain(res.get("issue_domain")),
+        "issue_domain": resolve_domain(res.get("issue_domain"), radio),
         "issue_subcategory": str(res.get("issue_subcategory") or "").strip(),
         # the driver the failure was seen on, x.y.z.w only ("latest" -> "")
         "driver_version": (lambda m: m.group(0) if m else "")(

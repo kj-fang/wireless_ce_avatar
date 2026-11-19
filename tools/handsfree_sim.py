@@ -22,6 +22,13 @@ Run with the app's Python environment (the intel_ava venv), from repo root:
     # include the full draft texts in the output
     python tools/handsfree_sim.py 01031455 --show-drafts
 
+    # cases from a file (comma / whitespace / newline separated, '#' comments,
+    # cases under a '[skip]' line ignored until a '[run]' line)
+    python tools/handsfree_sim.py --cases-file bt_cases.txt
+
+    # no-LLM look at each case: subcategory, radio, attached archives
+    python tools/handsfree_sim.py --cases-file bt_cases.txt --probe
+
 Requirements: corporate network (Snowflake + key share + Salesforce SSO
 reachable); each case run spends real LLM tokens (triage + reader + agent +
 checklist fill, plus Echo KB when asserts are found).
@@ -137,10 +144,53 @@ def run_case(store, case_nbr: str, show_drafts: bool) -> dict:
     }
 
 
+def read_cases_file(path: str) -> list[str]:
+    """Case numbers from a text file: comma / whitespace / newline separated,
+    '#' starts a comment, and everything under a '[skip]' line is ignored
+    until a '[run]' line."""
+    import re
+    out: list[str] = []
+    skipping = False
+    for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line.lower() in ("[skip]", "[run]"):
+            skipping = line.lower() == "[skip]"
+            continue
+        if not skipping:
+            out += [c for c in re.split(r"[\s,;]+", line) if c]
+    return list(dict.fromkeys(out))
+
+
+def probe_case(case_nbr: str) -> dict:
+    """Case facts the runner gates on, without any LLM call or attachment download."""
+    from models.models import CaseContext
+    from services.case_info_service import CaseService
+    from services.handsfree.runner import _ARCHIVE_EXTS, _case_radio
+    try:
+        ctx = CaseService.process_case(CaseContext(case_nbr=case_nbr))
+    except Exception as e:
+        return {"case": case_nbr, "error": f"{type(e).__name__}: {e}"[:120]}
+    atts = [str(it[0]) for it in (ctx.attachment_list or []) if it]
+    return {
+        "case": case_nbr,
+        "error": ctx.error_message or "",
+        "subcategory": str(ctx.subcategory or ""),
+        "radio": _case_radio(str(ctx.subcategory or ""), "ips", ctx.wifi_or_bt) or "UNSUPPORTED",
+        "archives": [a for a in atts if a.lower().endswith(_ARCHIVE_EXTS)],
+        "other_files": len([a for a in atts if not a.lower().endswith(_ARCHIVE_EXTS)]),
+        "subject": str(ctx.subject or "")[:70],
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases", nargs="*", help="IPS case numbers to run")
+    ap.add_argument("--cases-file", metavar="PATH",
+                    help="read case numbers from a file (in addition to the arguments)")
+    ap.add_argument("--probe", action="store_true",
+                    help="only fetch each case (no LLM, no attachment download) and "
+                         "print what the runner gates on")
     ap.add_argument("--list", metavar="LIST_VIEW",
                     help="enumerate a Salesforce Case list view by developer name")
     ap.add_argument("--run-all", action="store_true",
@@ -148,12 +198,27 @@ def main() -> int:
     ap.add_argument("--show-drafts", action="store_true",
                     help="print the queued draft texts for each case")
     args = ap.parse_args()
+    if args.cases_file:
+        args.cases = list(dict.fromkeys(list(args.cases) + read_cases_file(args.cases_file)))
     if not args.cases and not args.list:
-        ap.error("give case numbers, or --list <list view name>")
+        ap.error("give case numbers, --cases-file, or --list <list view name>")
 
     app_config = _boot()
 
     cases = list(args.cases)
+    if args.probe:
+        print(f"\n=== PROBE ({len(cases)} case(s), no LLM) ===")
+        for nbr in cases:
+            p = probe_case(nbr)
+            if p.get("error") and "radio" not in p:
+                print(f"  {nbr}  ERROR {p['error']}")
+                continue
+            print(f"  {nbr}  radio={p['radio']:11s} subcat={p['subcategory'][:28]:28s} "
+                  f"archives={len(p['archives'])} other_files={p['other_files']}  "
+                  f"{p['subject']}" + (f"  [{p['error']}]" if p["error"] else ""))
+            for a in p["archives"]:
+                print(f"        - {a}")
+        return 0
     if args.list:
         rows = list_view_cases(args.list)
         print(f"\n=== list view '{args.list}': {len(rows)} case(s) ===")

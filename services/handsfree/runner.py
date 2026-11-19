@@ -972,7 +972,7 @@ class HandsfreeRunner:
             prompt_path = CaseService.load_case_summary_prompt(
                 analysis.wifi_or_bt or str(case_ctx.wifi_or_bt or "bt"))
             ctx_dict = case_ctx.to_dict()
-            triage = llm.analyze_desc(prompt_path, ctx_dict)
+            triage = llm.analyze_desc(prompt_path, ctx_dict, radio=analysis.wifi_or_bt)
             if isinstance(triage, dict):
                 analysis.triage = triage
                 analysis.classification = triage.get("Classification") or {}

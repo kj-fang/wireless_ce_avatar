@@ -423,6 +423,23 @@ class TokenPool:
 access_token = None
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+
+def _bt_issue_categories() -> tuple:
+    """(category names, prompt guide) for Bluetooth cases: the domains of the BT
+    debug checklist, so triage and the first-response checklist share one taxonomy."""
+    from services.handsfree.checklist import load_checklist
+    domains = load_checklist("bt")["domains"]
+    lines = "\n".join(f'            - "{name}": {d.get("description", "")}'
+                      for name, d in domains.items())
+    guide = f"""
+            This is a Bluetooth case. Categories and their indicators:
+{lines}
+
+            Choose the category that best matches the PRIMARY issue described in the content. If multiple categories could apply, select the one that represents the main problem. Use "Others" when nothing fits.
+
+            """
+    return list(domains), guide
+
 class LLM_helper:
     def __init__(self):
         self.proxies = {
@@ -552,11 +569,16 @@ class LLM_helper:
             self.skills = get_builtin_skills()
     
     
-    def classify_issue(self, case_context: dict, usage_accumulator: dict = None):
+    def classify_issue(self, case_context: dict, usage_accumulator: dict = None,
+                       radio: str = "wifi"):
         classify_prompt = "Analyze the content and classify into the most appropriate category based on the primary issue described:"
+        categories = self.issue_categories
+        if str(radio or "").strip().lower() == "bt":
+            categories, bt_guide = _bt_issue_categories()
+            classify_prompt += bt_guide
         # debug only:shared folder failed
         # if self.classifitation_path is not None:
-        if 1==0:
+        elif 1==0:
             classification_info = helpers.load_module(self.classifitation_path,"classify_prompt_module" )
             self.issue_categories = classification_info.issue_categories
             classify_prompt += classification_info.CLASSIFY_PROMPT
@@ -593,7 +615,7 @@ class LLM_helper:
                     "properties": {
                         "issue_type": {
                             "type": "string",
-                            "enum": self.issue_categories,
+                            "enum": categories,
                             "description": "Issue classification category"
                         },
                         "confidence": {
@@ -653,7 +675,8 @@ class LLM_helper:
                 "keywords_found": []
             }
 
-    def analyze_desc(self, prompt_path, case_context: dict, return_usage: bool = False):
+    def analyze_desc(self, prompt_path, case_context: dict, return_usage: bool = False,
+                     radio: str = "wifi"):
         
         prompt = helpers.load_module(prompt_path,"analyze_prompt_module" )
         
@@ -666,7 +689,8 @@ class LLM_helper:
         print("client:", self.client)
 
         operation_usage = self.empty_usage()
-        classification_result = self.classify_issue(case_context, usage_accumulator=operation_usage)
+        classification_result = self.classify_issue(case_context, usage_accumulator=operation_usage,
+                                                    radio=radio)
         print("classification_result", classification_result)
         try:
             response = self.client.chat.completions.create(

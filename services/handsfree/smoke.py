@@ -436,7 +436,7 @@ def smoke_runner(tmp: Path) -> None:
                                       description="Wi-Fi connect/disconnect analysis",
                                       keywords=["DEAUTH"], tat_path=None,
                                       expert_rules="Check deauth before blaming driver.")},
-        analyze_desc=lambda prompt_path, ctx: {
+        analyze_desc=lambda prompt_path, ctx, **kw: {
             "Issue summary": {"Symptom": ["disconnects after association"]},
             "Next action": {"Recommendation": ["n/a"]},
             "Classification": {"issue_type": "Connectivity", "confidence": 0.9},
@@ -2749,6 +2749,31 @@ def smoke_checklist_bt() -> None:
     finally:
         for k, v in saved.items():
             setattr(app_config, k, v)
+
+    # Triage classification: a BT case picks from the BT checklist domains.
+    from services.llm_service import LLM_helper
+    sent = []
+
+    def _create(**kw):
+        sent.append(kw)
+        call = types.SimpleNamespace(function=types.SimpleNamespace(
+            arguments='{"issue_type": "Audio", "confidence": 0.9}'))
+        return types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(
+            message=types.SimpleNamespace(tool_calls=[call], content=None))])
+    helper = LLM_helper()
+    helper.model = "fake"
+    helper.client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_create)))
+    bt_res = helper.classify_issue({"subject": "LE Audio no sound"}, radio="bt")
+    helper.classify_issue({"subject": "disconnects"})
+    enum_of = lambda kw: kw["tools"][0]["function"]["parameters"]["properties"]["issue_type"]["enum"]
+    check("S12.bt.f triage classification: BT cases choose from the BT checklist domains, "
+          "Wi-Fi cases keep the Wi-Fi category list",
+          enum_of(sent[0]) == list(bt["domains"])
+          and "This is a Bluetooth case" in sent[0]["messages"][0]["content"]
+          and bt_res.get("issue_type") == "Audio"
+          and "PPAG" in enum_of(sent[1]) and "Audio" not in enum_of(sent[1]),
+          f"bt_enum={enum_of(sent[0])} wifi_enum={enum_of(sent[1])}")
 
 
 # ---------------------------------------------------------------- S15

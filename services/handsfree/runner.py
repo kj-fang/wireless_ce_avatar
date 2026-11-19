@@ -957,6 +957,9 @@ class HandsfreeRunner:
                 analysis.triage = triage
                 analysis.classification = triage.get("Classification") or {}
                 analysis.issue_type = analysis.classification.get("issue_type", "") or ""
+            if not analysis.triage:
+                # analyze_desc swallows LLM errors ({} / raw text): surface it in the stage table.
+                raise RuntimeError("LLM gave no usable triage answer (see the log for the API error)")
 
         # Provisional checklist domain before any early exit (the reader can
         # upgrade it later): IPS subcategory is customer-selected and often
@@ -1052,6 +1055,22 @@ class HandsfreeRunner:
                         "read_case_history",
                         f"next action [{analysis.action_owner or 'owner unknown'}]: "
                         f"{analysis.next_action}")
+            else:
+                # read_case_history returns None on any LLM / JSON failure.
+                raise RuntimeError("LLM gave no usable case-reader answer "
+                                   "(see the log for the API error)")
+
+        # No reader answer = no issue time, so every later gate would turn the
+        # LLM outage (401/403/429/timeout) into a public "please send the issue
+        # time" reply. Stop as "error": reviewer-only note, case retried next round.
+        if not analysis.case_reader:
+            analysis.mode = "error"
+            analysis.ok = False
+            analysis.error = ("LLM unavailable: the case reader returned no answer"
+                              + ("" if analysis.triage else " and triage failed too")
+                              + " — no customer draft; the case is retried next round")
+            self.progress("read_case_history", analysis.error)
+            return analysis
 
         # Upgrade the provisional domain with the reader's informed pick
         # (a reader "Others" never shadows a specific subcategory domain).

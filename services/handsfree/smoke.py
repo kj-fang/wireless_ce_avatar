@@ -850,6 +850,26 @@ def smoke_runner(tmp: Path) -> None:
               f"mode={analysis6.mode} times={analysis6.issue_times} "
               f"missing={analysis6.missing_info} stages={[s.name for s in analysis6.stages]}")
 
+        # LLM outage (e.g. gateway 403): the reader raises -> reviewer-only
+        # error, never a public request for the issue time.
+        def _llm_down(messages, system_content=None):
+            raise RuntimeError("Error code: 403 - Permission denied")
+        fake_llm.chat_text = _llm_down
+        analysis_down = r.analyze_case("01234567")
+        d_down = compose(analysis_down)
+        stages_down = [s.name for s in analysis_down.stages]
+        check("S9.llm LLM outage -> error (retried next round), no customer draft, "
+              "stops before the info gate",
+              analysis_down.mode == "error"
+              and "LLM unavailable" in analysis_down.error
+              and any(s.name == "read_case_history" and not s.ok and "case-reader" in s.detail
+                      for s in analysis_down.stages)
+              and all(s.ok for s in analysis_down.stages if s.name == "triage")
+              and "check_case_info" not in stages_down and "pick_zip" not in stages_down
+              and CHECKLIST_TAG not in d_down["plain"]
+              and "exact date and time" not in d_down["plain"],
+              f"mode={analysis_down.mode} err={analysis_down.error} stages={stages_down}")
+
         # Precise time, but the only log covers another window (fixture log
         # is 06/20 10:16-10:44): public request for a matching log, no agent.
         wrong_time_reply = json.loads(reader_reply)

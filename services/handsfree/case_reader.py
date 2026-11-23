@@ -372,6 +372,7 @@ def _with_pictures(prompt: str, by_mark: dict, model: str, use: Optional[dict] =
 
 
 _CUSTOMER_AUTHOR_PREFIXES = ("partner", "customer")
+_INTEL_TEST_AUTHOR_PREFIXES = ("agent", "fae")
 
 
 def _timestamp_key(raw: Any) -> str:

@@ -264,7 +264,8 @@ def smoke_request_classifier() -> None:
         "next_action": "classify only",
     }
 
-    def classify(request_type, question="", *, description="x", comments=None):
+    def classify(request_type, question="", *, description="x", comments=None,
+                 include_intel_comments=False):
         captured = []
         payload = {**base, "request_type": request_type,
                    "customer_question": question}
@@ -273,7 +274,8 @@ def smoke_request_classifier() -> None:
                                       or json.dumps(payload)))
         result = read_case_history(
             fake, subject="classification POC", description=description,
-            comments=comments or [], attachment_list=[])
+            comments=comments or [], attachment_list=[],
+            include_intel_comments=include_intel_comments)
         return result, captured[0]
 
     result, prompt = classify("question", "Does this module support MLO?",
@@ -309,6 +311,19 @@ def smoke_request_classifier() -> None:
           str(fallback.get("request_source")))
     check("S2P.f prompt documents all three request types",
           all(value in READER_PROMPT for value in ("question", "debug", "mixed")))
+
+    test_comments = [["1", "Customer", "Original customer question"],
+                     ["2", "Agent", "Intel test comment"]]
+    customer_source, _ = classify("question", comments=test_comments)
+    intel_source, _ = classify("question", comments=test_comments,
+                               include_intel_comments=True)
+    check("S2P.g Intel comments require explicit POC opt-in",
+          customer_source["request_source"]["author"] == "Customer"
+          and customer_source["request_source"]["text"] == "Original customer question"
+          and intel_source["request_source"]["author"] == "Agent"
+          and intel_source["request_source"]["text"] == "Intel test comment",
+          f"customer={customer_source.get('request_source')} "
+          f"intel={intel_source.get('request_source')}")
 
 
 # ---------------------------------------------------------------- S2

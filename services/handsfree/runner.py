@@ -157,6 +157,20 @@ def _issue_time_exempt(issue_domain: str, *texts: str) -> str:
     return next((reason for rx, reason in _ISSUE_TIME_EXEMPT_TEXT if rx.search(blob)), "")
 
 
+# Case-text keywords that suggest a Wi-Fi / Bluetooth issue (used only to hint
+# that an unsupported IPS subcategory may be misfiled; never to analyze).
+_WIRELESS_TEXT_HINTS = (
+    ("Bluetooth", re.compile(r"(?i)bluetooth|\bbt\b|\ba2dp\b|\bhfp\b|le audio|ibtpci|ibtusb")),
+    ("Wi-Fi", re.compile(r"(?i)wi-?fi|\bwlan\b|802\.11|netwaw|netwtw")),
+)
+
+
+def _looks_wireless(*texts: str) -> str:
+    """'Bluetooth', 'Wi-Fi', 'Bluetooth / Wi-Fi' or '' from the case text."""
+    blob = " ".join(str(t or "") for t in texts)
+    return " / ".join(label for label, rx in _WIRELESS_TEXT_HINTS if rx.search(blob))
+
+
 def _classify_wireless_domain(subcategory: str) -> str:
     """Return wifi/bt only when the IPS subcategory explicitly identifies it."""
     value = str(subcategory or "").strip().lower()
@@ -471,6 +485,8 @@ class CaseAnalysis:
                                                        #   the issue time (no WRT pipeline)
     issue_time_exempt: str = ""                        # why no issue time is needed (HLK,
                                                        #   registry ...); "" = needed
+    subcategory_hint: str = ""                         # unsupported subcategory but the text
+                                                       #   looks Wi-Fi/BT: ask to correct it
     bsod: dict = field(default_factory=dict)           # dumps, dumps_path, email, submitted,
                                                        #   status/detail, skipped, previous
     # The driver the failure was seen on vs the latest released driver
@@ -939,6 +955,14 @@ class HandsfreeRunner:
             analysis.mode = "unsupported"
             analysis.error = (f"unsupported IPS subcategory: "
                               f"{analysis.subcategory or '(empty)'}")
+            # Misfiled wireless case (e.g. 00983386: a Bluetooth issue filed as
+            # "Ethernet/Wired LAN"): say so in the skip reason the reviewer sees.
+            looks = _looks_wireless(analysis.subject, analysis.description)
+            if looks:
+                analysis.subcategory_hint = (
+                    f"the case reads like a {looks} issue — if so, please correct "
+                    "the IPS subcategory (Wi-Fi or Bluetooth) so Beacon can analyze it")
+                analysis.error += f" — {analysis.subcategory_hint}"
             self.progress("fetch_case", analysis.error)
             return analysis
 

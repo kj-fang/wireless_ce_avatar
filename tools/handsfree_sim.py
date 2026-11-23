@@ -109,6 +109,14 @@ def run_case(store, case_nbr: str, show_drafts: bool) -> dict:
         return {"case": case_nbr, "mode": "CRASH", "domain": str(e)[:80],
                 "mins": round((time.time() - t0) / 60, 1)}
 
+    if rec is None:
+        # Skipped (unsupported subcategory): no draft, only the skip row.
+        skipped = store.get(f"{case_nbr}__skipped") or {}
+        print(f"\n--- skipped: {skipped.get('skip_reason', '(no reason recorded)')}")
+        return {"case": case_nbr, "mode": "skipped", "domain": "",
+                "missing": skipped.get("skip_reason", "")[:120],
+                "mins": round((time.time() - t0) / 60, 1)}
+
     a = rec.get("analysis") or {}
     print("\n--- stage results ---")
     for st in a.get("stages") or []:

@@ -1,6 +1,6 @@
 {
-  "revision": "Rev0_2",
-  "generated_from": "Intel_Windows_Bluetooth_SW_Issue_Debugging_Checklist_Rev0p2.xlsx",
+  "revision": "Rev0_3",
+  "generated_from": "Intel_Windows_Bluetooth_SW_Issue_Debugging_Checklist_Rev0p3.xlsx",
   "general_info": [
     {
       "item": "Is this a regression issue? If this issue did not happen previously, please specify the delta between passing and failing BKC. Also, check if the failure is observed by trying the passing driver in the same test environment.",
@@ -418,7 +418,68 @@
         "PLDR is not functional": "Core Reset is not working as expected",
         "PLDR is not functional (Product Reset is not working as expected)": "Product Reset is not working as expected"
       },
-      "description": "PLDR (Product Level Device Reset) related issue, e.g. core or product reset not working as expected, BT disappears / yellow bang after reset"
+      "description": "PLDR (Product Level Device Reset) related issue, e.g. core or product reset not working as expected, BT disappears / yellow bang after running PLDR test on WRT."
+    },
+    "Yellow Bang": {
+      "required_log": [
+        {
+          "item": "WRT Log, including",
+          "example": ""
+        },
+        {
+          "item": "1) WPP driver log",
+          "example": "Example: Y (included) /N (not included)"
+        },
+        {
+          "item": "2) FW usniffer",
+          "example": "Example: Y/N"
+        },
+        {
+          "item": "3) Windows event logs",
+          "example": "Example: Y/N"
+        },
+        {
+          "item": "4 ) WRT PLDR validator test results - DDD driver required",
+          "example": "Example: PASS/FAIL"
+        },
+        {
+          "item": "Note: If WRT creates multiple folders during issue reproduction, provide logs in all folders",
+          "example": ""
+        }
+      ],
+      "required_info": [
+        {
+          "item": "Yellow bang reason (in device manager)",
+          "example": "Example: code 10"
+        }
+      ],
+      "initial_triage": [
+        {
+          "item": "Check to see if the issue follows a specific NIC or platform by swapping the NIC module",
+          "example": "Check to see if the issue is a single-unit case"
+        },
+        {
+          "item": "Is it possible to recover from the issue? How?",
+          "example": "Example: warm boot, disable/enable driver, etc."
+        },
+        {
+          "item": "Is there an older driver version that this issue cannot be replicated with?",
+          "example": "Check to see if the issue did not happen in the past"
+        },
+        {
+          "item": "Was the HW design reviewed by Intel?",
+          "example": "Example: Y/N"
+        },
+        {
+          "item": "Check to see if the H/W functions properly",
+          "example": "Reference 738469_Intel_Wireless_Hardware_Issue_Working_List_Rev1_0.xlsx"
+        },
+        {
+          "item": "Ensure the BIOS includes a correct PLDR implementation covering core and product resets",
+          "example": "Reference 559910_Intel_Connectivity_Platforms_BIOS_Guidelines_Rev10p0"
+        }
+      ],
+      "description": "Yellow bang observed in device manager."
     },
     "Others": {
       "required_log": [

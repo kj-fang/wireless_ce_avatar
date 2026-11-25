@@ -2714,10 +2714,10 @@ def smoke_checklist_bt() -> None:
     from .composer import compose
 
     bt = load_checklist("bt")
-    check("S12.bt.a BT JSON: 7 domains + 12 general questions, Wi-Fi file untouched",
+    check("S12.bt.a BT JSON: 8 domains + 12 general questions, Wi-Fi file untouched",
           list(bt["domains"]) == ["Audio", "HLK", "Connection", "BSOD", "Coex",
-                                  "PLDR", "Others"]
-          and len(bt["general_info"]) == 12 and bt["revision"] == "Rev0_2"
+                                  "PLDR", "Yellow Bang", "Others"]
+          and len(bt["general_info"]) == 12 and bt["revision"] == "Rev0_3"
           and len(load_checklist()["domains"]) == 14
           and len(load_checklist("wifi")["domains"]) == 14,
           f"bt={list(bt['domains'])} rev={bt['revision']}")
@@ -2726,7 +2726,9 @@ def smoke_checklist_bt() -> None:
           and resolve_domain("A2DP stutter", "bt") == "Audio"
           and resolve_domain("pairing failure", "bt") == "Connection"
           and resolve_domain("BT/Wi-Fi coex", "bt") == "Coex"
-          and resolve_domain("Yellow Bang", "bt") == FALLBACK_DOMAIN
+          and resolve_domain("Yellow Bang", "bt") == "Yellow Bang"
+          and resolve_domain("YB", "bt") == "Yellow Bang"
+          and resolve_domain("Connectivity", "bt") == "Connection"
           and resolve_domain("weird thing", "bt") == FALLBACK_DOMAIN
           and _resolve_issue_domain("", "Bluetooth Audio", "", "bt") == "Audio"
           and _resolve_issue_domain("", "Bluetooth Audio", "") != "Audio")

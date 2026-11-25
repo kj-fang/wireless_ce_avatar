@@ -1503,7 +1503,8 @@
         tr.innerHTML =
           `<td class="case-nbr">${caseLink(it.case_nbr, it.case_id)}</td>` +
           `<td>${esc(it.owner_name || '—')}</td>` +
-          `<td title="${esc(it.subject || '')}">${esc(it.skip_reason || 'skipped')}</td>` +
+          `<td title="${esc(it.subject || '')}">${esc((it.subject || '').slice(0, 70))}` +
+          `<div style="font-size: 12px; margin-top: 2px;">${esc(it.skip_reason || 'skipped')}</div></td>` +
           `<td><span class="pill">${esc(it.mode || '')}</span></td>` +
           `<td>—</td>` +
           `<td><span class="pill">skipped</span></td>` +

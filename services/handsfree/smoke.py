@@ -546,6 +546,43 @@ def smoke_runner(tmp: Path) -> None:
               f"mode={bt_nolog.mode} reason={bt_nolog.log_request_reason} "
               f"{bt_nolog_plain[:500]}")
 
+        # #6/#7: BT captures sit in <WRT folder>\BT\Host_Logs; the pick takes the
+        # capture stopped soonest after the issue time (10:17:30), and its HCI
+        # must cover that time, else the other captures are tried, then logs requested.
+        def _bt_cap(stamp, first, last):
+            etl = case_dir / f"DUT_{stamp}_656_9_6050_0x0_0x0_0x0" / "BT" / "Host_Logs" / "ibtpci-1.etl"
+            etl.parent.mkdir(parents=True, exist_ok=True)
+            etl.write_bytes(b"\x00fake")
+            Path(str(etl) + ".hci.txt").write_text(
+                f"[0]0004.03D4::06/20/2026-{first}.100 [ibtpci][x]start\n"
+                f"[0]0004.03D4::06/20/2026-{last}.200 [ibtpci][x]end\n", encoding="utf-8")
+            return str(etl)
+        cap_a = _bt_cap("20-06-2026_09-00-00", "08:55:00", "09:00:00")
+        cap_b = _bt_cap("20-06-2026_10-20-00", "10:15:00", "10:20:00")
+        cap_c = _bt_cap("20-06-2026_12-00-00", "11:55:00", "12:00:00")
+        adc.process_single_zip = lambda *a, **k: ([], [], [], [cap_a, cap_b, cap_c], [])
+        bt_pick = r.analyze_case("01234567")
+        check("S4.bt3 BT pick: capture stopped soonest after the issue time, HCI covers it "
+              "(folder stamp found two levels up)",
+              bt_pick.mode == "full" and bt_pick.etl_path == cap_b
+              and bt_pick.pick_decision.get("etl_rule") == "bt_closest_at_or_after_issue"
+              and not bt_pick.time_mismatch
+              and runner_mod._folder_timestamp(cap_b + ".hci.txt") is not None
+              and r._pick_bt_etl([cap_a, cap_c], "10:17:30")[0] == cap_c
+              and r._pick_bt_etl([cap_a, cap_c], "")[1] == "bt_newest",
+              f"mode={bt_pick.mode} etl={bt_pick.etl_path} "
+              f"rule={bt_pick.pick_decision.get('etl_rule')} tm={bt_pick.time_mismatch}")
+        # Only captures that stop before / long after 10:17:30: C is picked, A tried.
+        adc.process_single_zip = lambda *a, **k: ([], [], [], [cap_a, cap_c], [])
+        bt_miss = r.analyze_case("01234567")
+        check("S4.bt4 BT HCI not covering the issue time: other captures tried, then "
+              "request_logs (log_not_covering), no agent run",
+              bt_miss.mode == "request_logs"
+              and bt_miss.log_request_reason == "log_not_covering"
+              and bt_miss.time_mismatch.get("also_tried") == 1
+              and "agent_analysis" not in [s.name for s in bt_miss.stages],
+              f"mode={bt_miss.mode} reason={bt_miss.log_request_reason} tm={bt_miss.time_mismatch}")
+
         cis.CaseService.process_case = staticmethod(_fake_process)
         adc.process_single_zip = _fake_zip_proc
         # Same run with a snapshot collector (the page's live panel feed).

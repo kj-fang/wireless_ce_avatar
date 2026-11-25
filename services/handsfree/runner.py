@@ -234,7 +234,14 @@ def _folder_timestamp(etl_path: str):
     """Capture time from the WRT folder name of an ETL
     (..._27-05-2026_17-51-23_656_...) -> datetime, or None."""
     from datetime import datetime
-    m = _FOLDER_STAMP_RE.search(os.path.basename(os.path.dirname(str(etl_path))))
+    # BT ETLs sit two levels down: <WRT folder>\BT\Host_Logs\ibtpci-*.etl (01031119).
+    folder = os.path.dirname(str(etl_path))
+    m = None
+    for _ in range(3):
+        m = _FOLDER_STAMP_RE.search(os.path.basename(folder))
+        if m or os.path.dirname(folder) == folder:
+            break
+        folder = os.path.dirname(folder)
     if not m:
         return None
     d, mo, y, h, mi, s = (int(x) for x in m.groups())
@@ -1556,8 +1563,8 @@ class HandsfreeRunner:
                 list(wifi_files or []) + list(ddd_files or []) + list(bt_files or []),
                 analysis.issue_times[0] if analysis.issue_times else "")
             if analysis.wifi_or_bt == "bt":
-                etl_path = self._pick_bt_etl(bt_files)
-                pd["etl_rule"] = "bt_newest"
+                etl_path, pd["etl_rule"] = self._pick_bt_etl(
+                    bt_files, analysis.issue_times[0] if analysis.issue_times else "")
             else:
                 # YB / assert issues: the capture folder whose NAME carries a
                 # nonzero error code (e.g. ..._12_4222_0xa_0x0_0x1fffff) is the
@@ -1658,8 +1665,10 @@ class HandsfreeRunner:
         # e.g. case 01025350: issue stated at 17:14, capture covered
         # 17:39–17:44. The agent may still find an assert, but the reviewer
         # and customer must know when the WRT capture does not cover the issue.
-        # This policy relies on WRT .log ranges and must not inspect BT HCI logs.
-        if analysis.wifi_or_bt == "wifi":
+        # BT .hci.txt uses the same MM/DD/YYYY-HH:MM:SS clock as the WRT .log and
+        # is in the decode host's clock too (01031119: GMT-7 DUT, +15 h in the HCI).
+        if analysis.wifi_or_bt in ("wifi", "bt"):
+            bt = analysis.wifi_or_bt == "bt"
             try:
                 self._check_time_coverage(analysis)
             except Exception as e:
@@ -1668,17 +1677,25 @@ class HandsfreeRunner:
                          covered=not analysis.time_mismatch)
             also_tried = 0
             if analysis.time_mismatch:
-                for alt in self._alternate_etls(
-                        wifi_files, ddd_files, analysis.issue_times, {etl_path})[:2]:
-                    alt_log = alt + ".log"
+                alternates = (self._alternate_etls(bt_files, [], analysis.issue_times, {etl_path})
+                              if bt else
+                              self._alternate_etls(wifi_files, ddd_files,
+                                                   analysis.issue_times, {etl_path}))
+                for alt in alternates[:2]:
                     _set_capture(analysis, alt, role="alternate")
-                    with self._stage(analysis, "decode_etl"):
-                        self.progress("decode_etl",
+                    stage = "decode_bt" if bt else "decode_etl"
+                    with self._stage(analysis, stage):
+                        self.progress(stage,
                                       "trying the capture closest to the issue time: "
                                       f"{os.path.basename(os.path.dirname(alt))}")
-                        if not os.path.exists(alt_log):
-                            self._decode_etl(alt)
-                    if not os.path.exists(alt_log):
+                        if bt:
+                            from services.etl_parser.bt_parser import find_ready_hci
+                            alt_log = find_ready_hci(alt) or self._decode_bt(alt) or ""
+                        else:
+                            alt_log = alt + ".log"
+                            if not os.path.exists(alt_log):
+                                self._decode_etl(alt)
+                    if not alt_log or not os.path.exists(alt_log):
                         _set_capture(analysis, alt, decode="failed")
                         continue
                     also_tried += 1
@@ -2374,19 +2391,41 @@ class HandsfreeRunner:
         return [p for _, p in stamped] + unstamped
 
     # ------------------------------------------------------------------
-    def _pick_bt_etl(self, bt_files: list) -> Optional[str]:
-        """Pick the newest BT capture, matching the UI's folder-time rule."""
+    def _pick_bt_etl(self, bt_files: list, issue_time_str: str = "") -> tuple:
+        """(path, rule): the capture whose WRT folder stamp (capture stop, DUT
+        clock) comes soonest at/after the reported issue time; else the newest
+        capture, matching the UI's folder-time rule."""
         if not bt_files:
-            return None
+            return None, "none"
+        from datetime import datetime, timedelta
+        from utils.issue_time_utils import parse_issue_time_string
+        dt, time_only = (parse_issue_time_string(str(issue_time_str))
+                         if issue_time_str else (None, False))
+        stamped = [(p, _folder_timestamp(p)) for p in bt_files]
+        stamped = [(p, ts) for p, ts in stamped if ts is not None]
+        if dt is not None and stamped:
+            best = None
+            for p, ts in stamped:
+                issue = dt
+                if time_only:
+                    # Clock-only time ("6:26:35"): the latest such moment before the stop.
+                    issue = datetime.combine(ts.date(), dt.time())
+                    if issue > ts:
+                        issue -= timedelta(days=1)
+                gap = (ts - issue).total_seconds()
+                if gap >= 0 and (best is None or gap < best[0]):
+                    best = (gap, p)
+            if best:
+                return best[1], "bt_closest_at_or_after_issue"
         try:
             from blueprints.log_parser.log_parser_routes import _parse_path_timestamp
             dated = [(path, _parse_path_timestamp(path)) for path in bt_files]
             dated = [(path, ts) for path, ts in dated if ts is not None]
             if dated:
-                return max(dated, key=lambda item: item[1])[0]
+                return max(dated, key=lambda item: item[1])[0], "bt_newest"
         except Exception as e:
             print(f"[handsfree.runner] BT capture-time pick failed: {e}")
-        return sorted(bt_files)[-1]
+        return sorted(bt_files)[-1], "bt_newest"
 
     def _pick_etl(self, wifi_files: list, ddd_files: list,
                   issue_time_str: str) -> tuple:

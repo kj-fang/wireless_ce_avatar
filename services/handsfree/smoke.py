@@ -4621,6 +4621,30 @@ def smoke_driver_release(tmp: Path) -> None:
           and r_ver and r_ver["driver_version"] == "24.30.1.1" and r_bad and r_bad["driver_version"] == "",
           f"ver={r_ver and r_ver.get('driver_version')!r} bad={r_bad and r_bad.get('driver_version')!r}")
 
+    # Reader prompt follows the radio: a BT case asks for the Bluetooth driver.
+    sent_prompts: dict = {}
+
+    def _reader_radio(radio):
+        def _chat(messages, system_content=None):
+            sent_prompts[radio] = (messages[0]["content"], system_content)
+            return reader_json % ""
+        read_case_history(types.SimpleNamespace(chat=_chat), subject="s", description="d",
+                          comments=[], attachment_list=[], radio=radio)
+    _reader_radio("wifi")
+    _reader_radio("bt")
+    wp, ws = sent_prompts["wifi"]
+    bp, bs = sent_prompts["bt"]
+    check("S24.h2 reader prompt is radio-aware: BT asks for the Bluetooth driver (BT one when "
+          "both are listed); Wi-Fi wording unchanged",
+          "Intel Bluetooth support engineer" in bp and "Intel Bluetooth DRIVER VERSION" in bp
+          and "LAST-KNOWN-GOOD Intel Bluetooth DRIVER VERSION" in bp
+          and "use the Bluetooth one" in bp and "Wi-Fi DRIVER" not in bp
+          and "Bluetooth" in bs
+          and "Intel Wi-Fi support engineer" in wp and "Intel Wi-Fi DRIVER VERSION" in wp
+          and "LAST-KNOWN-GOOD Intel Wi-Fi DRIVER VERSION" in wp
+          and "Bluetooth" not in wp and ws.startswith("You are a meticulous Wi-Fi"),
+          bp[bp.find(" 7."):][:400])
+
     # --- i) refresh_latest_driver / effective_latest_driver -----------------
     store = HandsfreeStore(tmp / "handsfree_s24")
     res_ok = dr.refresh_latest_driver(store, today=date(2026, 11, 9), fetch=lambda: (rows, "Last Updated: WW 45'2026"))

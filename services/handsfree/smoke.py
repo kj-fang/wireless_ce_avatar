@@ -987,13 +987,10 @@ def smoke_runner(tmp: Path) -> None:
             return case_ctx
         cis.CaseService.process_case = staticmethod(_fake_process_bt_oem)
         analysis8 = r.analyze_case("01234567")
-        check("S11.f non-Wi-Fi/BT subcategory is unsupported",
-              analysis8.mode == "unsupported",
-              f"mode={analysis8.mode}")
 
-        # Unsupported subcategory but the text reads wireless (00983386):
-        # the skip reason asks to correct the subcategory; a truly non-wireless
-        # case gets no such hint.
+        # Unsupported subcategory, but the text reads Wi-Fi or BT (00983386):
+        # analyzed by that radio and every draft asks CFE/customer to fix the
+        # subcategory; non-wireless or both-radio text stays unsupported.
         def _fake_process_wired(case_ctx: CaseContext) -> CaseContext:
             case_ctx = _fake_process(case_ctx)
             case_ctx.subcategory = "Ethernet/Wired LAN"
@@ -1001,14 +998,30 @@ def smoke_runner(tmp: Path) -> None:
             return case_ctx
         cis.CaseService.process_case = staticmethod(_fake_process_wired)
         analysis8w = r.analyze_case("01234567")
+        check("S11.f non-Wi-Fi/BT subcategory with non-wireless text is unsupported",
+              analysis8w.mode == "unsupported" and analysis8w.subcategory_hint == "",
+              f"mode={analysis8w.mode} hint={analysis8w.subcategory_hint!r}")
+
+        def _fake_process_both(case_ctx: CaseContext) -> CaseContext:
+            case_ctx = _fake_process(case_ctx)
+            case_ctx.subcategory = "OEM Tools"
+            case_ctx.subject = "Wi-Fi and Bluetooth both missing after BIOS update"
+            return case_ctx
+        cis.CaseService.process_case = staticmethod(_fake_process_both)
+        analysis8b = r.analyze_case("01234567")
         from .runner import _looks_wireless
-        check("S11.g unsupported subcategory + wireless-looking text -> skip reason asks to "
-              "correct the IPS subcategory; non-wireless text -> no hint",
-              "please correct the IPS subcategory" in analysis8.error
-              and "Wi-Fi" in analysis8.subcategory_hint
-              and analysis8w.mode == "unsupported" and analysis8w.subcategory_hint == ""
+        from .composer import compose_plain
+        draft8 = compose_plain(analysis8)
+        check("S11.g misfiled subcategory + Wi-Fi/BT text -> analyzed as that radio, draft "
+              "asks CFE/customer to update the subcategory; both radios -> unsupported + hint",
+              analysis8.mode != "unsupported" and analysis8.wifi_or_bt == "wifi"
+              and "please update" in analysis8.subcategory_hint.lower()
+              and analysis8.subcategory_hint.splitlines()[0] in draft8
+              and analysis8b.mode == "unsupported"
+              and "please correct the IPS subcategory" in analysis8b.error
               and _looks_wireless("[EPSON] Yellow mark in Bluetooth device issue") == "Bluetooth",
-              f"oem={analysis8.error!r} wired={analysis8w.error!r}")
+              f"oem mode={analysis8.mode} radio={analysis8.wifi_or_bt} "
+              f"hint={analysis8.subcategory_hint!r} both={analysis8b.error!r}")
 
         # --- S13: failure-path reply policy (2026-10-02) --------------------
         cis.CaseService.process_case = staticmethod(_fake_process)

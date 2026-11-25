@@ -485,8 +485,8 @@ class CaseAnalysis:
                                                        #   the issue time (no WRT pipeline)
     issue_time_exempt: str = ""                        # why no issue time is needed (HLK,
                                                        #   registry ...); "" = needed
-    subcategory_hint: str = ""                         # unsupported subcategory but the text
-                                                       #   looks Wi-Fi/BT: ask to correct it
+    subcategory_hint: str = ""                         # subcategory not Wi-Fi/BT but the text
+                                                       #   is: ask CFE/customer to correct it
     bsod: dict = field(default_factory=dict)           # dumps, dumps_path, email, submitted,
                                                        #   status/detail, skipped, previous
     # The driver the failure was seen on vs the latest released driver
@@ -952,12 +952,28 @@ class HandsfreeRunner:
                                      analysis.description)
         # BSOD cases go to the BSOD branch whatever their subcategory says.
         if not analysis.wifi_or_bt and not bsod_hint:
+            # Misfiled wireless case (e.g. 00983386: a Bluetooth issue filed as
+            # "Ethernet/Wired LAN"): analyze it by the radio its text names, and
+            # ask (in the draft) to correct the subcategory.
+            looks = _looks_wireless(analysis.subject, analysis.description)
+            if looks in ("Wi-Fi", "Bluetooth"):
+                analysis.wifi_or_bt = "wifi" if looks == "Wi-Fi" else "bt"
+                # CaseService's legacy guess may say otherwise; later stages read the context too.
+                case_ctx.wifi_or_bt = analysis.wifi_or_bt
+                analysis.subcategory_hint = (
+                    f"*** IPS SUBCATEGORY MISMATCH — CFE / customer, please update ***\n"
+                    f"This case is filed under IPS subcategory "
+                    f"\"{analysis.subcategory or '(empty)'}\", but it reads like a {looks} "
+                    f"issue and was analyzed as one. Please update the IPS subcategory "
+                    f"to {looks}.")
+                self.progress("fetch_case", f"subcategory {analysis.subcategory!r} is not "
+                              f"Wi-Fi/BT; case text reads like {looks} — continuing as "
+                              f"{analysis.wifi_or_bt}")
+        if not analysis.wifi_or_bt and not bsod_hint:
             analysis.mode = "unsupported"
             analysis.error = (f"unsupported IPS subcategory: "
                               f"{analysis.subcategory or '(empty)'}")
-            # Misfiled wireless case (e.g. 00983386: a Bluetooth issue filed as
-            # "Ethernet/Wired LAN"): say so in the skip reason the reviewer sees.
-            looks = _looks_wireless(analysis.subject, analysis.description)
+            # Text names both radios: too ambiguous to pick one, so only hint.
             if looks:
                 analysis.subcategory_hint = (
                     f"the case reads like a {looks} issue — if so, please correct "

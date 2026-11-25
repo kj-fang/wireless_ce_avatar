@@ -457,11 +457,16 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
 def compose_plain(analysis: CaseAnalysis) -> str:
     """Plain-text draft (editable in the review UI)."""
     parts: list[str] = [AI_MARKER, ""]
+    # Misfiled subcategory (runner continued by the case text): ask to fix it.
+    sub_note = ([getattr(analysis, "subcategory_hint", ""), ""]
+                if getattr(analysis, "subcategory_hint", "") and analysis.mode != "unsupported"
+                else [])
 
     if analysis.mode in ("request_logs", "request_info", "first_response"):
         # Customer-facing first-response family: tagged so the approve-time
         # duplicate scan distinguishes them from analysis comments.
         parts.insert(1, CHECKLIST_TAG)
+        parts.extend(sub_note)
         if analysis.mode == "request_logs":
             parts.extend(_request_logs_lines(analysis))
         elif analysis.mode == "request_info":
@@ -474,6 +479,7 @@ def compose_plain(analysis: CaseAnalysis) -> str:
             text = text.replace("\n\n\n", "\n\n")
         return text.strip() + "\n"
 
+    parts += sub_note
     if analysis.mode == "waiting_customer":
         # Private reviewer note only: the thread shows Intel is waiting on
         # the customer, so no analysis ran and no request was drafted.

@@ -412,8 +412,10 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
         # firmware / event logs is not "no WRT logs" (00991735).
         found = getattr(analysis, "archive_contents", None) or {}
         parts_found = [label for key, label in (
+            ("wifi_wpp", "Wi-Fi driver (WPP) traces"),
             ("fw", "firmware (wrt-fw) traces"), ("event_logs", "Windows event logs"),
-            ("bt", "Bluetooth traces")) if found.get(key)]
+            ("bt", "Bluetooth traces"), ("hlk", "an HLK test package")) if found.get(key)
+            and (bt or key != "wifi_wpp")]
         missing = (f"we checked the attached archive ({analysis.chosen_attachment})"
                    + (f" — it contains {', '.join(parts_found)}" if parts_found else "")
                    + (" but no Intel Bluetooth driver trace (ibtpci / ibtusb ETL), "
@@ -425,7 +427,10 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
     # BT: which logs / tools / WRT preset, from the checklist's Log Reference tab.
     from .checklist import capture_guide_lines
     guide = capture_guide_lines(getattr(analysis, "issue_domain", ""),
-                                getattr(analysis, "wifi_or_bt", ""))
+                                getattr(analysis, "wifi_or_bt", ""),
+                                getattr(analysis, "archive_contents", None))
+    # HLK / registry cases need no failure time (runner._issue_time_exempt).
+    timed = not getattr(analysis, "issue_time_exempt", "")
     parts = [
         "Hello,",
         "",
@@ -436,11 +441,12 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
         f"the failure — they are critical for the analysis, and {missing}.",
         "",
         "Could you please:",
-        "  1. Reproduce the issue and note the exact failure time,",
+        ("  1. Reproduce the issue and note the exact failure time," if timed
+         else "  1. Reproduce the issue,"),
         ("  2. Collect the logs listed below from the affected system," if guide
          else "  2. Collect the WRT logs from the affected system,"),
-        "  3. Attach the resulting archive (.zip/.7z/.rar) to this case "
-        "along with the failure timestamp.",
+        "  3. Attach the resulting archive (.zip/.7z/.rar) to this case"
+        + (" along with the failure timestamp." if timed else "."),
         "",
     ]
     if guide:

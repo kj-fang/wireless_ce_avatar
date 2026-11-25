@@ -528,6 +528,24 @@ def smoke_runner(tmp: Path) -> None:
               f"valid={getattr(bt_analysis, 'bt_case_valid', None)} "
               f"mode={bt_analysis.mode} log={bt_analysis.log_path} stages={bt_stages}")
 
+        # BT archive with no ibtpci-/ibtusb- ETL (01038105): ask for the BT logs.
+        adc.process_single_zip = lambda *a, **k: (["WifiDriverIHVSession.etl"], [],
+                                                  ["sys.evt"], [], [])
+        bt_nolog = r.analyze_case("01234567")
+        from .composer import compose as _compose
+        bt_nolog_plain = _compose(bt_nolog)["plain"]
+        check("S4.bt2 BT archive without BT ETL -> request_logs (no_bt_inside), reply "
+              "names what it holds and asks for the BT trace + listed logs",
+              bt_nolog.mode == "request_logs" and bt_nolog.bt_case_valid is False
+              and bt_nolog.log_request_reason == "no_bt_inside"
+              and "agent_analysis" not in [s.name for s in bt_nolog.stages]
+              and "it contains Wi-Fi driver (WPP) traces, Windows event logs but no Intel "
+                  "Bluetooth driver trace (ibtpci / ibtusb ETL)" in bt_nolog_plain
+              and "Logs to collect" in bt_nolog_plain
+              and "WifiDriverIHVSession.etl)" not in bt_nolog_plain,
+              f"mode={bt_nolog.mode} reason={bt_nolog.log_request_reason} "
+              f"{bt_nolog_plain[:500]}")
+
         cis.CaseService.process_case = staticmethod(_fake_process)
         adc.process_single_zip = _fake_zip_proc
         # Same run with a snapshot collector (the page's live panel feed).
@@ -2782,6 +2800,23 @@ def smoke_checklist_bt() -> None:
           and "Collect the WRT logs from the affected system" in wifi
           and capture_guide_lines("Connectivity", "wifi") == [],
           audio[audio.find("Logs to collect"):][:400])
+
+    # HLK case (01038105): the HLK package is already attached and no failure
+    # time is needed -> neither is asked for.
+    hx = CaseAnalysis(case_nbr="9", mode="request_logs", wifi_or_bt="bt", subject="s",
+                      issue_domain="HLK", chosen_attachment="hlk.zip",
+                      log_request_reason="no_bt_inside",
+                      archive_contents={"wifi_wpp": 0, "bt": 0, "hlk": 1},
+                      issue_time_exempt="HLK test failure: the failing job's log is the evidence")
+    hlk_plain = compose(hx)["plain"]
+    check("S12.bt.h HLK request_logs: attached HLK package not asked again, no failure-time ask",
+          "it contains an HLK test package but no Intel Bluetooth driver trace" in hlk_plain
+          and "HLK log — already in the attached archive" in hlk_plain
+          and 'WRT log - Preset "ENIF"' in hlk_plain
+          and "  1. Reproduce the issue,\n" in hlk_plain
+          and "along with the failure timestamp" not in hlk_plain
+          and "note the exact failure time" in audio,
+          hlk_plain[:900])
 
     from configs.global_configs import app_config
     from .runner import HandsfreeRunner

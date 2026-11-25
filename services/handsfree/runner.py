@@ -171,6 +171,10 @@ def _looks_wireless(*texts: str) -> str:
     return " / ".join(label for label, rx in _WIRELESS_TEXT_HINTS if rx.search(blob))
 
 
+# HLK Studio packages (01038105 held "BT Audio fail.hlkp").
+_HLK_PACKAGE_EXTS = {".hlkx", ".hlkp"}
+
+
 def _classify_wireless_domain(subcategory: str) -> str:
     """Return wifi/bt only when the IPS subcategory explicitly identifies it."""
     value = str(subcategory or "").strip().lower()
@@ -466,7 +470,7 @@ class CaseAnalysis:
     issue_domain: str = ""                             # debug-checklist domain (tab name)
     issue_subcategory: str = ""                        # checklist sub-category (e.g. Roaming)
     log_request_reason: str = ""                       # request_logs wording: no_archive |
-                                                       #   no_wrt_inside | unreadable_archive
+                                                       #   no_wrt_inside | no_bt_inside | unreadable_archive
     subcategory: str = ""                              # IPS Core issue subcategory (customer-selected)
     checklist_fills: dict = field(default_factory=dict)  # pre-filled first-response items
     customer_history: str = ""                         # customer-authored comments only
@@ -1481,10 +1485,22 @@ class HandsfreeRunner:
                     self.progress("check_bt_log",
                                   f"'{analysis.chosen_attachment}' contains no "
                                   "recognized BT ETL (ibtpci-/ibtusb-)")
+                # An HLK package already in the archive is not asked for again.
+                extract_dir = (Path(case_ctx.case_download_dir)
+                               / Path(downloaded[0][0]).stem.replace(" ", "_"))
+                hlk = ([p for p in extract_dir.rglob("*") if p.suffix.lower() in _HLK_PACKAGE_EXTS]
+                       if extract_dir.is_dir() else [])
+                if hlk:
+                    analysis.archive_contents["hlk"] = len(hlk)
+                    self.progress("check_bt_log", f"HLK package(s) found: {len(hlk)}")
             if not analysis.bt_case_valid:
-                analysis.mode = "triage_only"
-                analysis.ok = bool(analysis.triage)
-                analysis.error = "BT case archive contains no recognized BT ETL"
+                # Same policy as Wi-Fi's no_wrt_inside: ask the customer for the
+                # BT logs (01038105: HLK archive with no BT ETL used to stop at triage_only).
+                analysis.mode = "request_logs"
+                analysis.log_request_reason = "no_bt_inside"
+                analysis.ok = True
+                analysis.error = (f"attachment '{analysis.chosen_attachment}' contains no "
+                                  "BT driver ETL (ibtpci-/ibtusb-) — drafted a request-logs reply")
                 return analysis
 
         if analysis.wifi_or_bt == "wifi":

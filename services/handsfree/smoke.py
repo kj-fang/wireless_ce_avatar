@@ -265,26 +265,29 @@ def smoke_request_classifier() -> None:
     }
 
     def classify(request_type, question="", *, description="x", comments=None,
-                 include_intel_comments=False):
+                 trigger_update="", attachment_list=None):
         captured = []
-        payload = {**base, "request_type": request_type,
-                   "customer_question": question}
+        replies = iter([
+            json.dumps({"request_type": request_type, "customer_question": question}),
+            json.dumps(base),
+        ])
         fake = types.SimpleNamespace(chat=lambda messages, system_content=None:
                                      (captured.append(messages[0]["content"])
-                                      or json.dumps(payload)))
+                                      or next(replies)))
         result = read_case_history(
             fake, subject="classification POC", description=description,
-            comments=comments or [], attachment_list=[],
-            include_intel_comments=include_intel_comments)
-        return result, captured[0]
+            comments=comments or [], attachment_list=attachment_list or [],
+            trigger_update=trigger_update)
+        return result, captured
 
-    result, prompt = classify("question", "Does this module support MLO?",
+    result, prompts = classify("question", "Does this module support MLO?",
                               description="old description",
                               comments=[["1", "Partner", "Does this module support MLO?"]])
-    check("S2P.a question type and verbatim question",
+    check("S2P.a question type and verbatim question from isolated latest update",
           result["request_type"] == "question"
           and result["customer_question"] == "Does this module support MLO?"
-          and "REQUEST CLASSIFICATION SOURCE" in prompt
+          and "CUSTOMER UPDATE" in prompts[0]
+          and "old description" not in prompts[0]
           and result["request_source"]["text"] == "Does this module support MLO?",
           str(result))
 
@@ -309,21 +312,33 @@ def smoke_request_classifier() -> None:
           fallback["request_source"]["kind"] == "description"
           and fallback["request_source"]["text"] == "Description-only request",
           str(fallback.get("request_source")))
-    check("S2P.f prompt documents all three request types",
-          all(value in READER_PROMPT for value in ("question", "debug", "mixed")))
+    exact, exact_prompts = classify(
+        "question", "Latest exact question?", trigger_update="2026-11-25T11:00:00Z",
+        comments=[["2026-11-25 10:00:00", "Partner", "Earlier debug log"],
+                  ["2026-11-25 11:00:00", "Customer", "Latest exact question?"]],
+        attachment_list=[["old_debug.zip", "url", ["11/25/2026 10:30", "old"]]])
+    check("S2P.f auto update timestamp selects the exact comment; old context stays out of classifier",
+          exact["request_source"]["matched_trigger"] is True
+          and exact["request_source"]["text"] == "Latest exact question?"
+          and "old_debug.zip" not in exact_prompts[0]
+          and "Earlier debug log" not in exact_prompts[0]
+          and "old_debug.zip" in exact_prompts[1],
+          str(exact.get("request_source")))
+    lagged, _ = classify(
+        "question", "Synced latest question?", trigger_update="2026-11-25T12:00:00Z",
+        comments=[["2026-11-25 11:00:00", "Customer", "Synced latest question?"]])
+    check("S2P.f2 unsynced trigger falls back to latest customer comment",
+          lagged["request_source"]["matched_trigger"] is False
+          and lagged["request_source"]["text"] == "Synced latest question?",
+          str(lagged.get("request_source")))
 
     test_comments = [["1", "Customer", "Original customer question"],
                      ["2", "Agent", "Intel test comment"]]
     customer_source, _ = classify("question", comments=test_comments)
-    intel_source, _ = classify("question", comments=test_comments,
-                               include_intel_comments=True)
-    check("S2P.g Intel comments require explicit POC opt-in",
-          customer_source["request_source"]["author"] == "Customer"
-          and customer_source["request_source"]["text"] == "Original customer question"
-          and intel_source["request_source"]["author"] == "Agent"
-          and intel_source["request_source"]["text"] == "Intel test comment",
-          f"customer={customer_source.get('request_source')} "
-          f"intel={intel_source.get('request_source')}")
+    check("S2P.g latest Agent/FAE comment is a valid classification source",
+          customer_source["request_source"]["author"] == "Agent"
+          and customer_source["request_source"]["text"] == "Intel test comment",
+          str(customer_source.get("request_source")))
 
 
 # ---------------------------------------------------------------- S2
@@ -2051,7 +2066,7 @@ def smoke_auto_scan(tmp: Path) -> None:
           "Owner.Name = 'O\\'Neil'" in q and "IsClosed = false" in q
           and "ORDER BY LastModifiedDate DESC" in q, q)
     q2 = build_customer_updates_soql(["500A", "500B"], "2026-10-05T00:00:00Z")
-    check("S16.b customer-updates SOQL: bounded by case ids, time and customer authors",
+    check("S16.b customer-updates SOQL: bounded by case ids, time and request authors",
           "IN ('500A', '500B')" in q2 and "CreatedDate > 2026-10-05T00:00:00Z" in q2
           and "'Partner'" in q2 and "'Agent'" not in q2 and "'FAE'" not in q2, q2)
     try:

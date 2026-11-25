@@ -104,8 +104,6 @@ Your tasks:
     last-known-good one. Never invent one.
 Output ONLY a valid JSON object (no markdown, no code fences):
 {{
-  "request_type": "<'question' | 'debug' | 'mixed'>",
-  "customer_question": "<verbatim question, or '' for debug>",
   "clean_description": "<one-paragraph current issue statement>",
   "issue_times": ["<time exactly as written>", "..."],
   "issue_time_source": "<'description' or 'comment #N' that stated the time>",
@@ -133,9 +131,6 @@ Output ONLY a valid JSON object (no markdown, no code fences):
 
 === COMMENTS (chronological; #1 is oldest) ===
 {comments_block}
-
-=== REQUEST CLASSIFICATION SOURCE (authoritative input for task 9) ===
-{classification_source}
 
 === ATTACHMENTS (candidate log uploads) ===
 {attachments_block}
@@ -254,7 +249,7 @@ def _format_comments(rows: list[dict]) -> str:
 
 
 _CUSTOMER_AUTHOR_PREFIXES = ("partner", "customer")
-_INTEL_TEST_AUTHOR_PREFIXES = ("agent", "fae")
+_REQUEST_AUTHOR_PREFIXES = _CUSTOMER_AUTHOR_PREFIXES + ("agent", "fae")
 
 
 def _timestamp_key(raw: Any) -> str:
@@ -421,7 +416,6 @@ def read_case_history(llm, *, subject: str, description: str,
         env_block=_format_env_detail(env_detail),
         description=normalized_description,
         comments_block=_format_comments(_normalize_comments(comments)),
-        classification_source=(f"{source_label}:\n{classification_source['text'][:_MAX_COMMENT_CHARS]}"),
         attachments_block=_format_attachments(attachment_list),
         domains_block=domains_block,
         subcats_block=subcats_block,

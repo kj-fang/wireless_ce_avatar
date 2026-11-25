@@ -112,10 +112,9 @@ def classify_case(case_nbr: str, ask_echo: bool = False, route: bool = False) ->
             app_config.llm_helper,
             subject=case_ctx.subject or "",
             description=case_ctx.description or "",
-            comments=comments,
+            comments=case_ctx.comments or [],
             attachment_list=case_ctx.attachment_list or [],
             env_detail=case_ctx.env_detail or {},
-            include_intel_comments=include_intel_comments,
         )
         if not reader:
             return {"case": case_nbr, "request_type": "ERROR",

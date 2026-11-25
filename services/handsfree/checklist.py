@@ -192,6 +192,31 @@ def _entry_in_subcat(entry: dict, subcat: str) -> bool:
     return entry.get("subcat") in (None, "", subcat)
 
 
+def capture_guide_lines(domain: str, radio: Optional[str] = "wifi") -> list[str]:
+    """Customer-facing 'which logs, which tool' + capture rules for a
+    request_logs draft, from the checklist's Log Reference / Step-3 rules.
+    [] when the checklist has no Log Reference (Wi-Fi today)."""
+    data = load_checklist(radio)
+    refs = data.get("log_reference") or []
+    if not refs:
+        return []
+    domain = resolve_domain(domain, radio)
+    # Logs Intel asks for only later (e.g. Gacrux) stay out of a first request.
+    picked = [r for r in refs if not r.get("on_request")
+              and (domain in r.get("tabs", []) or "*" in r.get("tabs", []))]
+    lines: list[str] = []
+    if picked:
+        lines.append(f"Logs to collect for this {domain} issue:")
+    for r in picked:
+        tool = f" — capture tool: {r['tool']}" if r.get("tool") else ""
+        opt = " (optional)" if r.get("optional") else ""
+        lines.append(f"  - {r['log']}{opt}{tool}. {r.get('when', '')}".rstrip())
+    rules = data.get("capture_rules") or []
+    if rules:
+        lines += ["", "Log capture rules:"] + [f"  - {x}" for x in rules]
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # Pre-fill
 # ---------------------------------------------------------------------------

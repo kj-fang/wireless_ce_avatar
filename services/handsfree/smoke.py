@@ -2757,6 +2757,32 @@ def smoke_checklist_bt() -> None:
           and "Intel Bluetooth support case" in seen.get("prompt", ""),
           plain[plain.find("=== Required Log"):][:300])
 
+    # request_logs: BT drafts list the Log Reference logs for the domain + the
+    # Step-3 capture rules; Wi-Fi drafts keep the fixed WRT wording.
+    from .checklist import capture_guide_lines
+
+    def _req(radio, domain):
+        x = CaseAnalysis(case_nbr="8", mode="request_logs", wifi_or_bt=radio,
+                         subject="s", issue_domain=domain,
+                         chosen_attachment="logs.zip", log_request_reason="")
+        return compose(x)["plain"]
+    audio, pldr, yb, wifi = (_req("bt", "Audio"), _req("bt", "PLDR"),
+                             _req("bt", "Yellow Bang"), _req("wifi", "Connectivity"))
+    check("S12.bt.g BT request_logs: per-domain Log Reference logs + capture rules, "
+          "no on-request Gacrux, BT trace wording; Wi-Fi unchanged",
+          'Preset "Hamal"' in audio and 'Preset "ENIF"' not in audio
+          and "Air sniffer log (optional)" in audio
+          and "ibterverify.exe" in pldr and "GPIO Configuration Report" in pldr
+          and 'Preset "ENIF"' in yb and "ibterverify" not in yb
+          and "Gacrux\" for FW" in audio and "Logs to collect" in audio
+          and 'WRT log - Preset "Gacrux"' not in audio
+          and "ibtpci / ibtusb ETL" in audio and "WifiDriverIHVSession" not in audio
+          and "Log capture rules:" in audio
+          and "WifiDriverIHVSession.etl" in wifi and "Logs to collect" not in wifi
+          and "Collect the WRT logs from the affected system" in wifi
+          and capture_guide_lines("Connectivity", "wifi") == [],
+          audio[audio.find("Logs to collect"):][:400])
+
     from configs.global_configs import app_config
     from .runner import HandsfreeRunner
     saved = {k: getattr(app_config, k, None)

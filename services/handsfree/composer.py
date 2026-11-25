@@ -378,6 +378,7 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
     fixed template (no LLM text): this draft posts PUBLICLY once approved."""
     if getattr(analysis, "log_request_reason", "") == "no_dump":
         return _request_dump_lines(analysis)
+    bt = getattr(analysis, "wifi_or_bt", "") == "bt"
     if getattr(analysis, "log_request_reason", "") == "unreadable_archive":
         # Archive selection crashed or the download failed twice — the upload
         # is likely corrupted/incomplete; ask for a re-upload.
@@ -415,10 +416,16 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
             ("bt", "Bluetooth traces")) if found.get(key)]
         missing = (f"we checked the attached archive ({analysis.chosen_attachment})"
                    + (f" — it contains {', '.join(parts_found)}" if parts_found else "")
-                   + " but no Intel Wi-Fi driver WPP log (WifiDriverIHVSession.etl), "
-                   "which is the trace the analysis needs")
+                   + (" but no Intel Bluetooth driver trace (ibtpci / ibtusb ETL), "
+                      if bt else
+                      " but no Intel Wi-Fi driver WPP log (WifiDriverIHVSession.etl), ")
+                   + "which is the trace the analysis needs")
     else:
         missing = "we could not find a WRT log archive attached to this case"
+    # BT: which logs / tools / WRT preset, from the checklist's Log Reference tab.
+    from .checklist import capture_guide_lines
+    guide = capture_guide_lines(getattr(analysis, "issue_domain", ""),
+                                getattr(analysis, "wifi_or_bt", ""))
     parts = [
         "Hello,",
         "",
@@ -430,10 +437,15 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
         "",
         "Could you please:",
         "  1. Reproduce the issue and note the exact failure time,",
-        "  2. Collect the WRT logs from the affected system,",
+        ("  2. Collect the logs listed below from the affected system," if guide
+         else "  2. Collect the WRT logs from the affected system,"),
         "  3. Attach the resulting archive (.zip/.7z/.rar) to this case "
         "along with the failure timestamp.",
         "",
+    ]
+    if guide:
+        parts += guide + [""]
+    parts += [
         "We will start the analysis as soon as the logs are available. "
         "Thank you!",
     ]

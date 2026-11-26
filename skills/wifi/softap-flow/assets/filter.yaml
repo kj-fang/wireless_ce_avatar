@@ -1,0 +1,11 @@
+keywords:
+- OID_WIFI_P2P_GO_QUERY_SUPPORTED_CHANNELS
+- TASK_CHANGE_OP_MODE
+- TASK_START_AP
+- Received Auth request from
+- TASK_SEND_AP_ASSOCIATION_RESPONSE
+- EAPOL
+- DeAuth
+- bestChSel
+- chosen channel
+- 'Start as soft AP: 1'

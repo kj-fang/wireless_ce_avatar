@@ -1,0 +1,17 @@
+keywords:
+- SENSING_PROX
+- sensingProxyInitApi
+- SENSING_PROXIMITY_CONFIG_CMD
+- prvSensingProxySetSeqNumAndProxStat
+- sensingProxyHandleSensingStatisticsApi
+- sensingProxyGpHostNotificationHandlerApi
+exclusive:
+- DP_MON
+- TID_0
+- _RX
+- CNCT_FLOW
+- prvTfdQueueSendCommand
+- '[LAR'
+- LAR
+- TLC_CONFIG
+- candidate grade

@@ -1,0 +1,50 @@
+keywords:
+- SYSTEM EXCEPTION Occurred in Controller
+- FATAL EXCEPTION Occurred in Controller
+- Error!! Wifi  rejected PLDR request, Transitioning to YB!
+- Entering device state D3 Final
+- Error! Received unexpected alive interrupt
+- HardwareError
+- HW Error detected
+- Force Recovery from D0
+- 'CSR_F2D_MBX_1: 0xBADBAD'
+- '[CSR_F2D_MBX_1]: 0x01BADBAD'
+- '[CSR_F2D_MBX_1]: 0x02BADBAD'
+- Error! DMA failed.
+- FdoEvtDeviceReleaseHardware
+- BtPdoEvtDeviceReleaseHardware
+- Signature Verification Failed
+- 'Error: BT Shared Hw Reset fail.'
+- WdfDmaEnblerCreate failed
+- FwDownloadSFIBurst failed
+- Error! Received unexpected HW Rfkill Ack (GP2) interrupt
+- Report YB
+- Recovery is disabled in registry
+- Nothing to do since Reset/Surprise removal is pending or Recovery is performed
+- BtFdEvtDeviceSurpriseRemoval
+- Do not report USB errors
+- DriverUnload
+- STATUS_NO_SUCH_DEVICE
+- Transitioning to YB
+- Force to YB
+- Device is YB
+- Reporting YB
+- Transition to YB
+- let it YB
+- Inform Upper driver stack and YB
+- 'Forcerecovery:'
+- IBtPciHandleHwErrorEvent
+- HandleFwException Failed
+- STATUS_TIMEOUT
+- BtPciPerformErrorRecovery
+- STATUS_IO_TIMEOUT
+- USBD_STATUS_XACT_ERROR
+- Failed to validate Secure Send Result event
+- DownloadAllFwImages failed
+- PerformSharedHwReset failed
+- 'Error: BT Shared Hw Reset fail'
+- 'Error: BT SHR Failed in InitializeAdapter'
+exclusive:
+- 'Bit 0 Enabled: Extended System Exception Event'
+- 'Bit 1 Enabled: Extended Fatal Exception Event'
+- 'Bit 2 Enabled: Extended Debug Exception Event'

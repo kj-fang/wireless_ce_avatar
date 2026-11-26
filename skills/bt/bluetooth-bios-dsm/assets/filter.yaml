@@ -1,0 +1,8 @@
+keywords:
+- CallBiosMethod
+- BtCommonConfigureBiosUsingDsmMethod
+- BthFdQueryBiosConfigFromMethod
+- IoCallDriver
+- DriverEntry
+- DSM method
+- Attempting to query

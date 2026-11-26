@@ -1,0 +1,17 @@
+keywords:
+- DriverEntry
+- audio offload
+- EnableLEAudioBroadcast
+- IbtPciSelectAudioInterfaceCmd
+- ibtPciQueryIntelExtendedAudioOffloadFeatureSupport
+- Hf offload
+- A2dp Offload
+- IbtpciBthFdQueryAcpiAudOffloadConfig
+- AOLD
+- IoCallDriver failed
+- NHLT
+- AUD_OFF_ACPI
+- DLOA
+- BtFdReadUefiAudioConfig
+- BthFdQueryAcpiAudOffloadConfig
+- Attempting to query

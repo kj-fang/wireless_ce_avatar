@@ -1,0 +1,20 @@
+keywords:
+- BtCommonQueryDevicePLDRSupport
+- BtCommonConfigureBiosUsingDsmMethod
+- DriverEntry
+- PLDR Duration
+- EvtWdfWorkitemPldrRegistryUpdate
+- ibtPciUpdatePldrRegistry
+- ibtPciWorkItemUpdatePldrRegistry
+- BtCommonQueryAndConfigurePldrDurationValue
+- UpdateBiosRecoveryType
+- BtCommonCheckAndConfigurePldr
+- PLDR is
+- supported in this platform
+- PLDR Support
+- Core Reset
+- product reset
+- PLDR retries
+- Recovery is already in progress
+- Handle PLDR triggered by Wifi
+- Attempting to query

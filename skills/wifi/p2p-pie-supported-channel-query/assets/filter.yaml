@@ -1,0 +1,15 @@
+keywords:
+- Got Proprietary
+- OID_WIFI_P2P_GO_QUERY_SUPPORTED_CHANNELS
+- '[mvmManagerFindSimilarPhyConfig]'
+- '[vifMgrChSelIsGoRegulatoryAllowedChannelFromChFeatures]'
+- vifMgrChSelGetSupportedChannelList
+exclusive:
+- GO_VIF
+- GO activated with SSID
+- TASK_START_AP
+- '[prvChSelBestChDumpOperatingChannelList]'
+- ROAM_DECISION
+- CNCT_FLOW
+- TLC_CONFIG
+- LAR

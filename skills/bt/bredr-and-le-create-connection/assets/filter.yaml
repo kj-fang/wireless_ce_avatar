@@ -1,0 +1,55 @@
+keywords:
+- '[CMD DEC]CreateConnection'
+- '[CMD DEC]OpCode:               0x0405'
+- '[CMD DEC]AddSCOConnection'
+- '[CMD DEC]OpCode:               0x0407'
+- SetupSyncConnection
+- '[CMD DEC]OpCode:               0x0428'
+- AcceptSyncConnectionReq
+- '[CMD DEC]OpCode:               0x0429'
+- EnhancedSetupSyncConnection
+- '[CMD DEC]OpCode:               0x043D'
+- EnhancedAcceptSyncConnection
+- '[CMD DEC]OpCode:               0x043E'
+- '[CMD DEC]AcceptConnectionReq'
+- '[CMD DEC]OpCode:               0x2049'
+- '[CMD DEC]LE_ExtendedCreateConnection'
+- '[CMD DEC]OpCode:               0x2043'
+- '[CMD DEC]LE_CreateConnection'
+- '[CMD DEC]OpCode:               0x200D'
+- '[CMD DEC]LE_RemDevFromWhiteList'
+- '[CMD DEC]OpCode:               0x2012'
+- LE_LongTermKeyReqReply
+- '[CMD DEC]OpCode:               0x201A'
+- '[CMD DEC]LE_SetExtAdvParam'
+- '[CMD DEC]OpCode:               0x2036'
+- LE_SetPeriodicAdvParam
+- '[CMD DEC]OpCode:               0x203E'
+- LE_SetExtAdvData
+- '[CMD DEC]OpCode:               0x2037'
+- LE_SetExtAdvEnable
+- '[CMD DEC]OpCode:               0x2039'
+- LE_SetPeriodicAdvData
+- '[CMD DEC]OpCode:               0x203F'
+- LE_SetPeriodicAdvEnable
+- '[CMD DEC]OpCode:               0x2040'
+- LE_SetCigParameters
+- '[CMD DEC]OpCode:               0x2062'
+- LE_CreateCis
+- '[CMD DEC]OpCode:               0x2064'
+- LE_AcceptCisRequest
+- '[CMD DEC]OpCode:               0x2066'
+- LE_Create_BIG
+- '[CMD DEC]OpCode:               0x2068'
+- LE_BIG_Create_Sync
+- '[CMD DEC]OpCode:               0x206B'
+- LE_Setup_ISO_Data_Path
+- '[CMD DEC]OpCode:               0x206E'
+- ReadLocalSupportedCodecs
+- '[EVT DEC]ConnectionCompl'
+- ConnectionReq
+- LE_ConnComplete
+- LE_EnhancedConnComplete
+- LE_CIS_Established
+- SyncConnectionCompl
+- '[EVT DEC]Status:               0x00 (OK)'

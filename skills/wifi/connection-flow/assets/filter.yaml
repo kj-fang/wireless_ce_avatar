@@ -1,0 +1,45 @@
+keywords:
+- TASK_DISCONNECT
+- DeAuth
+- ' ------- RESUME FLOW'
+- '** SUSPEND'
+- WDI_ASSOC_STATUS_SUCCESS
+- 'SCAN_RESULTS - SCANNED CHANNELS:'
+- 'CONNECTED - to:'
+- TASK_Connect
+- Set SSID
+- '[ATTEMPT_TO_CONNECT]'
+- NIC State
+- wakeup_by
+- TASK ROAM
+- CNCT_FLOW
+- candidate grade
+- ApSelectionApply
+- Best Candidate
+- WoWLAN is active!!!
+- ' ---------- SUSPEND FLOW FINISHED ----------'
+- host does not have the NIC ownership semaphore
+- NIC ownership is at
+- '[msysAcquireOwnershipApi]'
+- text: Got Command
+  enabled: false
+exclusive:
+- SCAN_REQUEST
+- WDI_GET_BSS_ENTRY_LIST_UPDATE
+- printScanRequestInfo
+- PROP_GET_STATISTICS
+- TASK_SCAN
+- PROP_IHV_REQUEST
+- '[findCandidateHandleTriggerScanEvent]:FIND_CANDIDATE'
+- '[bssConnectionLifeCycleOnChannelSwitchCompleteApi]:'
+- '[prvBssVifClcConnectedEntryHandler]:Setting timer to trigger Sync VIF manager on Bss connection'
+- PROP_SET_
+- '[dpTlcConfigSetAmsduParamsForTidMaskApi]:'
+- '[hPolicyBeaconProbeReceivedEvent]:GOT BEACON/PROB'
+- '[prvResumeFlowRequestJob]:'
+- ' [prvDpTlcConfigSendTlcConfigCmd]:+-+ HT/VHT/HE/EHT'
+- stateMachineSetStateNoCurrentFlow
+- TASK_CONNECT_PARAMS
+- prvLarStoreCurrentMcc
+- text: SCAN_RESULTS
+  enabled: false

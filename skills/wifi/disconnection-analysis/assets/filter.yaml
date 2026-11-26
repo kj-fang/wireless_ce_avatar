@@ -1,0 +1,11 @@
+keywords:
+- 'CONNECTED - to:'
+- TASK_Connect
+- TASK_DISCONNECT
+- DeAuth
+- DEAUTH_REQ
+- 'reason:'
+- MISSED BEACONS
+- ROAM_DECISION
+- text: OSC
+  enabled: false

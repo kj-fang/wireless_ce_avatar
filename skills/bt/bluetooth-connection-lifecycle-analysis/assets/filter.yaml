@@ -1,0 +1,146 @@
+keywords:
+- '[CMD DEC]CreateConnection'
+- '[CMD DEC]OpCode:               0x0405'
+- '[EVT DEC]ConnectionReq'
+- '[CMD DEC]AcceptConnectionReq'
+- '[CMD DEC]OpCode:               0x0409'
+- '[CMD DEC]RejectConnectionReq'
+- '[CMD DEC]OpCode:               0x040A'
+- '[EVT DEC]ConnectionCompl'
+- '[CMD DEC]LE_CreateConnection'
+- '[CMD DEC]OpCode:               0x200D'
+- '[CMD DEC]LE_ExtendedCreateConnection'
+- '[CMD DEC]OpCode:               0x2043'
+- '[CMD DEC]LE_CreateConnectionCancel'
+- '[CMD DEC]OpCode:               0x200E'
+- '[EVT DEC]LE_ConnComplete'
+- '[EVT DEC]LE_EnhancedConnComplete'
+- '[EVT DEC]Status:               0x00 (OK)'
+- BD_ADDR
+- Peer_Address：
+- 'Role: 0x00 (Central)'
+- 'Role: 0x01 (Peripheral)'
+- '[CMD DEC]Disconnect'
+- '[CMD DEC]OpCode:               0x0406'
+- '[EVT DEC]DisconnectionCompl'
+- '[EVT DEC]Reason:'
+- '[CMD DEC]Random_Address:'
+- Page Timeout
+- Authentication Failure
+- Connection Timeout
+- Connection Accept Timeout Exceeded
+- ACL Connection Already Exists
+- Command Disallowed
+- Controller Busy
+- Directed Advertising Timeout
+- Connection Failed To Be Established
+- Connection Terminated By Local Host
+- Remote User Terminated Connection
+- HardwareError
+- Intel Fatal Exception
+- Intel Other Core Fatal Exception
+- Intel System Exception
+- Fatal Exception
+- Watchdog Reset Occurred
+- '[EVT DEC]EncryptionChg'
+- '[EVT DEC]EncryptionKeyRefreshCompl'
+- EncryptionKeyRefreshCompl
+- '[CMD DEC]LE_StartEncryption'
+- '[EVT DEC]EncryptionEnable'
+- '[CMD DEC]LE_EnableEncryption'
+- '[CMD DEC]OpCode:               0x2019'
+- LE_LongTermKeyReq
+- LE_LongTermKeyReqReply
+- '[CMD DEC]OpCode:               0x201A'
+- LE_LongTermKeyReqNegReply
+- '[CMD DEC]OpCode:               0x201B'
+- AuthPayloadTimeoutExpired
+- ReadLocalSupportedCodecs
+- LE_SetCigParameters
+- '[CMD DEC]OpCode:               0x2062'
+- LE_CreateCis
+- '[CMD DEC]OpCode:               0x2064'
+- LE_AcceptCisRequest
+- '[CMD DEC]OpCode:               0x2066'
+- LE_CIS_Established
+- LE_RemoveCig
+- '[CMD DEC]OpCode:               0x2065'
+- LE_RejectCisRequest
+- '[CMD DEC]OpCode:               0x2067'
+- LE_Setup_ISO_Data_Path
+- '[CMD DEC]OpCode:               0x206E'
+- LE_Remove_ISO_Data_Path
+- '[CMD DEC]OpCode:               0x206F'
+- 'Link_ID:'
+- 'Link_Index:'
+- '[CMD DEC]LE_RemDevFromWhiteList'
+- '[CMD DEC]OpCode:               0x2012'
+- LE_SetPeriodicAdvParam
+- '[CMD DEC]OpCode:               0x203E'
+- LE_SetPeriodicAdvData
+- '[CMD DEC]OpCode:               0x203F'
+- LE_SetPeriodicAdvEnable
+- '[CMD DEC]OpCode:               0x2040'
+- LE_Create_BIG
+- '[CMD DEC]OpCode:               0x2068'
+- LE_BIG_Create_Sync
+- '[CMD DEC]OpCode:               0x206B'
+- LE_Terminate_BIG
+- '[CMD DEC]OpCode:               0x206A'
+- LE_BIG_Terminate_Sync
+- '[CMD DEC]OpCode:               0x206C'
+- LE_PeriodicAdvSyncLost
+- ConnectionlessSlaveBroadcastTimeout
+- '[CMD DEC]AddSCOConnection'
+- '[CMD DEC]OpCode:               0x0407'
+- SetupSyncConnection
+- '[CMD DEC]OpCode:               0x0428'
+- AcceptSyncConnectionReq
+- '[CMD DEC]OpCode:               0x0429'
+- EnhancedSetupSyncConnection
+- '[CMD DEC]OpCode:               0x043D'
+- EnhancedAcceptSyncConnection
+- '[CMD DEC]OpCode:               0x043E'
+- SyncConnectionCompl
+- RejectSyncConnectionReq
+- Sync connection rejected by LM
+- Synchronous Connection Limit To A Device Exceeded
+- SCO Offset Rejected
+- SCO Interval Rejected
+- SCO Air Mode Rejected
+- text: ConnectionReq
+  enabled: false
+- text: LE_ConnComplete
+  enabled: false
+- text: '[EVT DEC]CommandStatus'
+  enabled: false
+- text: '[EVT DEC]CommandComplete'
+  enabled: false
+- text: '[EVT DEC]CommandOpCode:'
+  enabled: false
+- text: 'Peer_Address_Type:'
+  enabled: false
+- text: '[CMD DEC]Connection_Handle:'
+  enabled: false
+- text: '[EVT DEC]ConnectionHandle:'
+  enabled: false
+- text: Disconnect
+  enabled: false
+- text: 'Connection_Handle:'
+  enabled: false
+- text: 'ConnectionHandle:'
+  enabled: false
+- text: '[CMD DEC]LE_SetExtAdvParam'
+  enabled: false
+- text: '[CMD DEC]OpCode:               0x2036'
+  enabled: false
+- text: LE_SetExtAdvData
+  enabled: false
+- text: '[CMD DEC]OpCode:               0x2037'
+  enabled: false
+- text: LE_SetExtAdvEnable
+  enabled: false
+- text: '[CMD DEC]OpCode:               0x2039'
+  enabled: false
+- text: LE_AdvertisingSetTerminated
+  enabled: false

@@ -1,0 +1,12 @@
+keywords:
+- WrScanEnable
+- WriteScanEnable
+- 'ScanEnable:'
+- WrPageScanActivity
+- WritePageScanActivity
+- '[CMD DEC]OpCode:               0x0C1C'
+- Page_Scan_Interval
+- Page_Scan_Window
+- WrPageScanType
+- WritePageScanType
+- '[CMD DEC]OpCode:               0x0C47'

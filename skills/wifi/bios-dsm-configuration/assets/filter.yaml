@@ -1,0 +1,10 @@
+keywords:
+- 'BIOS source of table:'
+- '[mhiffTranslateMccAllowedUhbApTypeCmdVer1]'
+- '[prvLarSendLariChangeConfig]: : oemUhbAllowBitMap'
+- '[biosAccessorGetDsmFunction4DataFromBiosAPI]'
+- 'Read DSM Function 4 from BIOS:'
+- text: ' DSM'
+  enabled: false
+- text: ACPIBiosAccessor
+  enabled: false

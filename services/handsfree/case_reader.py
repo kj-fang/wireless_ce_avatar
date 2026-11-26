@@ -249,7 +249,6 @@ def _format_comments(rows: list[dict]) -> str:
 
 
 _CUSTOMER_AUTHOR_PREFIXES = ("partner", "customer")
-_REQUEST_AUTHOR_PREFIXES = _CUSTOMER_AUTHOR_PREFIXES + ("agent", "fae")
 
 
 def _timestamp_key(raw: Any) -> str:

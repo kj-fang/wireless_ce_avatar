@@ -335,9 +335,9 @@ def smoke_request_classifier() -> None:
     test_comments = [["1", "Customer", "Original customer question"],
                      ["2", "Agent", "Intel test comment"]]
     customer_source, _ = classify("question", comments=test_comments)
-    check("S2P.g latest Agent/FAE comment is a valid classification source",
-          customer_source["request_source"]["author"] == "Agent"
-          and customer_source["request_source"]["text"] == "Intel test comment",
+    check("S2P.g Intel Agent/FAE comments are not classification sources",
+          customer_source["request_source"]["author"] == "Customer"
+          and customer_source["request_source"]["text"] == "Original customer question",
           str(customer_source.get("request_source")))
 
 
@@ -2066,7 +2066,7 @@ def smoke_auto_scan(tmp: Path) -> None:
           "Owner.Name = 'O\\'Neil'" in q and "IsClosed = false" in q
           and "ORDER BY LastModifiedDate DESC" in q, q)
     q2 = build_customer_updates_soql(["500A", "500B"], "2026-10-05T00:00:00Z")
-    check("S16.b customer-updates SOQL: bounded by case ids, time and request authors",
+    check("S16.b customer-updates SOQL: bounded by case ids, time and customer authors",
           "IN ('500A', '500B')" in q2 and "CreatedDate > 2026-10-05T00:00:00Z" in q2
           and "'Partner'" in q2 and "'Agent'" not in q2 and "'FAE'" not in q2, q2)
     try:

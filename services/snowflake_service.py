@@ -130,6 +130,28 @@ def _session_expired(exc) -> bool:
     return any(w in msg for w in _SESSION_EXPIRED_WORDS)
 
 
+# The connector's errors for a request that got no answer at all: it could
+# not connect (250001), the connection object is closed (250002), the
+# request failed after the connector's own retries (250003, e.g. "Hit
+# non-retryable SSL error ... bad handshake: Unexpected EOF"), or the server
+# could not be reached (250005). Seen on a Beacon server laptop whose network
+# had just come back: the cached connection's route was dead, the query died
+# after 52 s and the case was queued as an error (01029305, 2026-12-01).
+_CONNECTION_LOST_ERRNOS = {250001, 250002, 250003, 250005}
+_CONNECTION_LOST_WORDS = ("ssl error", "bad handshake", "unexpected eof",
+                          "max retries exceeded", "connection aborted",
+                          "connection reset", "remote end closed connection")
+
+
+def _connection_lost(exc) -> bool:
+    """True for a network failure between this machine and Snowflake, as
+    opposed to an answer from Snowflake (a SQL error, an expired session)."""
+    if getattr(exc, "errno", None) in _CONNECTION_LOST_ERRNOS:
+        return True
+    msg = str(getattr(exc, "msg", None) or exc).lower()
+    return any(w in msg for w in _CONNECTION_LOST_WORDS)
+
+
 def _run_query(conn, sql_query, fetch_mode):
     cs = conn.cursor()
     try:
@@ -149,17 +171,25 @@ def _run_query(conn, sql_query, fetch_mode):
 
 
 def snowflake_query(passwd, sql_query, schema, fetch_mode="all"):
-    """Run a query on the cached connection. When Snowflake reports the
-    session as expired (a long-lived process reusing a connection hours
-    later), the cached connection is dropped and the query is run ONCE more
-    on a fresh login; any other error propagates unchanged."""
+    """Run a query on the cached connection. Two failures are answered by
+    dropping the cached connection and running the query ONCE more on a
+    fresh login: Snowflake reporting the session as expired (a long-lived
+    process reusing a connection hours later), and the network between this
+    machine and Snowflake failing (_connection_lost). The fresh login goes
+    through _get_connection, so it also falls back from the proxy to the
+    privatelink host. Any other error, and a second failure, propagate
+    unchanged. Safe to repeat: the account's role is read-only."""
     conn = _get_connection(passwd)
     try:
         return _run_query(conn, sql_query, fetch_mode)
     except Exception as e:
-        if not _session_expired(e):
+        if _session_expired(e):
+            why = "session expired"
+        elif _connection_lost(e):
+            why = "connection lost"
+        else:
             raise
-        print(f"  [Snowflake] session expired ({type(e).__name__}: {e}); "
+        print(f"  [Snowflake] {why} ({type(e).__name__}: {str(e)[:300]}); "
               "reconnecting and retrying the query once")
         _drop_connection(conn)
         conn = _get_connection(passwd)

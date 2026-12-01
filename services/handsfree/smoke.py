@@ -3941,15 +3941,19 @@ def smoke_identity() -> None:
 
 # ---------------------------------------------------------------- S20
 def smoke_snowflake_reconnect() -> None:
-    print("[S20] Snowflake: an expired session is re-opened once, other errors propagate")
+    print("[S20] Snowflake: an expired session or a lost connection is re-opened once, "
+          "other errors propagate")
     import services.snowflake_service as sf
     try:
-        from snowflake.connector.errors import ProgrammingError
+        from snowflake.connector.errors import OperationalError, ProgrammingError
     except Exception:  # the connector is an app dependency; stand in if absent
         class ProgrammingError(Exception):
             def __init__(self, msg="", errno=None, sqlstate=None):
                 super().__init__(msg)
                 self.msg, self.errno, self.sqlstate = msg, errno, sqlstate
+
+        class OperationalError(ProgrammingError):
+            pass
 
     expired = ProgrammingError(msg="Authentication token has expired.  The user must "
                                    "authenticate again.", errno=390114, sqlstate="08001")
@@ -4029,6 +4033,43 @@ def smoke_snowflake_reconnect() -> None:
         except ProgrammingError as e:
             check("S20.e only one reconnect is attempted; a second expiry surfaces",
                   e.errno == 390114 and len(made) == 3, str(len(made)))
+
+        # The error a Beacon server hit on 01029305 (2026-12-01): the cached
+        # connection's route was dead and the query got no answer.
+        def _lost():
+            return OperationalError(
+                msg="Hit non-retryable SSL error, HTTPSConnectionPool(host='x.snowflakecomputing.com', "
+                    "port=443): Max retries exceeded with url: /queries/v1/query-request "
+                    "(Caused by SSLError(SSLError(\"bad handshake: SysCallError(-1, 'Unexpected EOF')\")))",
+                errno=250003, sqlstate="08006")
+        check("S20.f 250003 / an SSL handshake cut short count as a lost connection; a SQL "
+              "error and an expired session do not",
+              sf._connection_lost(_lost())
+              and sf._connection_lost(RuntimeError("('Connection aborted.', RemoteDisconnected("
+                                                   "'Remote end closed connection without response'))"))
+              and not sf._connection_lost(ProgrammingError(msg="SQL compilation error",
+                                                           errno=1003, sqlstate="42000"))
+              and not sf._connection_lost(expired))
+
+        sf._snowflake_conn = sf._snowflake_passwd = sf._snowflake_conn_mode = None
+        made.clear()
+        plan[:] = [_lost()]           # the cached connection's first query gets no answer
+        row = sf.snowflake_query("pw", "select 4", "S", fetch_mode="one")
+        check("S20.g a lost connection is dropped and the query answered by a fresh one, "
+              "which stays cached",
+              row == ("row-from", 2) and len(made) == 2 and made[0].closed
+              and sf._snowflake_conn is made[1]
+              and made[0].executed == ["select 4"] and made[1].executed == ["select 4"],
+              str((row, len(made))))
+
+        plan[:] = [_lost()]           # lost again on the fresh connection: it surfaces
+        made[1].fail_with = _lost()
+        try:
+            sf.snowflake_query("pw", "select 5", "S", fetch_mode="one")
+            check("S20.h only one reconnect is attempted; a second lost connection surfaces", False)
+        except OperationalError as e:
+            check("S20.h only one reconnect is attempted; a second lost connection surfaces",
+                  e.errno == 250003 and len(made) == 3, str(len(made)))
     finally:
         sf._connect, sf._snowflake_conn, sf._snowflake_passwd, sf._snowflake_conn_mode = saved
 

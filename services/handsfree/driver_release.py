@@ -74,6 +74,49 @@ def parse_version(text, min_parts: int = 2) -> Optional[Version]:
     return None
 
 
+#: No number of an Intel Wi-Fi driver version is longer than three digits
+#: (24.90.2.1, 22.250.1.2). A longer one belongs to something else, nearly
+#: always a Windows build: "OS build 26200.6899", "10.0.26100.4351".
+_MAX_DRIVER_PART = 999
+#: A word right in front of a version that says whose version it is, when it
+#: is not the driver's ("BIOS 1.20", "OS build: 22.3").
+_OTHER_VERSION_LABELS = frozenset({"os", "windows", "win", "bios", "uefi", "ec", "kernel"})
+_LABEL_FILLER = frozenset({"build", "version", "ver", "v", "rev", "revision", "no", "number"})
+_WORD_RE = re.compile(r"[a-z][a-z0-9]*")
+
+
+def _labelled_as_other(prefix: str) -> bool:
+    """True when the text in front of a version names something other than the
+    driver: its last word, past filler such as "build" / "version", is one of
+    _OTHER_VERSION_LABELS and no number stands in between ("Windows 11
+    24.30.1.1": the 11 belongs to Windows, the version is left alone)."""
+    low = str(prefix or "").lower()
+    words = list(_WORD_RE.finditer(low))
+    while words and words[-1].group() in _LABEL_FILLER:
+        words.pop()
+    if not words or words[-1].group() not in _OTHER_VERSION_LABELS:
+        return False
+    return not re.search(r"\d", low[words[-1].end():])
+
+
+def parse_driver_version(text, min_parts: int = 2) -> Optional[Version]:
+    """parse_version for free text a person typed (the IPS form's "Found In
+    Build", a sentence of the thread): the first x.y[.z[.w]] that can be an
+    Intel Wi-Fi driver version. Skipped: a version with a number of four or
+    more digits, and one labelled as the OS's / BIOS's.
+    "OS build : 26200.6899" -> None; "OS 26100.4351, driver 24.30.1.1" ->
+    (24, 30, 1, 1); "24.30.1.1 (WW11)" -> (24, 30, 1, 1)."""
+    s = str(text or "")
+    for m in _VERSION_RE.finditer(s):
+        parts = [int(g) for g in m.groups() if g is not None]
+        if len(parts) < max(2, min(int(min_parts), 4)):
+            continue
+        if any(p > _MAX_DRIVER_PART for p in parts) or _labelled_as_other(s[:m.start()]):
+            continue
+        return tuple(parts) + (0,) * (4 - len(parts))
+    return None
+
+
 def format_version(v: Optional[Version]) -> str:
     return ".".join(str(int(x)) for x in v) if v else ""
 

@@ -37,7 +37,8 @@ from typing import Callable, Optional
 
 from . import bsod as _bsod
 from .driver_release import (branch_of, compare_branch, effective_latest_driver,
-                             format_version, parse_version, read_capture_driver_version)
+                             format_version, parse_driver_version, parse_version,
+                             read_capture_driver_version)
 
 # Cap agent runs per case: the UI chains one run per detected incident time;
 # headless we keep the two most relevant to bound cost.
@@ -335,10 +336,12 @@ _DRIVER_SOURCE_LABELS = {"system_info": "system_info.txt of the analysed WRT cap
 
 def _env_found_in_build(env: dict) -> str:
     """The driver version in the Environment Details form's "Found In Build"
-    answer (x.y.z.w, normalised), "" when absent or not a version."""
+    answer (x.y.z.w, normalised), "" when absent or not a driver version.
+    Customers also type the Windows build there ("OS build : 26200.6899",
+    case 01029305); parse_driver_version leaves those out."""
     for q, a in (env or {}).items():
         if re.search(r"found\s*in\s*build", str(q), re.IGNORECASE):
-            v = parse_version(a, min_parts=2)
+            v = parse_driver_version(a, min_parts=2)
             if v:
                 return format_version(v)
     return ""
@@ -881,7 +884,7 @@ class HandsfreeRunner:
         except Exception:
             capture = ""
         env_v = _env_found_in_build(analysis.env_detail or {})
-        reader_v = format_version(parse_version(
+        reader_v = format_version(parse_driver_version(
             (analysis.case_reader or {}).get("driver_version"), min_parts=4))
         try:
             latest, latest_src = effective_latest_driver(_bsod.handsfree_config())

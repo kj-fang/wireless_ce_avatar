@@ -608,6 +608,10 @@ def session_entry(p: dict) -> dict:
             # the apps that drew network power; and the same as text, as the
             # agent read it.
             "details": p.get("wake_evidence") or {},
+            # What ended the standby, time per PDC phase (XML reports), drain
+            # per hour, phase offenders, activators, HW-DRIPS (SoC) blockers,
+            # settings; a value the report does not carry says why.
+            "context": p.get("standby_context") or {},
             "summary": p.get("sleep_summary") or "",
         },
         "driver_log": {
@@ -618,6 +622,9 @@ def session_entry(p: dict) -> dict:
             "etl_decode_errors": p.get("etl_decode_errors") or [],
             "excerpt": p.get("excerpt_path") or "",
             "excerpt_lines": p.get("excerpt_lines") or 0,
+            # Counts over the whole excerpt (driver_log_stats): suspend/resume
+            # pairs, D3 time, wake reasons, OS command cadence, roams, scans.
+            "stats": p.get("log_stats") or {},
         },
         "finding": finding,
     }
@@ -652,7 +659,60 @@ def _report_html(markdown: str) -> str:
             "<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:1000px;margin:24px auto;"
             "padding:0 16px;line-height:1.5;color:#1f2937}table{border-collapse:collapse}"
             "td,th{border:1px solid #d1d5db;padding:4px 8px}pre,code{background:#f3f4f6}"
-            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}</style>" + body)
+            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}" + _CARD_CSS + _context_css() + _summary_css()
+            + "</style>"
+            "<div class='has-sleepstudy'>" + _session_cards(body) + "</div>")
+
+
+# Each session's section of report.html as a card, like the page's session
+# cards: title, coverage, Sleep Study evidence and counts folded, analysis.
+_CARD_CSS = (
+    "body{background:#f6f8fb}"
+    ".ss-session-card{background:#fff;border:1px solid #dbe3ef;border-radius:12px;padding:14px 20px;"
+    "margin:20px 0;box-shadow:0 1px 3px rgba(15,23,42,.06)}"
+    ".ss-session-card>h2:first-child{margin:2px 0 8px;color:#0b5cad;font-size:1.3rem;"
+    "border-bottom:1px solid #e5e7eb;padding-bottom:8px}"
+    ".ss-session-card h1{font-size:1.15rem;margin:18px 0 6px;color:#1f2937}"
+    ".ss-session-card h2:not(:first-child),.ss-session-card h3{font-size:1.02rem;margin:16px 0 6px;color:#1f2937}"
+    ".ss-session-card details{background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px;"
+    "padding:6px 12px;margin:8px 0}"
+    ".ss-session-card summary{cursor:pointer;font-weight:600;color:#0b5cad}"
+    ".ss-session-card table{width:100%;font-size:.9rem;margin:8px 0}"
+    ".ss-session-card th,.has-sleepstudy>table th{background:#f1f5f9;text-align:left}"
+    ".ss-session-card blockquote{margin:8px 0;padding:6px 12px;border-left:4px solid #f0b429;"
+    "background:#fff8e6;color:#5b4300}"
+)
+
+
+def _context_css() -> str:
+    from services import sleepstudy_context
+    return sleepstudy_context.CSS
+
+
+def _session_cards(body: str) -> str:
+    """report.html's body with each "#N Session ..." section wrapped in a
+    card; the sessions are the report's last sections."""
+    import re as _re
+    parts = _re.split(r'(?=<h2[^>]*>#\d+ Session )', body)
+    if len(parts) < 2:
+        return body
+    return parts[0] + "".join(f'<article class="ss-session-card">{part}</article>' for part in parts[1:])
+
+
+def _summary_css() -> str:
+    """The NW page's styles for the overall summary (.ss-* rules of
+    static/chatbot/css/base.css, bundled in the exe), so report.html shows
+    it as the page does; "" when the file is not there."""
+    import re as _re
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "static", "chatbot", "css", "base.css")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            css = _re.sub(r"/\*.*?\*/", "", fh.read(), flags=_re.S)
+    except OSError:
+        return ""
+    return "".join(f"{sel.strip()}{{{body}}}" for sel, body in _re.findall(r"([^{}@]+)\{([^{}]*)\}", css)
+                   if ".ss-" in sel)
 
 
 def write_outputs(out_dir: str, result: dict, markdown: str) -> None:
@@ -677,7 +737,8 @@ def default_out_dir() -> str:
 
 # ── Run ────────────────────────────────────────────────────────────────────────
 
-def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log=print) -> dict:
+def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log=print,
+        summary_llm=None) -> dict:
     """Analyse a validated job; returns the result.json contract."""
     from services import sleepstudy_analyzer as ssa
     from services import sleepstudy_pipeline as sp
@@ -743,6 +804,27 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                              else "not_found", "code": code, "message": reason, "finding": None})
     system = (sp.system_sessions(job["report"]) if job["report"] else
               {"bad_total": 0, "wireless": 0, "system": 0, "groups": []})
+    overall = overall_summary(job, points, system, summary_llm, log) if summary_llm is not None else ""
+    # The machine the report describes, and whether the driver log is from it.
+    from services import sleepstudy_context as sc
+    machine, system_card, machine_warnings = None, "", []
+    if payload:
+        identity = sc.system_identity(payload)
+        log_paths = [job["driver_log"]] + [src for p in points for src in p.get("driver_log_sources") or []]
+        if job["driver_log"] and os.path.isdir(job["driver_log"]):
+            # A capture folder handed in by its parent (WRT\<host>_<date>..., capture\<host>_...).
+            try:
+                log_paths += [os.path.join(job["driver_log"], n) for n in os.listdir(job["driver_log"])]
+            except OSError:
+                pass
+        check = sc.machine_check(identity, [x for x in log_paths if x])
+        fmt = str((payload.get("ReportInformation") or {}).get("SourceFormat") or "html")
+        machine = {**identity, "report_format": fmt, "machine_check": check}
+        system_card = sc.system_card_html(identity, check, fmt)
+        if check["status"] == "mismatch":
+            # In result.json's warnings; report.html shows it on the System card.
+            machine_warnings = [check["message"]]
+            log(f"⚠ {check['message']}")
     reach, reach_md = log_reach(job, payload)
     for line in reach_md.splitlines():
         if line.startswith("- "):
@@ -760,6 +842,9 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         "report": job["report"],
         "driver_log": job["driver_log"],
         "missing_driver_log": bool(job.get("missing_driver_log")),
+        # Computer, model, BIOS, OS, battery health, report format, and
+        # machine_check: match / mismatch / unknown with the driver log's computer.
+        "system": machine,
         "collection": job.get("collection"),
         "bad_sessions": {"total": system["bad_total"], "wireless": system["wireless"],
                          "system": system["system"],
@@ -768,11 +853,76 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                                              for g in system["groups"]]},
         "driver_log_reach": reach,
         "sessions": sessions,
-        "warnings": job_warnings + (final or {}).get("warnings", []),
+        "warnings": job_warnings + machine_warnings + (final or {}).get("warnings", []),
         "excerpt_dir": os.path.join(out_dir, "excerpts"),
-        "_markdown": ("".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
+        # Across all sessions: the conclusion, causes ranked with a session
+        # matrix, Sleep Study vs driver log, merged actions (as the NW page's
+        # closing report). "" for a dry run or when nothing was analysed.
+        "overall_summary": overall,
+        "overall_conclusion": overall_conclusion(overall),
+        "_markdown": ((f"{system_card}\n\n" if system_card else "")
+                      + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
+                      + (f"## Overall summary (all sessions)\n\n{overall}\n\n---\n\n" if overall else "")
                       + reach_md + (final or {}).get("markdown", "")),
     }
+
+
+def overall_conclusion(overall: str) -> str:
+    """The one-paragraph conclusion of the overall summary, as plain text."""
+    import html as _html
+    import re as _re
+    m = _re.search(r'ss-report-conclusion">.*?<p>(.*?)</p>', overall or "", _re.S)
+    return " ".join(_html.unescape(_re.sub(r"<[^>]+>", "", m.group(1))).split()) if m else ""
+
+
+def load_summary_llm(max_tokens: int = 2500):
+    """(llm_call, system prompt) for the closing report across sessions, as
+    the NW page makes it (sleepstudy_summary speclet); None without an LLM.
+    Needs set_up() to have run (load_agents)."""
+    from configs.global_configs import app_config
+    from services.chatbot.engine.speclet_defaults import conversation_speclet
+
+    llm = app_config.llm_helper
+    client = getattr(llm, "client", None) if llm else None
+    if client is None:
+        return None
+    model = getattr(llm, "model", "gpt-4.1")
+
+    def llm_call(system_prompt: str, user_message: str) -> str:
+        resp = client.chat.completions.create(
+            model=model, temperature=0.2, max_tokens=max_tokens,
+            messages=[{"role": "system", "content": system_prompt},
+                      {"role": "user", "content": user_message}])
+        return resp.choices[0].message.content or ""
+    agent = app_config.nw_analysis_agent
+    return llm_call, (conversation_speclet(agent, "sleepstudy_summary") if agent is not None else None)
+
+
+def overall_summary(job: dict, points: list, system: dict, summary_llm, log=print) -> str:
+    """The NW page's closing report (sleepstudy_pipeline.summarize_run) over
+    this run's sessions: one LLM call for the conclusion when a session was
+    analysed. "" when no session was analysed and no system session needs
+    reporting, or when it fails (a warning is logged; the run still succeeds)."""
+    from services import sleepstudy_pipeline as sp
+
+    findings, reports = {}, {}
+    for p in points:
+        if p.get("status") != sp.STATUS_ANALYZED:
+            continue
+        data = (p.get("agent_result") or {}).get("data")
+        summary = (str(data.get("root_cause_summary") or "") if isinstance(data, dict) else "")
+        findings[int(p["index"])] = summary or str(p.get("agent_report") or "")[:3000]
+        reports[int(p["index"])] = str(p.get("agent_report") or "")
+    if not findings and not system.get("system"):
+        return ""
+    llm_call, prompt = summary_llm
+    log(f"Writing the overall summary across {len(findings)} analysed session(s)…")
+    try:
+        return sp.summarize_run(job["report"], points, findings, llm_call if findings else None,
+                                system_prompt=prompt, sessions=system, reports=reports).strip()
+    except Exception as exc:          # noqa: BLE001 -- the sessions' results still stand
+        log(f"⚠ The overall summary could not be written: {type(exc).__name__}: {exc}")
+        return ""
 
 
 def log_reach(job: dict, payload: dict) -> tuple[dict, str]:
@@ -1053,6 +1203,8 @@ def _print_summary(result: dict, out_dir: str) -> None:
         _progress(f"Session {s.get('session_id')} [{s.get('device') or '-'}] {s.get('code')}"
                   + (f" · {cause}" if cause else "")
                   + (f": {text[:220]}{'…' if len(text) > 220 else ''}" if text else ""))
+    if result.get("overall_conclusion"):
+        _progress(f"Overall: {result['overall_conclusion']}")
     _progress(f"Report: {os.path.join(out_dir, 'report.html')}")
 
 
@@ -1087,10 +1239,12 @@ def _main(argv, out) -> int:
         case_id = job["case_id"]
         if job["collect"]:
             collect(job, out_dir, log=_progress)
-        factory = template = None
+        factory = template = summary_llm = None
         if not job["dry_run"]:
             factory, template = load_agents()
-        result = run(job, out_dir, agent_factory=factory, point_template=template, log=_progress)
+            summary_llm = load_summary_llm()
+        result = run(job, out_dir, agent_factory=factory, point_template=template, log=_progress,
+                     summary_llm=summary_llm)
         markdown = (f"# Sleep Study driver analysis\n\n"
                     f"_sleepstudy-analyze {TOOL_VERSION} · schema {SCHEMA_VERSION}"
                     + (f" · case {case_id}" if case_id else "") + "_\n\n"
@@ -1104,6 +1258,8 @@ def _main(argv, out) -> int:
                           "report": os.path.join(out_dir, "report.html"),
                           "sessions": counts,
                           "missing_driver_log": result.get("missing_driver_log", False),
+                          "overall_conclusion": result.get("overall_conclusion", ""),
+                          "machine_check": ((result.get("system") or {}).get("machine_check") or {}).get("status", "unknown"),
                           "findings": [{"session_id": s["session_id"], "device": s.get("device"),
                                         "code": s["code"],
                                         "summary": (s.get("finding") or {}).get("summary") or s.get("message") or ""}

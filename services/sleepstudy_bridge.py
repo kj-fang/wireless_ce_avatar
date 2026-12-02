@@ -110,6 +110,11 @@ def summary_text(result: dict) -> str:
              f"output in {result.get('_out_dir')}"]
     if result.get("message"):
         lines.append(result["message"])
+    if result.get("overall_conclusion"):
+        lines.append(f"Overall (all sessions): {result['overall_conclusion']}")
+    check = ((result.get("system") or {}).get("machine_check") or {})
+    if check.get("status") == "mismatch":
+        lines.append(f"WARNING: {check.get('message')}")
     for device, r in (result.get("driver_log_reach") or {}).items():
         lines.append(f"{'Wi-Fi' if device == 'wifi' else 'Bluetooth'} driver log reaches back to "
                      f"{'' if r.get('exact') else 'at least '}{r.get('from')}; bad sessions older than it: "

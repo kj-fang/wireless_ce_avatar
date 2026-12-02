@@ -153,6 +153,20 @@ def _session(e) -> dict:
         values.append({"Key": "Info.SwLowPowerStateTime", "Value": _num(e.get("LowPowerStateTime"))})
     if e.get("HwLowPowerStateTime") is not None:
         values.append({"Key": "Info.HwLowPowerStateTime", "Value": _num(e.get("HwLowPowerStateTime"))})
+    # Standby settings and counters, under the keys the HTML report uses.
+    for attr, key in (("DisconnectedStandby", "Settings.DisconnectedStandby"),
+                      ("EnergySaverPolicy", "Settings.EnergySaverInStandby"),
+                      ("IsHibernateEnabled", "Settings.Hibernate.IsHibernateEnabled"),
+                      ("HibernateTimeoutInSec", "Settings.Hibernate.HibernateTimeoutInSeconds"),
+                      ("StandbyTimeoutInSec", "Settings.StandbyTimeoutInSeconds"),
+                      ("DirectedDripsTransitionCount", "Info.DirectedDripsTransitionCount"),
+                      ("PreVetoCount", "Info.PreVetoCount")):
+        if e.get(attr) is not None:
+            values.append({"Key": key, "Value": e.get(attr)})
+    # What ended the standby, in more detail than the exit reason (XML only).
+    for attr in ("CsExitReasonPdcSignalReasonName", "CsExitReasonPdcSignalReasonDetails"):
+        if e.get(attr):
+            s[attr] = e.get(attr)
     s["Metadata"] = {"FriendlyName": "Detailed Session Information", "Values": values}
     top = []
     for tbs in _kids(e, "TopBlockers"):
@@ -162,8 +176,15 @@ def _session(e) -> dict:
                         "ActivityLevel": _ACTIVITY.get(str(tb.get("ActivityLevel", "")).lower(), 0),
                         "Type": tb.get("Type", ""), "ScenarioId": s["SessionId"]})
     s["TopBlockers"] = top or None
+    # PDC phases: each phase's time (100 ns, as the HTML's ActiveTime) and the
+    # phase offenders (e.g. "Maintenance Phase Offenders" > PDC Task Clients).
+    phases = _group(e, "Phases", "Phase", "PDC Phases")
+    for w in _kids(e, "Phases"):
+        phases["Blockers"] += [_blocker(pb) for pb in _kids(w, "PhaseBlockers")]
     s["BlockerGroups"] = [_group(e, "Activators", "Activator", "Activators"),
-                          _group(e, "Devices", "Device", "FX Devices")]
+                          _group(e, "Devices", "Device", "FX Devices"),
+                          phases,
+                          _group(e, "SocSubsystems", "Blocker", "SOC Subsystems")]
     s["SrumData"] = _srum(e)
     return s
 
@@ -219,8 +240,22 @@ def load_sleepstudy_xml(path: str) -> dict:
                 sessions.append(_session(e))
             elif _tag(e) == "OsStateInstance":
                 sessions.append(_os_state(e))
+    system = {}
+    for si in _kids(root, "SystemInformation"):
+        system = {_tag(c): (c.text or "").strip() for c in si}
+    batteries = []
+    for wrapper in _kids(root, "Batteries"):
+        for b in _kids(wrapper, "Battery"):
+            bat = {_tag(c): (c.text or "").strip() for c in b}
+            for key in ("DesignCapacity", "FullChargeCapacity", "CycleCount"):
+                bat[key] = _num(bat.get(key))
+            for key in ("LongTerm", "RelativeCapacity"):
+                bat[key] = str(bat.get(key, "")).lower() in ("1", "true")
+            batteries.append(bat)
     return {
         "ReportInformation": {**info, "UtcOffset": offset if offset is not None else info.get("UtcOffset"),
                               "SourceFormat": "xml"},
+        "SystemInformation": system,
+        "Batteries": batteries,
         "ScenarioInstances": sessions,
     }

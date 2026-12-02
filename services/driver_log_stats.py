@@ -1,0 +1,196 @@
+"""
+Counts over a whole Intel Wi-Fi driver-log excerpt, computed in code.
+
+The agent reads each skill's matched lines through a capped payload (a few
+hundred lines out of thousands), so it cannot count suspend/resume cycles,
+wake reasons or command rates itself without extrapolating from the first
+few cycles. These numbers are computed here over every line of the excerpt
+and handed to it as facts; the lines it reads stay the evidence.
+
+Works on the excerpt format the pipeline writes (MM/DD/YYYY-HH:MM:SS.mmm
+message) for both decoded Wi-Fi driver ETLs and WRT WiFiLogs, which log the
+same messages:
+    OS issued D0 Exit ... TargetState=<4>        (suspend)
+    OS issued D0 Entry ... PreviousState=<4>     (resume)
+    SUSPEND / RESUME FLOW STARTED / FINISHED      (driver flow time)
+    Wakeup due to: WAKEUP_BY_...                  (wake reason)
+    Got Command (M1 Message) NAME[n][0x..]        (an OS command)
+    Completing OID ... for Command NAME... = 0x.. (its completion status)
+    ROAM_REASON_..., ScanTrigger N                (roams and scans)
+Standard library only.
+"""
+from __future__ import annotations
+
+import re
+import statistics
+from datetime import datetime
+from typing import Optional
+
+_STAMP = re.compile(r"^(\d\d)/(\d\d)/(\d{4})-(\d\d):(\d\d):(\d\d)\.(\d{3}) ")
+_D0_EXIT = re.compile(r"OS issued D0 Exit\b")
+_D0_ENTRY = re.compile(r"OS issued D0 Entry\b")
+_FLOW = re.compile(r"#\s*-+\s*(SUSPEND|RESUME) FLOW (STARTED|FINISHED)")
+_WAKE = re.compile(r"Wakeup due to:\s*([A-Z0-9_]+)")
+_COMMAND = re.compile(r"Got Command \(M1 Message\)\s+([A-Z][A-Z0-9_]+)\[\d+\]\[(0x[0-9A-Fa-f]+)\]")
+_COMPLETE = re.compile(r"Completing OID .*?for Command\s+([A-Z][A-Z0-9_]+)\[.*?=\s*(0x[0-9A-Fa-f]+)")
+_ROAM = re.compile(r"\b(ROAM_REASON_[A-Z0-9_]+)")
+_SCAN = re.compile(r"\bTASK_SCAN\b.*?ScanTrigger[^0-9]{0,3}(\d+)")
+TOP_COMMANDS = 10
+# Commands closer than this are one burst (they often come in pairs); the
+# cadence a person cares about is between bursts.
+BURST_GAP_S = 1.0
+# One roam logs its reason on several lines: mentions this close are one roam.
+ROAM_DEDUP_S = 2.0
+
+
+def _time(line: str) -> Optional[datetime]:
+    m = _STAMP.match(line)
+    if not m:
+        return None
+    mo, d, y, hh, mm, ss, ms = (int(x) for x in m.groups())
+    return datetime(y, mo, d, hh, mm, ss, ms * 1000)
+
+
+def _spread(values: list[float]) -> dict:
+    if not values:
+        return {}
+    return {"min": round(min(values), 3), "median": round(statistics.median(values), 3),
+            "max": round(max(values), 3)}
+
+
+def compute(path: str) -> dict:
+    """The counts over the excerpt at `path`; {} when it holds none of the
+    messages above (e.g. a Bluetooth log)."""
+    first = last = None
+    exits, entries, wakes = [], [], {}
+    flows = {"SUSPEND": [], "RESUME": []}
+    started = {}
+    commands: dict = {}
+    failures: dict = {}
+    roams: dict = {}
+    scans: dict = {}
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    with fh:
+        for line in fh:
+            t = _time(line)
+            if t is None:
+                continue
+            first = first or t
+            last = t
+            if _D0_EXIT.search(line):
+                exits.append(t)
+            elif _D0_ENTRY.search(line):
+                entries.append(t)
+            m = _FLOW.search(line)
+            if m:
+                kind, step = m.groups()
+                if step == "STARTED":
+                    started[kind] = t
+                elif kind in started:
+                    flows[kind].append((t - started.pop(kind)).total_seconds())
+            m = _WAKE.search(line)
+            if m:
+                wakes[m.group(1)] = wakes.get(m.group(1), 0) + 1
+            m = _COMMAND.search(line)
+            if m:
+                name = f"{m.group(1)} [{m.group(2)}]"
+                commands.setdefault(name, []).append(t)
+            m = _COMPLETE.search(line)
+            if m and int(m.group(2), 16) != 0:
+                key = f"{m.group(1)} = {m.group(2)}"
+                failures[key] = failures.get(key, 0) + 1
+            m = _ROAM.search(line)
+            if m:
+                seen = roams.setdefault(m.group(1), [])
+                if not seen or (t - seen[-1]).total_seconds() > ROAM_DEDUP_S:
+                    seen.append(t)
+            m = _SCAN.search(line)
+            if m:
+                scans[m.group(1)] = scans.get(m.group(1), 0) + 1
+    if first is None or not (exits or entries or commands or wakes):
+        return {}
+
+    # Each D0 Exit paired with the next D0 Entry: one stay in D3.
+    events = sorted([(t, "exit") for t in exits] + [(t, "entry") for t in entries])
+    d3, open_exit = [], None
+    for t, kind in events:
+        if kind == "exit":
+            open_exit = open_exit or t
+        elif open_exit is not None:
+            d3.append((t - open_exit).total_seconds())
+            open_exit = None
+    span = (last - first).total_seconds()
+    # Time in D0 inside the excerpt: the device starts in D0 unless its first
+    # transition is a D0 Entry, and is in D3 between an Exit and the next Entry.
+    in_d0 = not events or events[0][1] == "exit"
+    d0_seconds, mark = 0.0, first
+    for t, kind in events:
+        if kind == "exit" and in_d0:
+            d0_seconds += (t - mark).total_seconds()
+            in_d0 = False
+        elif kind == "entry" and not in_d0:
+            mark, in_d0 = t, True
+    if in_d0:
+        d0_seconds += (last - mark).total_seconds()
+
+    ranked = sorted(commands.items(), key=lambda kv: -len(kv[1]))
+    top = []
+    for name, times in ranked[:TOP_COMMANDS]:
+        bursts = [times[0]]
+        for a, b in zip(times, times[1:]):
+            if (b - a).total_seconds() > BURST_GAP_S:
+                bursts.append(b)
+        gaps = [(b - a).total_seconds() for a, b in zip(bursts, bursts[1:])]
+        top.append({"command": name, "count": len(times), "bursts": len(bursts),
+                    "first": times[0].strftime("%H:%M:%S"), "last": times[-1].strftime("%H:%M:%S"),
+                    "median_interval_s": round(statistics.median(gaps), 1) if gaps else None})
+    return {
+        "from": first.strftime("%m/%d/%Y %H:%M:%S"), "to": last.strftime("%m/%d/%Y %H:%M:%S"),
+        "span_s": round(span, 1),
+        "d0_exits": len(exits), "d0_entries": len(entries),
+        "d3_stays": len(d3), "d3_seconds": _spread(d3), "d3_total_s": round(sum(d3), 1),
+        "d0_seconds_in_excerpt": round(d0_seconds, 1),
+        "d0_share_pct": round(100 * d0_seconds / span, 1) if span > 0 else None,
+        "suspend_flow_s": _spread(flows["SUSPEND"]), "resume_flow_s": _spread(flows["RESUME"]),
+        "wake_reasons": dict(sorted(wakes.items(), key=lambda kv: -kv[1])),
+        "os_commands_total": sum(len(v) for v in commands.values()),
+        "os_commands_distinct": len(commands),
+        "top_os_commands": top,
+        "failed_completions": dict(sorted(failures.items(), key=lambda kv: -kv[1])[:10]),
+        "roam_reasons": dict(sorted(((k, len(v)) for k, v in roams.items()), key=lambda kv: -kv[1])),
+        "scan_triggers": dict(sorted(scans.items(), key=lambda kv: -kv[1])),
+    }
+
+
+def to_text(stats: dict) -> str:
+    """The counts as lines an agent (or a person) reads."""
+    if not stats:
+        return ""
+    def spread(s):
+        return f"min {s['min']} s / median {s['median']} s / max {s['max']} s" if s else "none"
+    lines = [
+        f"Excerpt {stats['from']} → {stats['to'][11:]} ({stats['span_s']} s).",
+        f"D0 Exit (suspend) {stats['d0_exits']}, D0 Entry (resume) {stats['d0_entries']}; "
+        f"paired D3 stays {stats['d3_stays']}: {spread(stats['d3_seconds'])}, total {stats['d3_total_s']} s.",
+        f"Time in D0 inside the excerpt: {stats['d0_seconds_in_excerpt']} s"
+        + (f" ({stats['d0_share_pct']}%)." if stats['d0_share_pct'] is not None else "."),
+        f"Driver suspend flow: {spread(stats['suspend_flow_s'])}; resume flow: {spread(stats['resume_flow_s'])}.",
+        "Wake reasons: " + (", ".join(f"{k} ×{v}" for k, v in stats["wake_reasons"].items()) or "none logged") + ".",
+        f"OS commands received: {stats['os_commands_total']} ({stats['os_commands_distinct']} kinds). Most frequent:",
+    ]
+    lines += [f"  - {c['command']}: {c['count']}×"
+              + (f" in {c['bursts']} bursts" if c["bursts"] != c["count"] else "")
+              + f", {c['first']} to {c['last']}"
+              + (f", median {c['median_interval_s']} s between bursts" if c["median_interval_s"] is not None else "")
+              for c in stats["top_os_commands"]]
+    if stats["failed_completions"]:
+        lines.append("Completions with a non-zero status: "
+                     + ", ".join(f"{k} ×{v}" for k, v in stats["failed_completions"].items()) + ".")
+    if stats["roam_reasons"]:
+        lines.append("Roam reasons: " + ", ".join(f"{k} ×{v}" for k, v in stats["roam_reasons"].items()) + ".")
+    if stats["scan_triggers"]:
+        lines.append("TASK_SCAN by ScanTrigger: " + ", ".join(f"{k} ×{v}" for k, v in stats["scan_triggers"].items()) + ".")
+    return "\n".join(lines)

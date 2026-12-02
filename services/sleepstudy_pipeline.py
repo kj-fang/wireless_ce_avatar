@@ -1072,6 +1072,9 @@ class TimePoint:
     etl_candidates: list = field(default_factory=list)
     excerpt_path: str = ""
     excerpt_lines: int = 0
+    # Counts over the whole excerpt, computed in code (driver_log_stats):
+    # suspend/resume pairs, D3 time, wake reasons, OS command cadence.
+    log_stats: dict = field(default_factory=dict)
     driver_log_sources: list = field(default_factory=list)
     agent_result_type: str = ""
     agent_report: str = ""
@@ -2343,6 +2346,9 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
             ex = write_excerpt(hits, p.window_start, p.window_end, p.excerpt_path, max_lines=budget)
             p.excerpt_lines = ex["lines"]
             p.driver_log_sources = ex["sources"]
+            if ex["lines"] and p.device == ssa.DEVICE_WIFI:
+                from services import driver_log_stats
+                p.log_stats = driver_log_stats.compute(p.excerpt_path)
             if ex["truncated"]:
                 p.covered_until, p.stop_reason = ex["last"], "line_budget"
                 yield {"type": "step", "content": (
@@ -2395,6 +2401,16 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
                         f"\n\nThe window stops at {_fmt(p.window_end)}: the session runs to {_fmt(p.end)}, "
                         f"longer than the {SESSION_TIME_CAP.total_seconds() / 3600:.0f} h this analysis "
                         "reads. Nothing after that time was read.")
+                if p.log_stats:
+                    # The agent reads each skill's matches through a capped payload
+                    # (a few hundred of thousands of lines): it gets the counts here.
+                    from services import driver_log_stats
+                    p.issue_description += (
+                        f"\n\nDriver log counts, computed by the tool over all {ex['lines']} lines of the "
+                        "excerpt. Use these for every count, duration and rate (suspend/resume cycles, D3 "
+                        "time, wake reasons, how often a command arrives): the log lines you read are only a "
+                        "sample of each skill's matches, so do not count from them or extrapolate.\n"
+                        + driver_log_stats.to_text(p.log_stats))
                 yield {"type": "step", "content": (
                     f"{head}: {ex['lines']} lines → {DEVICE_LABELS[p.device]} agent…")}
                 yield from _agent_steps(p, agent_factory, max_steps, on_agent)
@@ -2843,6 +2859,10 @@ def render_point_markdown(p: dict) -> str:
         out.append(f"\n> {p['message']}")
     out += ["", "<details><summary>Sleep Study evidence</summary>", "",
             "```", p["sleep_summary"], "```", "</details>"]
+    if p.get("log_stats"):
+        from services import driver_log_stats
+        out += ["", "<details><summary>Driver log counts (whole excerpt)</summary>", "",
+                "```", driver_log_stats.to_text(p["log_stats"]), "```", "</details>"]
     if p["agent_report"]:
         out += ["", "### Driver log analysis", "", p["agent_report"]]
     return "\n".join(out)

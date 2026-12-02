@@ -181,8 +181,8 @@ def standby_context(raw: Optional[dict], battery: Optional[dict] = None) -> dict
                                                          key=lambda p: -p["pct"])}
     else:
         ctx["phases"] = {"status": "missing", "text": (
-            "Not in this report: time per PDC phase is recorded in the XML report "
-            "(powercfg /sleepstudy /xml), not in the HTML one.")}
+            "The report records no time per PDC phase for this session: HTML reports never do, and "
+            "XML reports (powercfg /sleepstudy /xml) only for sessions with DRIPS data.")}
     ctx["phase_offenders"] = offenders
 
     # Activators: who asked the system to stay up.

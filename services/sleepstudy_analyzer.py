@@ -425,7 +425,8 @@ def extract_wifi_content(session: dict) -> dict:
                     "activity_level": entry.get("ActivityLevel", 0),
                     "activity_label": activity_label(entry.get("ActivityLevel", 0)),
                     "active_time_pct": entry.get("ActiveTimePercent", 0),
-                    "active_time_us": entry.get("ActiveTime", 0),
+                    # Sleep Study ActiveTime is in 100 ns ticks, unlike Duration.
+                    "active_time_us": (entry.get("ActiveTime") or 0) // 10,
                     "metadata": entry.get("Metadata", {}).get("Values", []),
                     "blocking_buckets": entry.get("BlockingTimeBuckets", []),
                 }
@@ -714,7 +715,7 @@ def summarize_blocker(hit: dict) -> dict:
         "device": hit["device"],
         "activity_level": level,
         "activity_label": activity_label(level),
-        "active_time_us": tb.get("ActiveTime") or 0,
+        "active_time_us": (tb.get("ActiveTime") or 0) // 10,
         "active_time_pct": tb.get("ActiveTimePercent") or 0,
     }
 

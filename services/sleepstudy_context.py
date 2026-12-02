@@ -256,8 +256,8 @@ def context_text(ctx: dict) -> str:
     lines = [f"Ended by: {ctx['exit_reason'] or 'not recorded'}" + (f" ({ctx['exit_detail']})" if ctx["exit_detail"] else "") + ".",
              f"Drain per hour: {ctx['drain']['text']}"]
     ph = ctx["phases"]
-    lines.append("Time per PDC phase: " + (", ".join(f"{p['phase']} {p['pct']}%" for p in ph["items"])
-                                            if ph["status"] == "ok" else ph["text"]))
+    if ph["status"] == "ok":
+        lines.append("Time per PDC phase: " + ", ".join(f"{p['phase']} {p['pct']}%" for p in ph["items"]))
     for g in ctx["phase_offenders"]:
         lines.append(f"{g['group']}: " + ", ".join(
             f"{o['name']} {o['pct']}%" + (f" ({', '.join(o['under'])})" if o["under"] else "") for o in g["offenders"]))
@@ -291,8 +291,8 @@ def context_html(ctx: dict) -> str:
         legend = " ".join(f"<span><b style='background:{_PHASE_COLORS[i % len(_PHASE_COLORS)]}'></b>"
                           f"{esc(p['phase'])} {p['pct']}%</span>" for i, p in enumerate(ph["items"]))
         rows.append(("Time per PDC phase", f"<div class='ssx-bar'>{bar}</div><div class='ssx-legend'>{legend}</div>"))
-    else:
-        rows.append(("Time per PDC phase", f"<span class='ssx-muted'>{esc(ph['text'])}</span>"))
+    # A report without phase residency (the HTML one) gets no row: the JSON
+    # still says why (phases.status "missing").
     if ctx["phase_offenders"]:
         rows.append(("Phase offenders", "<br>".join(
             f"{esc(g['group'])}: " + ", ".join(
@@ -331,7 +331,9 @@ def system_card_html(identity: dict, check: dict, source_format: str) -> str:
     status = (check or {}).get("status", "unknown")
     banner = {
         "match": f"<div class='ssx-ok'>✔ {esc(check['message'])}</div>",
-        "mismatch": f"<div class='ssx-alert'>⚠ <b>Different machines.</b> {esc(check['message'])}</div>",
+        "mismatch": (f"<div class='ssx-alert'>⚠ <b>Different machines</b>: report from "
+                     f"{esc(check['report_computer'])}, driver log from {esc(', '.join(check['log_computers']))}"
+                     " — the log cannot explain this report.</div>"),
     }.get(status, f"<div class='ssx-note'>{esc((check or {}).get('message') or 'Machine not checked.')}</div>")
     return f"<div class='ssx-system'><div class='ssx-title'>System</div><div class='ssx-grid'>{grid}</div>{banner}</div>"
 
@@ -342,9 +344,11 @@ CSS = (
     ".ssx-title{font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#0b5cad;margin-bottom:8px}"
     ".ssx-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 16px}"
     ".ssx-cell span{display:block;font-size:.75rem;color:#64748b}.ssx-cell b{font-weight:600;color:#1f2937;word-break:break-word}"
-    ".ssx-alert{margin-top:10px;padding:8px 12px;border-radius:8px;background:#fef2f2;border:1px solid #fca5a5;color:#991b1b}"
-    ".ssx-ok{margin-top:10px;padding:6px 12px;border-radius:8px;background:#f0fdf4;border:1px solid #86efac;color:#166534}"
-    ".ssx-note{margin-top:10px;padding:6px 12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;color:#475569}"
+    ".ssx-alert,.ssx-ok,.ssx-note{display:inline-block;margin-top:8px;padding:2px 10px;border-radius:999px;"
+    "font-size:.8rem;line-height:1.6}"
+    ".ssx-alert{background:#fef2f2;border:1px solid #fca5a5;color:#991b1b}"
+    ".ssx-ok{background:#f0fdf4;border:1px solid #86efac;color:#166534}"
+    ".ssx-note{background:#f8fafc;border:1px solid #e2e8f0;color:#64748b}"
     ".ssx-context table{width:100%;border-collapse:collapse;font-size:.88rem;margin:0}"
     ".ssx-context th{width:190px;text-align:left;font-weight:600;color:#475569;background:transparent;border:0;"
     "border-top:1px solid #e5e7eb;padding:6px 8px;vertical-align:top}"

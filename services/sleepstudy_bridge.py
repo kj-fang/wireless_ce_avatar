@@ -16,19 +16,21 @@ reads its result.json -- so every caller gets the same analysis and output.
         run folder (*event-log-suspects*.json, or --suspects) gives the issue
         times: each event inside such a session is cut around, the rest of
         the session is not read; a session without one is read from its start.
-          IntelAvatar.exe sleepstudy-bridge from-mcs <run folder | plan.json> [--suspects F] [--report <xml|html>] [--logs <dir> | --collect]
+          IntelAvatar.exe sleepstudy-mcs <run folder | plan.json> [--suspects F] [--report <xml|html>] [--logs <dir> | --collect]
      b. its etl-findings describe its live ETW capture: the standby Windows
         confirmed in it (Kernel-Power 506/507) becomes the window, and its
         measurements (Wi-Fi time out of D3, Netwaw ISR/DPC counts) become
         evidence the driver-log agent has to explain. Run right after MCS, on
         the same machine, so the driver log still holds the capture:
-          IntelAvatar.exe sleepstudy-bridge from-mcs-etw <etl-findings.json> --collect
+          IntelAvatar.exe sleepstudy-mcs-etw <etl-findings.json> --collect
   2. Avatar's MCP service (Streamable HTTP): the adapter its task manager calls,
        async execute(task, progress) -> dict
   3. MCP over stdio, for any MCP client (MCS Analyzer already drives
      Microsoft's ETW MCP server this way; VS Code too):
-       IntelAvatar.exe sleepstudy-bridge mcp
+       IntelAvatar.exe sleepstudy-mcp
      stdout is the protocol channel: app.py routes here before it prints.
+
+(`sleepstudy-bridge from-mcs | from-mcs-etw | mcp` is the older spelling of these three.)
 
 Standard library only; JSON-RPC 2.0, one message per line.
 """
@@ -110,11 +112,15 @@ def summary_text(result: dict) -> str:
              f"output in {result.get('_out_dir')}"]
     if result.get("message"):
         lines.append(result["message"])
-    if result.get("overall_conclusion"):
-        lines.append(f"Overall (all sessions): {result['overall_conclusion']}")
-    check = ((result.get("system") or {}).get("machine_check") or {})
-    if check.get("status") == "mismatch":
-        lines.append(f"WARNING: {check.get('message')}")
+    if result.get("highlights"):
+        # The run at a glance, most important first (a machine mismatch, the overall conclusion...).
+        lines += ["Highlights:"] + [f"  * {h}" for h in result["highlights"]]
+    else:
+        if result.get("overall_conclusion"):
+            lines.append(f"Overall (all sessions): {result['overall_conclusion']}")
+        check = ((result.get("system") or {}).get("machine_check") or {})
+        if check.get("status") == "mismatch":
+            lines.append(f"WARNING: {check.get('message')}")
     for device, r in (result.get("driver_log_reach") or {}).items():
         lines.append(f"{'Wi-Fi' if device == 'wifi' else 'Bluetooth'} driver log reaches back to "
                      f"{'' if r.get('exact') else 'at least '}{r.get('from')}; bad sessions older than it: "
@@ -369,7 +375,7 @@ async def execute(task, progress) -> dict:
     """
     task.payload: source_path (the Sleep Study report, optional with collect),
     result_dir, fields {session_id, time (ISO 8601 with offset), question,
-    window_start, window_end, device, device_id, evidence, force, logs,
+    window_start, window_end, device, device_id, evidence, include_unflagged (or force), logs,
     collect, dry_run}. `progress(pct, message)` may be sync or async.
     Returns JSON; files are listed as {"file_id", "name", "size", "path"}
     inside result_dir, the shape the service lists.
@@ -381,7 +387,7 @@ async def execute(task, progress) -> dict:
                                             window_start=fields.get("window_start") or "",
                                             window_end=fields.get("window_end") or "",
                                             device=fields.get("device") or "", device_id=fields.get("device_id") or "",
-                                            evidence=fields.get("evidence"), force=bool(fields.get("force"))),
+                                            evidence=fields.get("evidence"), force=bool(fields.get("include_unflagged") or fields.get("force"))),
                    case_id=str(getattr(task, "task_id", "") or ""),
                    collect=bool(fields.get("collect")), dry_run=bool(fields.get("dry_run")))
     loop = asyncio.get_running_loop()
@@ -426,7 +432,8 @@ TOOL = {
             "device_id": {"type": "string", "description": "The device's ACPI path or name, as the caller knows it."},
             "evidence": {"type": "array", "items": {"type": "string"},
                          "description": "Findings of the caller's own analysis of that standby (e.g. ETW: Wi-Fi out of D3 169 s), for the driver log to explain."},
-            "force": {"type": "boolean", "description": "Analyse session_id even if it is not a bad wireless session."},
+            "include_unflagged": {"type": "boolean", "description": "Analyse session_id even if Sleep Study did not flag it as a bad wireless session (the result says \"not flagged\" instead of agreeing or disagreeing with Sleep Study)."},
+            "force": {"type": "boolean", "description": "Older name of include_unflagged."},
             "collect": {"type": "boolean", "description": "Collect the Intel Wi-Fi driver log from this machine."},
             "dry_run": {"type": "boolean", "description": "Check log coverage and cut the excerpts only, without the LLM."},
         },
@@ -440,7 +447,7 @@ def call_tool(args: dict, notify: Optional[Callable[[str], None]] = None) -> dic
                                             window_start=args.get("window_start") or "",
                                             window_end=args.get("window_end") or "",
                                             device=args.get("device") or "", device_id=args.get("device_id") or "",
-                                            evidence=args.get("evidence"), force=bool(args.get("force"))),
+                                            evidence=args.get("evidence"), force=bool(args.get("include_unflagged") or args.get("force"))),
                    collect=bool(args.get("collect")), dry_run=bool(args.get("dry_run")), case_id="mcp")
     result = run_analysis(job, on_line=notify)
     return {"content": [{"type": "text", "text": summary_text(result)}],
@@ -533,14 +540,17 @@ def _suspects_for(path: str, report: str, request: dict) -> Optional[dict]:
     return by_session
 
 
-def main(argv: list) -> int:
+def main(argv: list, flat: bool = False) -> int:
+    """`flat`: run as sleepstudy-mcs / sleepstudy-mcs-etw / sleepstudy-mcp, so usage names those."""
     import argparse
     _utf8_streams()
     ap = argparse.ArgumentParser(prog="sleepstudy-bridge", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("mcp", help="serve the analysis as an MCP tool over stdio")
-    m = sub.add_parser("from-mcs", help="analyse the Wi-Fi/BT sessions of an MCS Analyzer run")
+    progs = {"mcp": "sleepstudy-mcp", "from-mcs": "sleepstudy-mcs", "from-mcs-etw": "sleepstudy-mcs-etw"}
+    prog = (lambda cmd: {"prog": progs[cmd]}) if flat else (lambda cmd: {})
+    sub.add_parser("mcp", **prog("mcp"), help="serve the analysis as an MCP tool over stdio")
+    m = sub.add_parser("from-mcs", **prog("from-mcs"), help="analyse the Wi-Fi/BT sessions of an MCS Analyzer run")
     m.add_argument("request", metavar="run_folder_or_plan",
                    help="MCS Analyzer's run folder (outputs/<run_id>/), or its "
                         "<basename>-etw-investigation-plan-<date>.json (an etl-trace-request is read the same)")
@@ -556,7 +566,7 @@ def main(argv: list) -> int:
     m.add_argument("--question", default="")
     m.add_argument("--dry-run", action="store_true")
     m.add_argument("--out")
-    e = sub.add_parser("from-mcs-etw",
+    e = sub.add_parser("from-mcs-etw", **prog("from-mcs-etw"),
                        help="analyse the driver log over MCS Analyzer's live ETW capture (its etl-findings)")
     e.add_argument("request", metavar="etl_findings", help="MCS Analyzer's <basename>-etl-findings-<date>.json")
     e.add_argument("--report", default="", help="a Sleep Study report holding the capture (made by --collect if absent)")

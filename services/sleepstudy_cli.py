@@ -618,6 +618,9 @@ def session_entry(p: dict) -> dict:
             "etl_decode_errors": p.get("etl_decode_errors") or [],
             "excerpt": p.get("excerpt_path") or "",
             "excerpt_lines": p.get("excerpt_lines") or 0,
+            # Counts over the whole excerpt (driver_log_stats): suspend/resume
+            # pairs, D3 time, wake reasons, OS command cadence, roams, scans.
+            "stats": p.get("log_stats") or {},
         },
         "finding": finding,
     }
@@ -652,8 +655,38 @@ def _report_html(markdown: str) -> str:
             "<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:1000px;margin:24px auto;"
             "padding:0 16px;line-height:1.5;color:#1f2937}table{border-collapse:collapse}"
             "td,th{border:1px solid #d1d5db;padding:4px 8px}pre,code{background:#f3f4f6}"
-            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}" + _summary_css() + "</style>"
-            "<div class='has-sleepstudy'>" + body + "</div>")
+            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}" + _CARD_CSS + _summary_css() + "</style>"
+            "<div class='has-sleepstudy'>" + _session_cards(body) + "</div>")
+
+
+# Each session's section of report.html as a card, like the page's session
+# cards: title, coverage, Sleep Study evidence and counts folded, analysis.
+_CARD_CSS = (
+    "body{background:#f6f8fb}"
+    ".ss-session-card{background:#fff;border:1px solid #dbe3ef;border-radius:12px;padding:14px 20px;"
+    "margin:20px 0;box-shadow:0 1px 3px rgba(15,23,42,.06)}"
+    ".ss-session-card>h2:first-child{margin:2px 0 8px;color:#0b5cad;font-size:1.3rem;"
+    "border-bottom:1px solid #e5e7eb;padding-bottom:8px}"
+    ".ss-session-card h1{font-size:1.15rem;margin:18px 0 6px;color:#1f2937}"
+    ".ss-session-card h2:not(:first-child),.ss-session-card h3{font-size:1.02rem;margin:16px 0 6px;color:#1f2937}"
+    ".ss-session-card details{background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px;"
+    "padding:6px 12px;margin:8px 0}"
+    ".ss-session-card summary{cursor:pointer;font-weight:600;color:#0b5cad}"
+    ".ss-session-card table{width:100%;font-size:.9rem;margin:8px 0}"
+    ".ss-session-card th,.has-sleepstudy>table th{background:#f1f5f9;text-align:left}"
+    ".ss-session-card blockquote{margin:8px 0;padding:6px 12px;border-left:4px solid #f0b429;"
+    "background:#fff8e6;color:#5b4300}"
+)
+
+
+def _session_cards(body: str) -> str:
+    """report.html's body with each "#N Session ..." section wrapped in a
+    card; the sessions are the report's last sections."""
+    import re as _re
+    parts = _re.split(r'(?=<h2[^>]*>#\d+ Session )', body)
+    if len(parts) < 2:
+        return body
+    return parts[0] + "".join(f'<article class="ss-session-card">{part}</article>' for part in parts[1:])
 
 
 def _summary_css() -> str:

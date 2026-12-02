@@ -608,6 +608,10 @@ def session_entry(p: dict) -> dict:
             # the apps that drew network power; and the same as text, as the
             # agent read it.
             "details": p.get("wake_evidence") or {},
+            # What ended the standby, time per PDC phase (XML reports), drain
+            # per hour, phase offenders, activators, HW-DRIPS (SoC) blockers,
+            # settings; a value the report does not carry says why.
+            "context": p.get("standby_context") or {},
             "summary": p.get("sleep_summary") or "",
         },
         "driver_log": {
@@ -655,7 +659,8 @@ def _report_html(markdown: str) -> str:
             "<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:1000px;margin:24px auto;"
             "padding:0 16px;line-height:1.5;color:#1f2937}table{border-collapse:collapse}"
             "td,th{border:1px solid #d1d5db;padding:4px 8px}pre,code{background:#f3f4f6}"
-            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}" + _CARD_CSS + _summary_css() + "</style>"
+            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}" + _CARD_CSS + _context_css() + _summary_css()
+            + "</style>"
             "<div class='has-sleepstudy'>" + _session_cards(body) + "</div>")
 
 
@@ -677,6 +682,11 @@ _CARD_CSS = (
     ".ss-session-card blockquote{margin:8px 0;padding:6px 12px;border-left:4px solid #f0b429;"
     "background:#fff8e6;color:#5b4300}"
 )
+
+
+def _context_css() -> str:
+    from services import sleepstudy_context
+    return sleepstudy_context.CSS
 
 
 def _session_cards(body: str) -> str:
@@ -795,6 +805,26 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
     system = (sp.system_sessions(job["report"]) if job["report"] else
               {"bad_total": 0, "wireless": 0, "system": 0, "groups": []})
     overall = overall_summary(job, points, system, summary_llm, log) if summary_llm is not None else ""
+    # The machine the report describes, and whether the driver log is from it.
+    from services import sleepstudy_context as sc
+    machine, system_card, machine_warnings = None, "", []
+    if payload:
+        identity = sc.system_identity(payload)
+        log_paths = [job["driver_log"]] + [src for p in points for src in p.get("driver_log_sources") or []]
+        if job["driver_log"] and os.path.isdir(job["driver_log"]):
+            # A capture folder handed in by its parent (WRT\<host>_<date>..., capture\<host>_...).
+            try:
+                log_paths += [os.path.join(job["driver_log"], n) for n in os.listdir(job["driver_log"])]
+            except OSError:
+                pass
+        check = sc.machine_check(identity, [x for x in log_paths if x])
+        fmt = str((payload.get("ReportInformation") or {}).get("SourceFormat") or "html")
+        machine = {**identity, "report_format": fmt, "machine_check": check}
+        system_card = sc.system_card_html(identity, check, fmt)
+        if check["status"] == "mismatch":
+            # In result.json's warnings; report.html shows it on the System card.
+            machine_warnings = [check["message"]]
+            log(f"⚠ {check['message']}")
     reach, reach_md = log_reach(job, payload)
     for line in reach_md.splitlines():
         if line.startswith("- "):
@@ -812,6 +842,9 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         "report": job["report"],
         "driver_log": job["driver_log"],
         "missing_driver_log": bool(job.get("missing_driver_log")),
+        # Computer, model, BIOS, OS, battery health, report format, and
+        # machine_check: match / mismatch / unknown with the driver log's computer.
+        "system": machine,
         "collection": job.get("collection"),
         "bad_sessions": {"total": system["bad_total"], "wireless": system["wireless"],
                          "system": system["system"],
@@ -820,14 +853,15 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                                              for g in system["groups"]]},
         "driver_log_reach": reach,
         "sessions": sessions,
-        "warnings": job_warnings + (final or {}).get("warnings", []),
+        "warnings": job_warnings + machine_warnings + (final or {}).get("warnings", []),
         "excerpt_dir": os.path.join(out_dir, "excerpts"),
         # Across all sessions: the conclusion, causes ranked with a session
         # matrix, Sleep Study vs driver log, merged actions (as the NW page's
         # closing report). "" for a dry run or when nothing was analysed.
         "overall_summary": overall,
         "overall_conclusion": overall_conclusion(overall),
-        "_markdown": ("".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
+        "_markdown": ((f"{system_card}\n\n" if system_card else "")
+                      + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
                       + (f"## Overall summary (all sessions)\n\n{overall}\n\n---\n\n" if overall else "")
                       + reach_md + (final or {}).get("markdown", "")),
     }
@@ -1225,6 +1259,7 @@ def _main(argv, out) -> int:
                           "sessions": counts,
                           "missing_driver_log": result.get("missing_driver_log", False),
                           "overall_conclusion": result.get("overall_conclusion", ""),
+                          "machine_check": ((result.get("system") or {}).get("machine_check") or {}).get("status", "unknown"),
                           "findings": [{"session_id": s["session_id"], "device": s.get("device"),
                                         "code": s["code"],
                                         "summary": (s.get("finding") or {}).get("summary") or s.get("message") or ""}

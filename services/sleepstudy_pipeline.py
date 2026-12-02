@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from services import sleepstudy_analyzer as ssa
+from services import sleepstudy_context
 
 
 # ── Selection policy ───────────────────────────────────────────────────────────
@@ -1075,6 +1076,9 @@ class TimePoint:
     # Counts over the whole excerpt, computed in code (driver_log_stats):
     # suspend/resume pairs, D3 time, wake reasons, OS command cadence.
     log_stats: dict = field(default_factory=dict)
+    # The report's view of this standby beyond its blockers (sleepstudy_context):
+    # what ended it, time per PDC phase, drain per hour, activators, SoC blockers.
+    standby_context: dict = field(default_factory=dict)
     driver_log_sources: list = field(default_factory=list)
     agent_result_type: str = ""
     agent_report: str = ""
@@ -2019,6 +2023,7 @@ def _select(html_path: str, drip_threshold: float, max_points: int, per_device: 
 
 def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per_device: int):
     payload = ssa.load_sleepstudy(html_path)
+    battery = sleepstudy_context.system_identity(payload)["battery"]
     # Time points are the sessions a driver log can explain: a wireless RED
     # top blocker. Every other bad session is the "system" group below.
     collected = ssa.collect_sessions_from_payload(
@@ -2031,6 +2036,7 @@ def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per
     for p in points:
         p.sleep_summary = _sleep_summary(p, raw_by_id.get(p.session_id))
         p.wake_evidence = _wake_evidence(raw_by_id.get(p.session_id), p.device)
+        p.standby_context = sleepstudy_context.standby_context(raw_by_id.get(p.session_id), battery)
         p.utc_offset_minutes = session_utc_offset(raw_by_id.get(p.session_id), report_offset)
     return collected, points, _system_sessions(payload, drip_threshold)
 
@@ -2411,6 +2417,13 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
                         "time, wake reasons, how often a command arrives): the log lines you read are only a "
                         "sample of each skill's matches, so do not count from them or extrapolate.\n"
                         + driver_log_stats.to_text(p.log_stats))
+                if p.standby_context:
+                    p.issue_description += (
+                        "\n\nStandby context from the Sleep Study report (what ended the standby, time per "
+                        "PDC phase, drain, activators, HW-DRIPS blockers). Cross-check it with the driver log: "
+                        "say where the log explains it (e.g. an active NCSI or WNS activator against OS "
+                        "connectivity or notification requests in the log) and where it does not.\n"
+                        + sleepstudy_context.context_text(p.standby_context))
                 yield {"type": "step", "content": (
                     f"{head}: {ex['lines']} lines → {DEVICE_LABELS[p.device]} agent…")}
                 yield from _agent_steps(p, agent_factory, max_steps, on_agent)
@@ -2678,6 +2691,8 @@ def caller_point(payload: dict, request: dict, index: int) -> TimePoint:
         p.utc_offset_minutes = session_utc_offset(raw, report_offset)
         p.sleep_summary = _sleep_summary(p, raw)
         p.wake_evidence = _wake_evidence(raw, device)
+        p.standby_context = sleepstudy_context.standby_context(
+            raw, sleepstudy_context.system_identity(payload)["battery"])
         set_session_window(p)
         return p
 
@@ -2857,6 +2872,8 @@ def render_point_markdown(p: dict) -> str:
                 for f in p["driver_log_files"]]
     if p["message"]:
         out.append(f"\n> {p['message']}")
+    if p.get("standby_context"):
+        out += ["", sleepstudy_context.context_html(p["standby_context"])]
     out += ["", "<details><summary>Sleep Study evidence</summary>", "",
             "```", p["sleep_summary"], "```", "</details>"]
     if p.get("log_stats"):
@@ -3247,12 +3264,16 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         conclusion = "No driver logs were checked; this report reflects the Sleep Study evidence only."
 
     # ── Header ──
+    drains = [p["standby_context"]["drain"]["mw"] for p in points
+              if (p.get("standby_context") or {}).get("drain", {}).get("status") == "ok"]
+    drain_stat = ((f"{sum(drains) / len(drains):,.0f} mW", f"avg drain per hour · {len(drains)} battery session(s)")
+                  if drains else ("n/a", "avg drain per hour · not measurable (on AC, or simulated battery)"))
     if all_system:
         worst = [g["worst_sw"] for g in sessions["groups"] if g.get("worst_sw") is not None]
         stats = [("Not needed", "driver log check"),
                  (_pct(min(worst)) if worst else "N/A", "lowest SW DRIPS"),
                  (_short_detail(top_group["blocker"], 40) if top_group else "—", "leading blocker"),
-                 (sessions["system"], "system sessions")]
+                 (sessions["system"], "system sessions"), drain_stat]
         kicker, subtitle = ("MODERN STANDBY · PLATFORM ISSUE",
                             "No wireless session to explain: every bad session is blocked outside the wireless driver.")
     else:
@@ -3271,7 +3292,8 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                  (f"{n_checked} / {len(points)}", "sessions checked"),
                  (f"{held} / {judged}" if judged else "—", "Sleep Study cause held (fully or partly)"),
                  (sessions["system"], "system sessions") if sessions["system"]
-                 else (len(factor_rank), "driver-level causes found")]
+                 else (len(factor_rank), "driver-level causes found"),
+                 drain_stat]
         kicker = "MODERN STANDBY · DRIVER LOG CORRELATION"
         subtitle = (f"{sessions['bad_total']} bad session(s) on battery · {len(points)} wireless analysed · "
                     f"{sessions['system']} system")

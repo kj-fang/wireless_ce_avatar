@@ -1097,6 +1097,115 @@ def overall_conclusion(overall: str) -> str:
     return " ".join(_html.unescape(_re.sub(r"<[^>]+>", "", m.group(1))).split()) if m else ""
 
 
+MAX_HIGHLIGHT_SESSIONS = 5
+HIGHLIGHT_TEXT_CHARS = 200
+
+
+def _clip(text: str, limit: int = HIGHLIGHT_TEXT_CHARS) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def brief(result: dict) -> tuple[list, dict]:
+    """
+    (highlights, key_facts): the run at a glance, for the top of result.json.
+    key_facts are numbers and ids a program can use without reading the
+    sessions; highlights are the same in a few sentences, most important
+    first (a machine mismatch or a missing driver log before any finding).
+    Both are derived from the rest of the result, which stays the reference.
+    """
+    from services import sleepstudy_pipeline as sp
+
+    sessions = result.get("sessions") or []
+    system = result.get("system") or {}
+    check = system.get("machine_check") or {}
+    analysed = [s for s in sessions if s.get("finding")]
+    status_counts: dict = {}
+    for s in sessions:
+        status_counts[s.get("status") or "unknown"] = status_counts.get(s.get("status") or "unknown", 0) + 1
+    causes: dict = {}
+    agreement: dict = {}
+    for s in analysed:
+        f = s["finding"]
+        causes.setdefault(f.get("cause_category") or "Unknown", []).append(str(s.get("session_id")))
+        key = f.get("sleep_study_agreement") or "unclear"
+        agreement[key] = agreement.get(key, 0) + 1
+    not_analysed: dict = {}
+    for s in sessions:
+        if not s.get("finding") and s.get("status") not in ("dry_run",):
+            not_analysed.setdefault(s.get("code") or "unknown", []).append(str(s.get("session_id")))
+    drains = [((s.get("sleep_study") or {}).get("context") or {}).get("drain") or {} for s in sessions]
+    drains = [d["mw"] for d in drains if d.get("status") == "ok" and d.get("mw") is not None]
+    reach = result.get("driver_log_reach") or {}
+    facts = {
+        "computer": system.get("computer") or "",
+        "model": " ".join(x for x in (system.get("manufacturer"), system.get("model")) if x),
+        "report_format": system.get("report_format") or "",
+        "machine_check": check.get("status") or "unknown",
+        "driver_log_found": bool(result.get("driver_log")) and not result.get("missing_driver_log"),
+        "bad_sessions": {k: (result.get("bad_sessions") or {}).get(k, 0) for k in ("total", "wireless", "system")},
+        "sessions": {"total": len(sessions), "analysed": len(analysed), **status_counts},
+        "causes": [{"cause": c, "sessions": ids}
+                   for c, ids in sorted(causes.items(), key=lambda kv: (-len(kv[1]), kv[0]))],
+        "sleep_study_agreement": agreement,
+        "not_analysed": [{"code": c, "sessions": ids} for c, ids in not_analysed.items()],
+        "avg_drain_mw": round(sum(drains) / len(drains)) if drains else None,
+        "drain_sessions": len(drains),
+        "driver_log_reach": {d: {"from": r.get("from"), "exact": r.get("exact"),
+                                 "bad_sessions_older": len(r.get("bad_sessions_older") or [])}
+                             for d, r in reach.items()},
+    }
+
+    lines = []
+    if result.get("status") == "error":
+        return [f"Failed: {result.get('code')}: {_clip(result.get('message'), 300)}"], facts
+    if check.get("status") == "mismatch":
+        lines.append(f"⚠ {check.get('message')}")
+    if result.get("missing_driver_log"):
+        lines.append("⚠ No driver log was found: only the Sleep Study report was analysed.")
+    if result.get("overall_conclusion"):
+        lines.append(f"Overall: {_clip(result['overall_conclusion'], 400)}")
+    if len(analysed) > 1:
+        top = facts["causes"][:3]
+        lines.append("Causes: " + "; ".join(
+            f"{c['cause']} in {len(c['sessions'])} of {len(analysed)} ({', '.join(c['sessions'])})" for c in top))
+    for s in analysed[:MAX_HIGHLIGHT_SESSIONS]:
+        f, ss = s["finding"], s.get("sleep_study") or {}
+        drain = ((ss.get("context") or {}).get("drain") or {})
+        tags = [sp.DEVICE_LABELS.get(s.get("device"), s.get("device") or "")]
+        if ss.get("duration"):
+            tags.append(str(ss["duration"]))
+        if ss.get("sw_drips_pct") is not None:
+            tags.append(f"SW DRIPS {ss['sw_drips_pct']:.0f}%")
+        if drain.get("status") == "ok":
+            tags.append(f"{drain['mw']:,.0f} mW")
+        lines.append(f"Session {s.get('session_id')} ({', '.join(t for t in tags if t)}): "
+                     f"{f.get('cause_category')}: {_clip(f.get('summary'))} "
+                     f"[Sleep Study: {f.get('sleep_study_agreement')}]")
+    if len(analysed) > MAX_HIGHLIGHT_SESSIONS:
+        lines.append(f"…and {len(analysed) - MAX_HIGHLIGHT_SESSIONS} more analysed session(s) in sessions[].")
+    for item in facts["not_analysed"]:
+        first = next(s for s in sessions if str(s.get("session_id")) in item["sessions"]
+                     and (s.get("code") or "unknown") == item["code"])
+        ids = item["sessions"]
+        lines.append(f"Not analysed ({item['code']}): session {_id_list(ids)}: "
+                     f"{_clip(first.get('message'), 160) or 'see sessions[]'}")
+    if drains:
+        lines.append(f"Average battery drain in standby: {facts['avg_drain_mw']:,} mW "
+                     f"over {len(drains)} battery session(s).")
+    for device, r in reach.items():
+        older = r.get("bad_sessions_older") or []
+        if older:
+            lines.append(f"{sp.DEVICE_LABELS.get(device, device)} driver log reaches back to "
+                         f"{'' if r.get('exact') else 'at least '}{r.get('from')}: {len(older)} older bad "
+                         "session(s) cannot be analysed from it.")
+    if result.get("dry_run"):
+        lines.append(f"Dry run: {len(sessions)} session(s) selected and cut; no LLM call was made.")
+    if not sessions and not lines:
+        lines.append("No session needed a driver-log look.")
+    return lines, facts
+
+
 def load_summary_llm(max_tokens: int = 2500):
     """(llm_call, system prompt) for the closing report across sessions, as
     the NW page makes it (sleepstudy_summary speclet); None without an LLM.
@@ -1145,6 +1254,34 @@ def overall_summary(job: dict, points: list, system: dict, summary_llm, log=prin
     except Exception as exc:          # noqa: BLE001 -- the sessions' results still stand
         log(f"⚠ The overall summary could not be written: {type(exc).__name__}: {exc}")
         return ""
+
+
+MAX_LISTED_IDS = 12
+
+
+def _id_list(ids: list, limit: int = MAX_LISTED_IDS) -> str:
+    """Session ids for people: consecutive numbers as ranges (40–52), and past
+    `limit` entries a count of the rest (result.json keeps every id)."""
+    ids = [str(i) for i in ids]
+    if not ids:
+        return "none"
+    parts, run = [], []
+    for sid in ids:
+        if sid.isdigit() and run and run[-1].isdigit() and int(sid) == int(run[-1]) + 1:
+            run.append(sid)
+            continue
+        if run:
+            parts.append(run[0] if len(run) == 1 else f"{run[0]}–{run[-1]}")
+        run = [sid]
+    parts.append(run[0] if len(run) == 1 else f"{run[0]}–{run[-1]}")
+    if len(parts) <= limit:
+        return ", ".join(parts)
+    return f"{', '.join(parts[:limit])} … and {len(ids) - sum(_id_count(p) for p in parts[:limit])} more ({len(ids)} in all)"
+
+
+def _id_count(part: str) -> int:
+    lo, _, hi = part.partition("–")
+    return int(hi) - int(lo) + 1 if hi else 1
 
 
 def log_reach(job: dict, payload: dict) -> tuple[dict, str]:

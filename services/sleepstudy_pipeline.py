@@ -3326,7 +3326,7 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         judged = sum(v for k, v in agree_counts.items() if k not in ("unclear", NOT_FLAGGED))
         held = agree_counts.get("confirmed", 0) + agree_counts.get("partly", 0)
         held_stat = ((f"{held} / {judged}", "Sleep Study cause held (fully or partly)") if judged else
-                     ("—", "not flagged by Sleep Study (sessions asked for)") if unflagged else
+                     ("—", "No report cause to verify") if unflagged else
                      ("—", "Sleep Study cause held (fully or partly)"))
         stats = [(lead_name, lead_label),
                  (f"{n_checked} / {len(points)}", "sessions checked"),
@@ -3336,7 +3336,8 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                  drain_stat]
         kicker = "MODERN STANDBY · DRIVER LOG CORRELATION"
         subtitle = (f"{sessions['bad_total']} bad session(s) on battery · {len(points)} wireless analysed"
-                    + (f" ({unflagged} asked for, not flagged by Sleep Study)" if unflagged else "")
+                    + (f" · {unflagged} caller-selected session{'s' if unflagged != 1 else ''}"
+                       if unflagged else "")
                     + f" · {sessions['system']} system")
     out = ['<section class="ss-report">',
            '  <header class="ss-report-hero">',

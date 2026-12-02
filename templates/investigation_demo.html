@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="demo-token" content="{{ demo_token }}">
+  <title>Beacon / Multi-Agent Investigation</title>
+  <link rel="icon" href="{{ url_for('static', filename='handsfree_logo.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/investigation_demo.css') }}">
+  <script defer src="{{ url_for('static', filename='js/investigation_demo.js') }}"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="{{ url_for('static', filename='handsfree_logo.svg') }}" alt=""><strong>BEACON</strong><span class="divider"></span><span>Investigation Lab</span></div>
+    <span class="internal"><span class="status-dot"></span> Internal review only</span>
+  </header>
+  <main>
+    <div class="page-heading"><div><p class="eyebrow">LIVE WORKFLOW</p><h1>Multi-Agent Investigation</h1></div><div class="run-state" id="run-state" role="status">Ready</div></div>
+    <section class="input-section" aria-label="Case input">
+      <form id="case-form">
+        <div class="section-heading"><h2>Customer input</h2></div>
+        <label class="latest">Message<textarea id="comment" maxlength="4000" required placeholder="Enter a question or describe an issue..."></textarea></label>
+        <div class="context-inputs">
+          <label>History <span class="optional">optional</span><textarea id="history" placeholder="Earlier comment..."></textarea><span class="field-note">Separate comments with a blank line</span></label>
+          <label>Description <span class="optional">optional</span><textarea id="description" maxlength="16000" placeholder="Case context..."></textarea></label>
+        </div>
+        <div class="log-input"><label for="log-domain">Log type</label><select id="log-domain"><option value="wifi">Wi-Fi</option><option value="bt">Bluetooth</option></select><label for="log-excerpt">Parsed log excerpt <span class="optional">optional · up to 100,000 characters</span></label><textarea id="log-excerpt" maxlength="100000" placeholder="Paste a scoped, already-decoded Wi-Fi or Bluetooth log excerpt..."></textarea><span class="field-note">Used only for Debug cases. Log Agent may send log content to the configured model; selected lines and its report may be sent to Echo.</span></div>
+        <div class="form-footer"><span>Case text is sent to the configured Claude and Echo services.</span><button class="run-button" id="run-button" type="submit"><span aria-hidden="true">&#9654;</span> Run</button></div>
+      </form>
+    </section>
+    <section class="flow-section" aria-label="Agent workflow">
+      <div class="section-heading"><h2>Agent workflow</h2><div class="legend"><span><i class="ready-dot"></i>Ready</span><span><i class="working-dot"></i>Working</span><span><i class="done-dot"></i>Complete</span></div></div>
+      <div class="flow-layout">
+        <div class="flow-stage" id="flow-stage">
+          <svg id="flow-arrows" aria-hidden="true"><defs><marker id="arrow-head" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="none" stroke="currentColor"/></marker></defs></svg>
+          <button type="button" class="agent orchestrator selected" data-role="ORCHESTRATOR" aria-pressed="true"><span class="robot pilot" aria-hidden="true"><span class="antenna"></span><span class="head"><i></i><i></i><b></b></span><span class="body"><i></i></span></span><strong>Orchestrator</strong><span class="model">Claude + controller</span><span class="agent-status">Ready</span></button>
+          <button type="button" class="agent qa" data-role="QUESTION_ANSWER" aria-pressed="false"><span class="robot scholar" aria-hidden="true"><span class="antenna"></span><span class="head"><i></i><i></i><b></b></span><span class="body"><i></i></span></span><strong>Question Answer</strong><span class="model">Echo</span><span class="agent-status">Ready</span></button>
+          <button type="button" class="agent investigation" data-role="INVESTIGATION" aria-pressed="false"><span class="robot scout" aria-hidden="true"><span class="antenna"></span><span class="head"><i></i><i></i><b></b></span><span class="body"><i></i></span></span><strong>Investigation</strong><span class="model">Echo</span><span class="agent-status">Ready</span></button>
+          <button type="button" class="agent retrieval" data-role="EVIDENCE_RETRIEVAL" aria-pressed="false"><span class="robot searcher" aria-hidden="true"><span class="antenna"></span><span class="head"><i></i><i></i><b></b></span><span class="body"><i></i></span></span><strong>Evidence Retrieval</strong><span class="model">Claude + search</span><span class="agent-status">Ready</span></button>
+          <button type="button" class="agent log" data-role="LOG_ANALYZER" aria-pressed="false"><span class="robot analyst" aria-hidden="true"><span class="antenna"></span><span class="head"><i></i><i></i><b></b></span><span class="body"><i></i></span></span><strong>Log Analyzer</strong><span class="model">Beacon Wi-Fi / BT agent</span><span class="agent-status">Ready</span></button>
+          <div class="round-count" id="round-count">ROUND <strong>0 / 3</strong></div>
+        </div>
+        <aside class="activity" aria-label="Agent activity"><div class="activity-heading"><span class="eyebrow" id="activity-role">ORCHESTRATOR</span><span id="activity-status">Ready</span></div><h3 id="activity-title">Awaiting input</h3><div id="activity-log"><p class="empty">No activity yet.</p></div></aside>
+      </div>
+    </section>
+    <section class="result-section" aria-label="Investigation result">
+      <div class="section-heading"><h2>Review draft</h2><div class="result-meta"><span id="route-label">No route selected</span><span id="usage-label">No model calls</span></div></div>
+      <div id="error" role="alert" hidden></div>
+      <pre id="result" class="empty">No result yet.</pre>
+      <section id="evidence-details" aria-label="Evidence assessment" hidden><h3>Evidence assessment</h3><div id="evidence-list"></div></section>
+    </section>
+    <footer><span>BEACON / MULTI-AGENT LAB</span><span>No IPS access or automatic posting</span></footer>
+  </main>
+</body>
+</html>

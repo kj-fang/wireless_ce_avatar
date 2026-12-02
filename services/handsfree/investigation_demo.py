@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from .investigation_contracts import (
+    CaseState, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput, InvestigationOutput,
+    LogAnalyzerOutput,
+)
+from .investigation_controller import (
+    apply_classification, apply_investigation_plan, apply_log_analysis, apply_question_answer,
+    apply_retrieval, block_question_answer, finalize_review_draft, log_analysis_handoff,
+    finish_investigation, request_evidence, route_case,
+)
+from .investigation_echo import plan_next_step
+from .investigation_log_analyzer import MAX_WIFI_LOG_CHARS, analyze_with_beacon_agent, load_beacon_skills
+from .investigation_question import answer_question, classify_input
+from .investigation_retrieval import TextSource, evaluate_text_batches, retrieve_log_candidate, retrieve_text_evidence
+from .investigation_store import InvestigationStore
+
+
+def run_simulation(comment: str, keyword: str, root: Path) -> dict:
+    comment = comment.strip()
+    keyword = keyword.strip()
+    if not comment or not keyword:
+        raise ValueError("comment and keyword must not be empty")
+    now = datetime.now(timezone.utc)
+    state = CaseState.model_validate({
+        "case_id": "DEMO001", "run_id": "DEMO-RUN",
+        "customer_input": {"comment_id": "DEMO-COMMENT", "source_reference": "demo/comment", "text": comment},
+        "created_at": now, "updated_at": now, "source_snapshot": "demo-snapshot",
+    })
+    store = InvestigationStore(root)
+    store.save(state, expected_revision=None)
+    events = [state.status]
+
+    def persist(next_state: CaseState) -> CaseState:
+        saved = store.save(next_state, expected_revision=state.revision)
+        events.append(saved.status)
+        return saved
+
+    state = persist(route_case(state, "DEBUG_REQUIRED"))
+    request = EvidenceRequest.model_validate({
+        "request_id": "DEMO-REQUEST", "objective": "Search the supplied comment",
+        "requested_fact": keyword, "reason": "Demonstrate the evidence workflow",
+        "source_types": ["CUSTOMER_COMMENT"], "search_hints": [keyword],
+        "priority": "HIGH", "status": "PENDING", "created_by": "SIMULATED_INVESTIGATION",
+    })
+    state = persist(request_evidence(state, request))
+    matching = keyword.casefold() in comment.casefold()
+    evidence = []
+    if matching:
+        evidence.append(EvidenceItem.model_validate({
+            "evidence_id": "DEMO-EVIDENCE", "request_id": request.request_id,
+            "source_type": "CUSTOMER_COMMENT", "source_reference": "demo/comment",
+            "source_location": {}, "extracted_fact": f"The supplied comment contains: {keyword}",
+            "raw_excerpt": comment, "relevance": "DIRECT", "confidence": "HIGH",
+            "timestamp": now, "modality": "TEXT", "integrity_notes": "Simulated local input",
+            "content_hash": hashlib.sha256(comment.encode("utf-8")).hexdigest(), "access_scope": "case",
+        }))
+    retrieval = EvidenceRetrievalOutput.model_validate({
+        "schema_version": "1", "case_id": state.case_id, "run_id": state.run_id,
+        "handoff_id": "DEMO-RETRIEVAL", "state_revision": state.revision,
+        "role": "EVIDENCE_RETRIEVAL", "status": "FOUND" if matching else "NOT_FOUND",
+        "evidence_items": evidence,
+    })
+    state = persist(apply_retrieval(state, request.request_id, retrieval))
+    outcome = InvestigationOutput.model_validate({
+        "schema_version": "1", "case_id": state.case_id, "run_id": state.run_id,
+        "handoff_id": "DEMO-INVESTIGATION", "state_revision": state.revision,
+        "role": "INVESTIGATION", "status": "CONCLUDED" if matching else "NEED_CUSTOMER_INPUT",
+        "reason": "Simulation completed" if matching else "The search term was not found in the supplied comment",
+        "missing_information": [] if matching else [f"Information about {keyword}"],
+    })
+    state = persist(finish_investigation(state, outcome))
+    if matching:
+        draft = (f"The supplied customer comment contains '{keyword}' (source: demo/comment). "
+                 "This is a simulated search result, not a diagnosis. Human review is required.")
+    else:
+        draft = (f"Please provide information about '{keyword}'. "
+                 "This is a simulated request and requires human review.")
+    return {
+        "mode": "SIMULATION_ONLY", "model_usage": "NO_MODEL_CALL", "events": events,
+        "state": state.model_dump(mode="json"), "draft": draft, "review_required": True,
+    }
+
+
+def run_echo_sample(root: Path, *, ask: Callable[[str], str] | None = None) -> dict:
+    comment = "Synthetic example: Wi-Fi disconnects on channel 100 at 10:02."
+    now = datetime.now(timezone.utc)
+    state = CaseState.model_validate({
+        "case_id": "DEMO001", "run_id": "DEMO-ECHO-RUN",
+        "customer_input": {"comment_id": "DEMO-COMMENT", "source_reference": "demo/comment", "text": comment},
+        "created_at": now, "updated_at": now, "source_snapshot": "demo-snapshot",
+    })
+    store = InvestigationStore(root)
+    store.save(state, expected_revision=None)
+    events = [state.status]
+
+    def persist(next_state: CaseState) -> CaseState:
+        saved = store.save(next_state, expected_revision=state.revision)
+        events.append(saved.status)
+        return saved
+
+    state = persist(route_case(state, "DEBUG_REQUIRED"))
+    plan = plan_next_step(state, ask=ask)
+    state = persist(apply_investigation_plan(state, plan.output, plan.usage))
+    if state.status == "RETRIEVING":
+        request = state.evidence_requests[-1]
+        matched_hint = next((hint for hint in request.search_hints if hint.casefold() in comment.casefold()), None)
+        items = []
+        if matched_hint:
+            items.append(EvidenceItem.model_validate({
+                "evidence_id": "DEMO-EVIDENCE", "request_id": request.request_id,
+                "source_type": "CUSTOMER_COMMENT", "source_reference": "demo/comment", "source_location": {},
+                "extracted_fact": f"The supplied comment contains: {matched_hint}", "raw_excerpt": comment,
+                "relevance": "DIRECT", "confidence": "HIGH", "timestamp": now, "modality": "TEXT",
+                "integrity_notes": "Synthetic comment; literal match only",
+                "content_hash": hashlib.sha256(comment.encode("utf-8")).hexdigest(), "access_scope": "case",
+            }))
+        retrieval = EvidenceRetrievalOutput.model_validate({
+            "schema_version": "1", "case_id": state.case_id, "run_id": state.run_id,
+            "handoff_id": "DEMO-RETRIEVAL", "state_revision": state.revision,
+            "role": "EVIDENCE_RETRIEVAL", "status": "FOUND" if items else "NOT_FOUND",
+            "evidence_items": items,
+        })
+        state = persist(apply_retrieval(state, request.request_id, retrieval))
+        outcome = InvestigationOutput.model_validate({
+            "schema_version": "1", "case_id": state.case_id, "run_id": state.run_id,
+            "handoff_id": "DEMO-STOP", "state_revision": state.revision, "role": "INVESTIGATION",
+            "status": "INCONCLUSIVE", "reason": "Prototype stops after one Echo-led text retrieval",
+        })
+        state = persist(finish_investigation(state, outcome))
+    draft = ("Synthetic prototype only. Review the evidence and remaining information; "
+             "no diagnosis or customer message has been produced.")
+    reviewer_draft = draft
+    if state.echo_advice:
+        reviewer_draft += "\n\nEcho next-step suggestions (INTERNAL, reviewer only):\n"
+        reviewer_draft += "\n".join(f"- {item.next_step}" for item in state.echo_advice)
+    return {
+        "mode": "ECHO_SYNTHETIC_PROTOTYPE", "events": events,
+        "state": state.model_dump(mode="json"), "draft": draft, "review_required": True,
+        "reviewer_draft": reviewer_draft,
+        "reviewer_only": {"echo_next_steps": [item.model_dump(mode="json") for item in state.echo_advice]},
+    }
+
+
+def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask_investigation=None,
+                        history: list[str] | None = None, description: str = "",
+                        log_text: str = "", log_domain: str = "wifi",
+                        progress: Callable[[dict], None] | None = None) -> dict:
+    comment = comment.strip()
+    if not comment:
+        raise ValueError("question must not be empty")
+    if len(comment) > 4000:
+        raise ValueError("question must not exceed 4000 characters")
+    history = list(history or [])
+    if len(history) > 98 or any(not item.strip() or len(item) > 16000 for item in history):
+        raise ValueError("history must contain at most 98 non-empty comments of at most 16000 characters")
+    if len(description) > 16000:
+        raise ValueError("description must not exceed 16000 characters")
+    if not isinstance(log_text, str) or len(log_text) > MAX_WIFI_LOG_CHARS:
+        raise ValueError(f"parsed log excerpt must not exceed {MAX_WIFI_LOG_CHARS} characters")
+    if log_domain not in {"wifi", "bt"}:
+        raise ValueError("log domain must be wifi or bt")
+    now = datetime.now(timezone.utc)
+    state = CaseState.model_validate({
+        "case_id": "MANUAL001", "run_id": "MANUAL-RUN",
+        "customer_input": {"comment_id": "MANUAL-COMMENT", "source_reference": "manual/comment", "text": comment},
+        "created_at": now, "updated_at": now, "source_snapshot": "manual-snapshot",
+    })
+    store = InvestigationStore(root)
+    store.save(state, expected_revision=None)
+    events = [state.status]
+    sources = [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
+                          source_reference=f"manual/history/{index}", text=text)
+               for index, text in enumerate(history, 1)]
+    sources.append(TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
+                              source_reference="manual/comment", text=comment))
+    available_types = ["CUSTOMER_COMMENT"]
+    if description.strip():
+        sources.insert(0, TextSource(case_id=state.case_id, source_type="OTHER",
+                                     source_reference="manual/description", text=description))
+        available_types.append("OTHER")
+    source_counts = {source_type: sum(source.source_type == source_type for source in sources)
+                     for source_type in available_types}
+    if log_text.strip():
+        available_types.append("LOG_FILE")
+        source_counts["LOG_FILE"] = 1
+
+    def persist(next_state: CaseState) -> CaseState:
+        saved = store.save(next_state, expected_revision=state.revision)
+        events.append(saved.status)
+        return saved
+
+    def report(role: str, phase: str, message: str, **details) -> None:
+        if progress is not None:
+            progress({"role": role, "phase": phase, "message": message,
+                      "state": state.status, "round": state.current_round, **details})
+
+    report("ORCHESTRATOR", "started", "Classifying the latest customer comment")
+    classification = classify_input(state, llm)
+    decision = classification.decision
+    state = persist(apply_classification(state, decision.route if decision else None, classification.usage,
+                                         reason=decision.reason if decision else classification.error))
+    report("ORCHESTRATOR", "completed" if decision else "failed",
+           decision.reason if decision else classification.error,
+           route=state.route, usage=classification.usage.model_dump(mode="json"))
+    if state.status == "QUESTION_ANSWERING":
+        report("QUESTION_ANSWER", "started", "Querying Echo for a knowledge-base answer")
+        result = answer_question(state, ask=ask_question, formatter=llm)
+        if result.output:
+            state = persist(apply_question_answer(state, result.output, result.usage,
+                                                   formatter_usage=result.formatter_usage))
+        else:
+            state = persist(block_question_answer(state, result.usage, reason=result.error,
+                                                   formatter_usage=result.formatter_usage))
+        report("QUESTION_ANSWER", "completed" if result.output else "failed",
+               result.output.reason if result.output else result.error,
+               answer=result.output.answer if result.output else "",
+               usage=result.usage.model_dump(mode="json"),
+               formatter_usage=result.formatter_usage.model_dump(mode="json") if result.formatter_usage else None)
+    while state.status == "INVESTIGATING":
+        report("INVESTIGATION", "started", "Asking Echo to select the next investigation action")
+        plan = plan_next_step(state, ask=ask_investigation, available_source_types=tuple(available_types),
+                              available_source_counts=source_counts)
+        state = persist(apply_investigation_plan(state, plan.output, plan.usage))
+        report("INVESTIGATION", "failed" if plan.output.status == "BLOCKED" else "completed",
+               plan.output.reason, next_step=plan.output.next_step, usage=plan.usage.model_dump(mode="json"))
+        if state.status == "RETRIEVING":
+            request = state.evidence_requests[-1]
+            report("EVIDENCE_RETRIEVAL", "started", request.requested_fact, search_hints=request.search_hints)
+            if request.source_types == ["LOG_FILE"]:
+                retrieval = retrieve_log_candidate(
+                    state, request, case_id=state.case_id,
+                    source_reference=f"manual/{log_domain}-log", text=log_text,
+                )
+                state = persist(apply_retrieval(state, request.request_id, retrieval))
+                candidate = retrieval.log_candidates[0]
+                report("EVIDENCE_RETRIEVAL", "completed", "Found the supplied case log excerpt",
+                       model_usage="NO_MODEL_CALL", evidence_id=candidate.evidence_id,
+                       source_reference=candidate.source_reference)
+                handoff = log_analysis_handoff(state, candidate.evidence_id)
+                report("LOG_ANALYZER", "started", handoff.analysis_objective,
+                       source_reference=handoff.source_reference, evidence_id=handoff.evidence_id)
+                try:
+                    skills = load_beacon_skills(llm, log_domain)
+                    if not skills:
+                        log_usage = []
+                        log_output = LogAnalyzerOutput(
+                            schema_version="1", case_id=state.case_id, run_id=state.run_id,
+                            handoff_id="log-skills-unavailable", state_revision=state.revision,
+                            role="LOG_ANALYZER", status="ERROR",
+                            reason="Beacon log skills are unavailable; load the configured skills before analysis.",
+                        )
+                    else:
+                        log_output, log_usage = analyze_with_beacon_agent(
+                            log_text, handoff, state, llm, domain=log_domain, skills=skills,
+                        )
+                except Exception:
+                    log_usage = []
+                    log_output = LogAnalyzerOutput(
+                        schema_version="1", case_id=state.case_id, run_id=state.run_id,
+                        handoff_id="log-agent-error", state_revision=state.revision,
+                        role="LOG_ANALYZER", status="ERROR",
+                        reason="The Beacon Log Agent could not process this excerpt.",
+                    )
+                state = persist(apply_log_analysis(state, log_output, usage_calls=log_usage))
+                finding = log_output.finding
+                report("LOG_ANALYZER", "completed" if log_output.status == "COMPLETE" else "failed",
+                       log_output.reason or "Beacon Log Agent analysis completed; human review required",
+                       source_reference=handoff.source_reference, evidence_id=handoff.evidence_id,
+                       observations=[item.model_dump(mode="json") for item in finding.observations] if finding else [],
+                       interpretations=finding.interpretations if finding else [],
+                       unknowns=finding.unknowns if finding else [],
+                       usage_calls=[item.model_dump(mode="json") for item in log_usage],
+                       model_usage=None if log_usage else "NO_MODEL_CALL")
+                available_types.remove("LOG_FILE")
+                source_counts.pop("LOG_FILE")
+                continue
+            candidates = retrieve_text_evidence(state, request, sources, complete_source_types=set(available_types))
+            evaluated = evaluate_text_batches(
+                state, request, candidates, llm,
+                on_batch=lambda number, total: report("EVIDENCE_RETRIEVAL", "started",
+                                                      f"Assessing candidate batch {number}/{total}"),
+            )
+            retrieval = evaluated.output
+            state = persist(apply_retrieval(state, request.request_id, retrieval, usage_calls=evaluated.usage_calls))
+            assessment_details = [{"source_reference": item.input_reference, "relevance": item.decision,
+                                   "reason": item.reason} for item in retrieval.assessment_decisions]
+            evidence_details = [{"source_reference": item.source_reference, "excerpt": item.raw_excerpt,
+                                 "relevance": item.relevance} for item in retrieval.evidence_items]
+            report("EVIDENCE_RETRIEVAL", "failed" if state.status == "BLOCKED" else "completed",
+                   retrieval.reason or f"{len(retrieval.evidence_items)} source-backed results retained",
+                   search_status=retrieval.status,
+                   usage=evaluated.usage_calls[0].model_dump(mode="json") if len(evaluated.usage_calls) == 1 else None,
+                   usage_calls=[item.model_dump(mode="json") for item in evaluated.usage_calls]
+                               if len(evaluated.usage_calls) > 1 else [],
+                   model_usage=None if evaluated.usage_calls else "NO_MODEL_CALL",
+                   assessments=assessment_details, evidence=evidence_details)
+    report("ORCHESTRATOR", "started", "Validating references and assembling the internal review draft",
+           step="FINALIZING_DRAFT", model_usage="NO_MODEL_CALL")
+    state = persist(finalize_review_draft(state))
+    report("ORCHESTRATOR", "completed", "Draft ready for human technical review",
+           step="DRAFT_READY", draft_id=state.review_draft.draft_id,
+           technical_review_status=state.review_draft.technical_review_status, model_usage="NO_MODEL_CALL")
+    return {
+        "mode": "MANUAL_LIVE_TEST", "selected_route": decision.route if decision else None,
+        "classification_reason": decision.reason if decision else classification.error,
+        "final_route": state.route, "events": events, "state": state.model_dump(mode="json"),
+        "reviewer_draft": state.review_draft.body, "review_required": state.review_draft.review_required,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Isolated investigation prototype; no IPS calls.")
+    parser.add_argument("--comment", help="Synthetic customer comment for offline simulation")
+    parser.add_argument("--keyword", default="channel", help="Text to search in the comment")
+    parser.add_argument("--echo-sample", action="store_true", help="Call Echo with a fixed synthetic example")
+    parser.add_argument("--live-question", help="Manual synthetic input sent to the configured LLM and Echo")
+    parser.add_argument("--history", action="append", default=[], help="Earlier synthetic comment; may be repeated")
+    parser.add_argument("--description", default="", help="Synthetic case description")
+    args = parser.parse_args(argv)
+    if sum(value is not None and value is not False for value in (args.echo_sample, args.comment, args.live_question)) != 1:
+        parser.error("choose exactly one of --comment, --echo-sample or --live-question")
+    if args.live_question is not None and (not args.live_question.strip() or len(args.live_question.strip()) > 4000):
+        parser.error("--live-question must contain 1 to 4000 characters")
+    if args.live_question is None and (args.history or args.description):
+        parser.error("--history and --description require --live-question")
+    if (len(args.history) > 98 or any(not item.strip() or len(item) > 16000 for item in args.history)
+            or len(args.description) > 16000):
+        parser.error("history or description exceeds the text prototype limits")
+    try:
+        with tempfile.TemporaryDirectory(prefix="beacon_investigation_demo_") as root:
+            if args.live_question is not None:
+                try:
+                    from services.ace.cli import _build_llm
+                    llm = _build_llm(None)
+                except Exception:
+                    print("Unable to initialize the configured Avatar LLM; check VPN and key-share access.",
+                          file=sys.stderr)
+                    return 1
+                result = run_manual_question(args.live_question, Path(root), llm=llm,
+                                             history=args.history, description=args.description)
+            elif args.echo_sample:
+                result = run_echo_sample(Path(root))
+            else:
+                result = run_simulation(args.comment, args.keyword, Path(root))
+    except ValueError as error:
+        parser.error(str(error))
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

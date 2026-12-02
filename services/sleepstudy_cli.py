@@ -1089,6 +1089,64 @@ def _id_count(part: str) -> int:
     return int(hi) - int(lo) + 1 if hi else 1
 
 
+def overall_conclusion(overall: str) -> str:
+    """The one-paragraph conclusion of the overall summary, as plain text."""
+    import html as _html
+    import re as _re
+    m = _re.search(r'ss-report-conclusion">.*?<p>(.*?)</p>', overall or "", _re.S)
+    return " ".join(_html.unescape(_re.sub(r"<[^>]+>", "", m.group(1))).split()) if m else ""
+
+
+def load_summary_llm(max_tokens: int = 2500):
+    """(llm_call, system prompt) for the closing report across sessions, as
+    the NW page makes it (sleepstudy_summary speclet); None without an LLM.
+    Needs set_up() to have run (load_agents)."""
+    from configs.global_configs import app_config
+    from services.chatbot.engine.speclet_defaults import conversation_speclet
+
+    llm = app_config.llm_helper
+    client = getattr(llm, "client", None) if llm else None
+    if client is None:
+        return None
+    model = getattr(llm, "model", "gpt-4.1")
+
+    def llm_call(system_prompt: str, user_message: str) -> str:
+        resp = client.chat.completions.create(
+            model=model, temperature=0.2, max_tokens=max_tokens,
+            messages=[{"role": "system", "content": system_prompt},
+                      {"role": "user", "content": user_message}])
+        return resp.choices[0].message.content or ""
+    agent = app_config.nw_analysis_agent
+    return llm_call, (conversation_speclet(agent, "sleepstudy_summary") if agent is not None else None)
+
+
+def overall_summary(job: dict, points: list, system: dict, summary_llm, log=print) -> str:
+    """The NW page's closing report (sleepstudy_pipeline.summarize_run) over
+    this run's sessions: one LLM call for the conclusion when a session was
+    analysed. "" when no session was analysed and no system session needs
+    reporting, or when it fails (a warning is logged; the run still succeeds)."""
+    from services import sleepstudy_pipeline as sp
+
+    findings, reports = {}, {}
+    for p in points:
+        if p.get("status") != sp.STATUS_ANALYZED:
+            continue
+        data = (p.get("agent_result") or {}).get("data")
+        summary = (str(data.get("root_cause_summary") or "") if isinstance(data, dict) else "")
+        findings[int(p["index"])] = summary or str(p.get("agent_report") or "")[:3000]
+        reports[int(p["index"])] = str(p.get("agent_report") or "")
+    if not findings and not system.get("system"):
+        return ""
+    llm_call, prompt = summary_llm
+    log(f"Writing the overall summary across {len(findings)} analysed session(s)…")
+    try:
+        return sp.summarize_run(job["report"], points, findings, llm_call if findings else None,
+                                system_prompt=prompt, sessions=system, reports=reports).strip()
+    except Exception as exc:          # noqa: BLE001 -- the sessions' results still stand
+        log(f"⚠ The overall summary could not be written: {type(exc).__name__}: {exc}")
+        return ""
+
+
 def log_reach(job: dict, payload: dict) -> tuple[dict, str]:
     """
     How far back the driver log reaches, per device, with the report's bad

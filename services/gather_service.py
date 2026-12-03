@@ -48,6 +48,9 @@ the aggregate readers below (which list <root>/sessions without recursing)
 keep finding exe records while naturally excluding developer ones. Every
 record also states its own ``execution_mode``, so a file still describes
 itself if it is ever moved.
+The Beacon (Handsfree) rollup is the one reader that lists both: its server
+runs from source, so the records it must count live under ``developer/``
+(see ``_iter_handsfree_records``).
 A per-user subfolder makes "how many distinct people" a simple folder count,
 while attribution also travels inside every record (user_name field, and now
 execution_mode) so a flat DB load can ignore the folder structure entirely.
@@ -3060,30 +3063,54 @@ def compute_aggregates() -> dict:
     }
 
 
-def iter_handsfree_posts() -> Iterator[dict]:
-    """Yield Beacon post events (record_handsfree_post)."""
+def _iter_handsfree_records(kind: str) -> Iterator[dict]:
+    """Yield the Beacon records of one kind from BOTH builds' folders.
+
+    Unlike the chatbot readers above, which list the flat (exe) root only so
+    that developer runs stay out of the support numbers, the Beacon rollup
+    has to read ``developer/`` as well: the Beacon server is a source
+    checkout started by a scheduled task, so every `processed` event - the
+    denominator of the whole funnel - lives there, and so do the views and
+    posts of reviewers who run from source. Reading the flat root alone
+    reported an almost empty funnel while the server had processed dozens
+    of cases. One draft's records also span both folders (processed by the
+    source-run server, opened by a reviewer on the EXE), and the funnel can
+    only join them on `draft_id` when it is given both.
+
+    Each record still says which build wrote it (`execution_mode`), and
+    `_handsfree_stats` counts the records per build.
+    """
     try:
         root = _resolve_root()
     except Exception:
         return
-    event_dir = root / "handsfree_posts"
-    if not event_dir.exists():
-        return
-    for user_dir in event_dir.iterdir():
-        if not user_dir.is_dir():
+    for mode in _EXECUTION_MODES:
+        event_dir = _root_for_mode(root, mode) / kind
+        try:
+            user_dirs = list(event_dir.iterdir()) if event_dir.exists() else []
+        except OSError:
             continue
-        for f in user_dir.glob("*.json"):
-            try:
-                rec = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:
+        for user_dir in user_dirs:
+            if not user_dir.is_dir():
                 continue
-            if isinstance(rec, dict):
-                yield rec
+            for f in user_dir.glob("*.json"):
+                try:
+                    rec = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(rec, dict):
+                    yield rec
+
+
+def iter_handsfree_posts() -> Iterator[dict]:
+    """Yield Beacon post events (record_handsfree_post), of both builds."""
+    yield from _iter_handsfree_records("handsfree_posts")
 
 
 def _handsfree_stats() -> dict:
     """Rollup of the Beacon post events: how many posts, by whom, from which
-    page, with what visibility, and how often the suggestion was edited."""
+    page, with what visibility, and how often the suggestion was edited.
+    Covers the records of both builds (see _iter_handsfree_records)."""
     by_via: Counter = Counter()
     by_visibility: Counter = Counter()
     by_mode: Counter = Counter()
@@ -3094,8 +3121,15 @@ def _handsfree_stats() -> dict:
     similarity_sum = 0.0
     cases: set = set()
     posts = list(iter_handsfree_posts())
+    funnel_records = list(iter_handsfree_events())
+    # Which build wrote the records behind these numbers, by the record's own
+    # field; a record from before the field existed is counted as "unknown".
+    by_build: dict[str, dict] = defaultdict(lambda: {"post_events": 0, "funnel_records": 0})
+    for key, records in (("post_events", posts), ("funnel_records", funnel_records)):
+        for rec in records:
+            by_build[str(rec.get("execution_mode") or "unknown")][key] += 1
     try:
-        funnel = handsfree_funnel(posts, list(iter_handsfree_events()))
+        funnel = handsfree_funnel(posts, funnel_records)
     except Exception as e:
         print(f"[gather] handsfree funnel skipped: {e}")
         funnel = {}
@@ -3139,6 +3173,7 @@ def _handsfree_stats() -> dict:
         "by_visibility": dict(by_visibility),
         "by_draft_mode": dict(by_mode),
         "by_backend": dict(by_backend),
+        "by_execution_mode": {mode: dict(counts) for mode, counts in sorted(by_build.items())},
         "by_user": {
             user_name: {
                 "posts": data["posts"],
@@ -3158,24 +3193,8 @@ def _handsfree_stats() -> dict:
 def iter_handsfree_events() -> Iterator[dict]:
     """Yield Beacon funnel records: the events of record_handsfree_event and
     the per-day "listed" files of record_handsfree_listed (told apart by
-    `record_type`)."""
-    try:
-        root = _resolve_root()
-    except Exception:
-        return
-    event_dir = root / "handsfree_events"
-    if not event_dir.exists():
-        return
-    for user_dir in event_dir.iterdir():
-        if not user_dir.is_dir():
-            continue
-        for f in user_dir.glob("*.json"):
-            try:
-                rec = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if isinstance(rec, dict):
-                yield rec
+    `record_type`), of both builds."""
+    yield from _iter_handsfree_records("handsfree_events")
 
 
 # A queued draft nobody has opened after this many days counts as backlog.

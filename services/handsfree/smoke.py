@@ -6391,14 +6391,11 @@ def smoke_post_tracking(tmp: Path) -> None:
         d12 = _ips_draft("01100012")
         r12 = orch.approve_and_post(d12["draft_id"], via="beacon_page")
         gather.record_handsfree_post = real_record
-        # The rollup reads the flat root (the packaged build's records); this
-        # source run wrote under developer/, so point it there for the count.
+        # This source run wrote under developer/. The Beacon rollup reads both
+        # builds' folders (the server itself is a source run), so it is asked
+        # at the real root, with nothing pointed at developer/ by hand.
         _settle_gather_writes()
-        gather._root_cache = gather._mode_root(root)
-        try:
-            stats = gather._handsfree_stats()
-        finally:
-            gather._root_cache = root
+        stats = gather._handsfree_stats()
     finally:
         gather.record_handsfree_post = real_record_fn
         orch._store, orch.IpsClient, orch._signed_in_identity, uic.UiCommenter, ol.Outlook = orig
@@ -6460,10 +6457,13 @@ def smoke_post_tracking(tmp: Path) -> None:
 
     check("S32.d tracking never gets in the way: with collection switched off for this machine nothing "
           "is written and the post still succeeds; a tracking failure does not fail the post; the "
-          "rollup counts posts by page, visibility and editing",
+          "rollup counts posts by page, visibility and editing, and finds the records of a source "
+          "run (the Beacon server) under developer/ without being pointed there",
           r11["ok"] is True and r12["ok"] is True and len(recs) == before_off
           and "01100011" not in by and "01100012" not in by
           and stats["posts"] == 8 and stats["failed_posts"] == 1 and stats["total_events"] == 9
+          and stats["by_execution_mode"].get("developer", {}).get("post_events") == 9
+          and "exe" not in stats["by_execution_mode"]
           and stats["by_via"] == {"beacon_page": 4, "home_dashboard": 2, "auto_post": 1, "api": 1}
           and stats["by_visibility"] == {"internal": 5, "external": 2, "email": 1}
           and stats["edited_posts"] == 3 and stats["posted_as_suggested"] == 5

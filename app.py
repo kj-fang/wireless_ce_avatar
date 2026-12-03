@@ -2,6 +2,7 @@ from flask import Flask
 from flask_socketio import SocketIO
 import argparse
 import json
+import logging
 import os
 import sys
 import webbrowser
@@ -38,6 +39,10 @@ if '--tray-mode' not in sys.argv:
     _log_path = _setup_file_logging()
     if _log_path:
         print(f"📝 Log file: {_log_path}")
+
+# Shared "avatar" logger — writes straight to avatar.log, bypassing the noisy
+# print()/_TeeStream path, for any debug-level detail that shouldn't echo to terminal.
+_logger = logging.getLogger("avatar")
 
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
@@ -271,9 +276,13 @@ def create_app():
     blueprints.automation.automation_routes.register_socketio_handlers(socketio)
     blueprints.llm.llm_routes.register_socketio_handlers(socketio)
 
-    print("📋 Registered routes:")
-    for rule in app.url_map.iter_rules():
-        print(f"  {rule.endpoint}: {rule.rule}")
+    rules = list(app.url_map.iter_rules())
+    print(f"📋 Registered routes: {len(rules)} routes")
+    # Full per-route detail is noisy for the terminal; keep it in avatar.log only.
+    # Guard skips the loop + f-string formatting entirely when DEBUG isn't enabled.
+    if _logger.isEnabledFor(logging.DEBUG):
+        for rule in rules:
+            _logger.debug(f"  {rule.endpoint}: {rule.rule}")
 
     return app, socketio
 

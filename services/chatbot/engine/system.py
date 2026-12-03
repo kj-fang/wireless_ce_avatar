@@ -16,6 +16,7 @@ import json
 import hashlib
 import shutil
 import threading
+import logging
 from bisect import bisect_left, bisect_right
 import importlib.util
 import xml.etree.ElementTree as ET
@@ -36,6 +37,9 @@ from utils.log_parser_preprocess import (
     group_similar_logs,
 )
 
+# Shared "avatar" logger — writes straight to avatar.log, bypassing the noisy
+# print()/_TeeStream path, for any debug-level detail that shouldn't echo to terminal.
+_logger = logging.getLogger("avatar")
 
 # ---------------------------------------------------------
 # 0. Local cache sync
@@ -441,7 +445,10 @@ def load_skills_from_yaml(yaml_path: str) -> Dict[str, "Skill"]:
             tat_path=None,
             expert_rules=expert_rules,
         )
-        print(f"  📌 YAML Skill loaded: {key:<30} {len(keywords):>3} keywords")
+        # print(f"  📌 YAML Skill loaded: {key:<30} {len(keywords):>3} keywords")
+
+        if _logger.isEnabledFor(logging.DEBUG):
+            _logger.debug(f"  📌 YAML Skill loaded: {key:<30} {len(keywords):>3} keywords")
 
     if not skills:
         raise ValueError(f"No valid skills found in {yaml_path}")

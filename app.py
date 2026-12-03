@@ -8,19 +8,27 @@ import webbrowser
 
 # Command-line tools for other teams start before anything below prints to
 # stdout or starts the web app: their stdout is a result (one JSON line) or,
-# for `sleepstudy-bridge mcp`, the MCP protocol channel.
+# for `sleepstudy-mcp`, the MCP protocol channel.
 #   IntelAvatar.exe sleepstudy-analyze ...   analyse (services/sleepstudy_cli.py)
 #   IntelAvatar.exe sleepstudy-collect ...   collect the Wi-Fi driver log only
-#   IntelAvatar.exe sleepstudy-bridge ...    MCS Analyzer hand-off, MCP server
+#   IntelAvatar.exe sleepstudy-mcs ...       MCS Analyzer run folder or plan (services/sleepstudy_bridge.py)
+#   IntelAvatar.exe sleepstudy-mcs-etw ...   MCS Analyzer live ETW capture (its etl-findings)
+#   IntelAvatar.exe sleepstudy-mcp           MCP server over stdio
+# `sleepstudy-bridge from-mcs | from-mcs-etw | mcp` is the older spelling of the last three.
+_SLEEPSTUDY_BRIDGE = {"sleepstudy-mcs": "from-mcs", "sleepstudy-mcs-etw": "from-mcs-etw", "sleepstudy-mcp": "mcp"}
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in (
-        "sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-bridge"):
-    if sys.argv[1] == "sleepstudy-bridge":
+        "sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-bridge", *_SLEEPSTUDY_BRIDGE):
+    _argv = sys.argv[2:]
+    if sys.argv[1] in _SLEEPSTUDY_BRIDGE:
+        from services.sleepstudy_bridge import main as _tool
+        _argv = [_SLEEPSTUDY_BRIDGE[sys.argv[1]]] + _argv
+    elif sys.argv[1] == "sleepstudy-bridge":
         from services.sleepstudy_bridge import main as _tool
     elif sys.argv[1] == "sleepstudy-collect":
         from services.sleepstudy_cli import collect_main as _tool
     else:
         from services.sleepstudy_cli import main as _tool
-    sys.exit(_tool(sys.argv[2:]))
+    sys.exit(_tool(_argv, flat=True) if sys.argv[1] in _SLEEPSTUDY_BRIDGE else _tool(_argv))
 
 # Force UTF-8 stdout/stderr so emoji print() calls don't crash on Windows
 # cp1252 consoles (this is undone by cachelib/flask-session locale init).
@@ -349,6 +357,11 @@ if __name__ == "__main__":
         if existing:
             _reuse_existing_avatar(existing['url'], existing['pid'], startup_path)
         sys.exit(0)    
+    if handsfree_role == 'server':
+        # Task Scheduler starts the server at boot, possibly before Wi-Fi/VPN:
+        # the keys are read once, so booting without them breaks it until a restart.
+        from services.handsfree.scheduler import wait_until_server_can_boot
+        wait_until_server_can_boot()
     # Create / refresh the Windows Startup shortcut so the app auto-starts on login
     ensure_startup_shortcut()
 

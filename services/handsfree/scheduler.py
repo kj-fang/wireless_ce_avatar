@@ -7,6 +7,9 @@ Config (HandsfreeStore config.json):
     auto_check_host      str                        machine that pressed Start: the
                                                     config is shared, only that
                                                     machine runs the rounds
+    server_host          str                        the one machine allowed to run
+                                                    automatic scans and serve case
+                                                    requests; empty = any server role
     auto_check_max_cases int                        cases per round (newest first)
     auto_source          "owner" | "list_view" | "owners_file"
                                                     what a round scans (default owner)
@@ -157,9 +160,71 @@ def role_mismatch(wanted: str, running: str, instance_url: str = "") -> str:
             "window), then start the Beacon Server again.")
 
 
-def can_schedule_here() -> bool:
-    """Only the server role may start the schedule (and run its rounds)."""
-    return role() == "server"
+def pinned_server(cfg: Optional[dict] = None) -> str:
+    """The shared config's server_host (casefolded), "" when unset."""
+    if cfg is None:
+        try:
+            cfg = _store().load_config()
+        except Exception:
+            return ""        # share unreachable: every tick and request reads it again
+    return str(cfg.get("server_host") or "").strip().casefold()
+
+
+def auto_scan_refusal(cfg: Optional[dict] = None) -> str:
+    """Why this machine may not run an automatic scan (Start/Stop, Run now,
+    round settings, a CLI round), or "" when it may."""
+    pinned = pinned_server(cfg)
+    if not pinned or pinned == _this_host():
+        return ""
+    return (f"automatic scans run only on the Beacon server ({pinned}). On this PC use "
+            "'Analyze this case': the server analyzes the case and the draft shows in the queue.")
+
+
+def can_schedule_here(cfg: Optional[dict] = None) -> bool:
+    """Only the server role may start the schedule, run its rounds and serve
+    the case requests - and only on server_host when one is set."""
+    return role() == "server" and not auto_scan_refusal(cfg)
+
+
+_BOOT_RETRY_S = 30
+
+
+def server_boot_problems() -> list[str]:
+    """What a Beacon server cannot work without yet: the keys share (read once
+    at boot for Snowflake and the LLM), the Handsfree shared folder and a
+    network route to Snowflake. [] when all of them answer."""
+    from configs.path_configs import KEY_PATH_bkup, KEY_PATH_prim, KEY_SHARE_TIMEOUT_SEC
+    from services.snowflake_service import route_problem
+    from utils.helpers import get_load_path
+    from .queue import HandsfreeShareUnavailable, handsfree_root
+    problems = []
+    if not get_load_path(KEY_PATH_prim, KEY_PATH_bkup, timeout_sec=KEY_SHARE_TIMEOUT_SEC, label="key"):
+        problems.append("keys share unreachable")
+    try:
+        handsfree_root()
+    except HandsfreeShareUnavailable as e:
+        problems.append(str(e))
+    route = route_problem()
+    if route:
+        problems.append(route)
+    return problems
+
+
+def wait_until_server_can_boot(check=server_boot_problems, sleep=time.sleep,
+                               interval_s: float = _BOOT_RETRY_S) -> int:
+    """Block until check() reports nothing missing; returns the checks made.
+    No time limit: a server started at boot before Wi-Fi/VPN is up starts
+    the moment the network is, instead of booting without its keys."""
+    attempt = 0
+    while True:
+        attempt += 1
+        problems = check()
+        if not problems:
+            print(f"[handsfree.server] shares and network ready (check {attempt})")
+            return attempt
+        print(f"[handsfree.server] not starting yet (check {attempt}): " + "; ".join(problems)
+              + f" - next check in {interval_s:g}s")
+        sleep(interval_s)
 
 
 def _this_host() -> str:
@@ -345,7 +410,7 @@ def status(cfg: Optional[dict] = None) -> dict:
         # Where the schedule runs: this machine's role, the machine that
         # pressed Start, and whether that is this one.
         "role": role(),
-        "can_schedule": can_schedule_here(),
+        "can_schedule": can_schedule_here(cfg),
         "host": cfg.get("auto_check_host") or "",
         "runs_here": _runs_here(cfg),
         "cli_last_run": cli_last_run(),
@@ -369,13 +434,6 @@ def _refresh_pending(cfg: dict) -> bool:
 
 
 _CLI_STATUS_MAX_AGE_S = 24 * 3600
-
-
-def cli_running_message(last_status: str) -> str:
-    """Why Start is refused while the Task Scheduler CLI is still active here."""
-    return (f"the Task Scheduler CLI (tools/handsfree_server_run.py) ran on this server "
-            f"in the last 24 hours ({last_status}): disable that scheduled task first, "
-            "then start the schedule here — one scheduler per server")
 
 
 def scheduled_in_app_here(cfg: dict) -> str:
@@ -462,17 +520,17 @@ def configure(enabled: bool, mode: str, max_cases: Optional[int] = None,
               source=None, list_view=None, list_views=None, owners=None,
               owners_file=None, **email) -> dict:
     """Start / stop / re-cadence from the UI. Returns the new status.
-    Raises ValueError for an unknown mode, for Start on a client machine, or,
-    when starting, an unconfigured source (no owner name / no list view)."""
+    Raises ValueError for an unknown mode, on a machine other than server_host,
+    for Start on a client machine, or, when starting, an unconfigured source
+    (no owner name / no list view)."""
     store = _store()
     if mode not in MODES:
         raise ValueError(f"unknown mode: {mode}")
+    refusal = auto_scan_refusal()
+    if refusal:
+        raise ValueError(refusal)
     if enabled and not can_schedule_here():
         raise ValueError(CLIENT_CANNOT_SCHEDULE)
-    if enabled:
-        recent = cli_last_run()
-        if recent:
-            raise ValueError(cli_running_message(recent))
     updates: dict = {"auto_check_enabled": bool(enabled), "auto_check_mode": mode}
     updates.update(_settings_updates(max_cases, source, list_view, list_views, owners,
                                      owners_file, **email))
@@ -633,7 +691,7 @@ def _tick(now: Optional[datetime] = None) -> bool:
     maybe_refresh_latest_driver(now)       # housekeeping: not a "run"
     cfg = _store().load_config()
     if not (cfg.get("auto_check_enabled") and cfg.get("auto_next_run_at")
-            and can_schedule_here() and _runs_here(cfg)):
+            and can_schedule_here(cfg) and _runs_here(cfg)):
         return ran
     due = datetime.fromisoformat(cfg["auto_next_run_at"])
     if (now or datetime.now().astimezone()) < due:

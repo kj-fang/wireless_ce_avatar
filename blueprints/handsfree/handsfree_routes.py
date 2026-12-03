@@ -125,8 +125,18 @@ def _own_mailbox() -> str:
 
 # ---------- run ----------
 
+def _refuse_auto_scan():
+    """403 when the shared server_host names another machine, else None."""
+    from services.handsfree import scheduler
+    reason = scheduler.auto_scan_refusal()
+    return (jsonify({"ok": False, "error": reason}), 403) if reason else None
+
+
 @handsfree_bp.route("/check_now", methods=["POST"])
 def check_now():
+    refused = _refuse_auto_scan()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     return jsonify(orchestrator.start_check_now(body.get("owner_name")))
 
@@ -170,7 +180,9 @@ def status():
 # The round settings and the schedule live in the shared config, so every
 # PC sees them; only the SERVER role (app.py --handsfree-role server) may
 # start/stop the schedule and runs its rounds (scheduler.role()). A client
-# keeps the settings and "Run now" (a one-off manual round on that PC).
+# keeps the settings and "Run now" (a one-off manual round on that PC) -
+# unless the shared server_host names one machine: then only that machine
+# runs automatic scans, every other PC only sends "Analyze this case".
 
 @handsfree_bp.record_once
 def _resume_scheduler(_state):
@@ -191,6 +203,9 @@ def auto_check():
     from services.handsfree import scheduler
     if request.method == "GET":
         return jsonify(scheduler.status())
+    refused = _refuse_auto_scan()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     if "enabled" not in body:
         # Settings only (a field edited on the page, e.g. the owners file
@@ -242,6 +257,9 @@ def email_check_now():
     """Scan the Outlook folder right away for mail that names an IPS case
     and analyze those cases (the settings from the page are saved first)."""
     from services.handsfree import scheduler
+    refused = _refuse_auto_scan()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     scheduler.save_settings(**_email_settings_of(body))
     return jsonify(orchestrator.start_email_scan())
@@ -265,6 +283,9 @@ def auto_run_now():
     saved first — the schedule itself is left alone."""
     import threading
     from services.handsfree import scheduler
+    refused = _refuse_auto_scan()
+    if refused:
+        return refused
     if orchestrator._run_lock.locked():
         return jsonify({"ok": False, "error": "a run is already in progress"})
     body = request.get_json(silent=True) or {}

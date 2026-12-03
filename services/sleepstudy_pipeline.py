@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from services import sleepstudy_analyzer as ssa
+from services import sleepstudy_context
 
 
 # ── Selection policy ───────────────────────────────────────────────────────────
@@ -69,6 +70,16 @@ WINDOW_PAD = timedelta(minutes=2)
 # the cutting and searching, not the LLM context: 200,000 lines hold about
 # 8 h of a WRT log in standby (about 23,000 lines an hour, measured).
 SESSION_LINE_BUDGET = 200_000
+# What the Sleep Study agent is shown per skill (the shared default is 16,500
+# characters / 320 lines, head and tail): about twice that, sampled across
+# the whole window (log_scope._spread_focus_lines).
+SLEEPSTUDY_SKILL_FOCUS_CHARS = 32_000
+SLEEPSTUDY_SKILL_FOCUS_LINES = 640
+# Lines always kept in that sample when a skill matched them: each suspend,
+# resume and wake, the turning points a standby analysis is built around.
+SLEEPSTUDY_FOCUS_ANCHORS = [r"OS issued D0 (Exit|Entry)|Wakeup due to",            # each suspend, resume, wake
+                            r"(SUSPEND|RESUME) FLOW (STARTED|FINISHED)",          # driver flow edges
+                            r"ROAM_DECISION|WakeupReason|WAKEUP_BY_"]             # then the rest
 SESSION_TIME_CAP = timedelta(hours=12)
 # A window built from the caller's issue times (ISSUE_TIME_BEFORE / AFTER,
 # merged when they are close) stops growing at this length.
@@ -1072,6 +1083,12 @@ class TimePoint:
     etl_candidates: list = field(default_factory=list)
     excerpt_path: str = ""
     excerpt_lines: int = 0
+    # Counts over the whole excerpt, computed in code (driver_log_stats):
+    # suspend/resume pairs, D3 time, wake reasons, OS command cadence.
+    log_stats: dict = field(default_factory=dict)
+    # The report's view of this standby beyond its blockers (sleepstudy_context):
+    # what ended it, time per PDC phase, drain per hour, activators, SoC blockers.
+    standby_context: dict = field(default_factory=dict)
     driver_log_sources: list = field(default_factory=list)
     agent_result_type: str = ""
     agent_report: str = ""
@@ -1785,6 +1802,9 @@ def _issue_description(point: TimePoint, threshold: float,
     elif point.selection == "window" and not point.blockers and point.sw_drip_pct is None:
         asked += ("\nNo Sleep Study session in the report covers this window, so the Sleep Study "
                   "values above are not available; rely on the caller's evidence and the log.")
+    if point.selection != "report":
+        asked += ("\nSleep Study did not flag this session, so there is no Sleep Study cause to confirm "
+                  "or refute: write \"Sleep Study: not flagged\", not confirmed, partly or refuted.")
     if point.device_id:
         asked += f"\nThe caller identifies the device as {point.device_id}."
     if point.caller_evidence:
@@ -1926,6 +1946,17 @@ def default_agent_factory(device: str, wifi_skills: Optional[dict] = None):
     if wifi_skills and device != ssa.DEVICE_BT:
         skills = wifi_skills
     agent = agent_cls(client=llm.client, model=getattr(llm, "model", "gpt-4.1"), skills=skills)
+    if device != ssa.DEVICE_BT:
+        # Sleep Study only: a session's skill matches run to thousands of lines
+        # over minutes to hours. The counts come from driver_log_stats; the
+        # lines are evidence, so sample the whole window (not head and tail)
+        # and give each skill about twice the usual room. Other chatbots keep
+        # the shared defaults.
+        agent.SKILL_FOCUS_SAMPLING = "spread"
+        agent.SKILL_FOCUS_ANCHORS = SLEEPSTUDY_FOCUS_ANCHORS
+        agent.MAX_SKILL_FOCUS_CHARS = SLEEPSTUDY_SKILL_FOCUS_CHARS
+        agent.MAX_SKILL_FOCUS_LINES = SLEEPSTUDY_SKILL_FOCUS_LINES
+        agent.MAX_TOOL_RESULT_CHARS_IN_MESSAGES = SLEEPSTUDY_SKILL_FOCUS_CHARS
     ace_runner = getattr(base, "ace_runner", None)
     if ace_runner is not None:
         agent.attach_ace(ace_runner)
@@ -2016,6 +2047,7 @@ def _select(html_path: str, drip_threshold: float, max_points: int, per_device: 
 
 def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per_device: int):
     payload = ssa.load_sleepstudy(html_path)
+    battery = sleepstudy_context.system_identity(payload)["battery"]
     # Time points are the sessions a driver log can explain: a wireless RED
     # top blocker. Every other bad session is the "system" group below.
     collected = ssa.collect_sessions_from_payload(
@@ -2028,6 +2060,7 @@ def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per
     for p in points:
         p.sleep_summary = _sleep_summary(p, raw_by_id.get(p.session_id))
         p.wake_evidence = _wake_evidence(raw_by_id.get(p.session_id), p.device)
+        p.standby_context = sleepstudy_context.standby_context(raw_by_id.get(p.session_id), battery)
         p.utc_offset_minutes = session_utc_offset(raw_by_id.get(p.session_id), report_offset)
     return collected, points, _system_sessions(payload, drip_threshold)
 
@@ -2343,6 +2376,9 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
             ex = write_excerpt(hits, p.window_start, p.window_end, p.excerpt_path, max_lines=budget)
             p.excerpt_lines = ex["lines"]
             p.driver_log_sources = ex["sources"]
+            if ex["lines"] and p.device == ssa.DEVICE_WIFI:
+                from services import driver_log_stats
+                p.log_stats = driver_log_stats.compute(p.excerpt_path)
             if ex["truncated"]:
                 p.covered_until, p.stop_reason = ex["last"], "line_budget"
                 yield {"type": "step", "content": (
@@ -2395,6 +2431,23 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
                         f"\n\nThe window stops at {_fmt(p.window_end)}: the session runs to {_fmt(p.end)}, "
                         f"longer than the {SESSION_TIME_CAP.total_seconds() / 3600:.0f} h this analysis "
                         "reads. Nothing after that time was read.")
+                if p.log_stats:
+                    # The agent reads each skill's matches through a capped payload
+                    # (a few hundred of thousands of lines): it gets the counts here.
+                    from services import driver_log_stats
+                    p.issue_description += (
+                        f"\n\nDriver log counts, computed by the tool over all {ex['lines']} lines of the "
+                        "excerpt. Use these for every count, duration and rate (suspend/resume cycles, D3 "
+                        "time, wake reasons, how often a command arrives): the log lines you read are only a "
+                        "sample of each skill's matches, so do not count from them or extrapolate.\n"
+                        + driver_log_stats.to_text(p.log_stats))
+                if p.standby_context:
+                    p.issue_description += (
+                        "\n\nStandby context from the Sleep Study report (what ended the standby, time per "
+                        "PDC phase, drain, activators, HW-DRIPS blockers). Cross-check it with the driver log: "
+                        "say where the log explains it (e.g. an active NCSI or WNS activator against OS "
+                        "connectivity or notification requests in the log) and where it does not.\n"
+                        + sleepstudy_context.context_text(p.standby_context))
                 yield {"type": "step", "content": (
                     f"{head}: {ex['lines']} lines → {DEVICE_LABELS[p.device]} agent…")}
                 yield from _agent_steps(p, agent_factory, max_steps, on_agent)
@@ -2662,6 +2715,8 @@ def caller_point(payload: dict, request: dict, index: int) -> TimePoint:
         p.utc_offset_minutes = session_utc_offset(raw, report_offset)
         p.sleep_summary = _sleep_summary(p, raw)
         p.wake_evidence = _wake_evidence(raw, device)
+        p.standby_context = sleepstudy_context.standby_context(
+            raw, sleepstudy_context.system_identity(payload)["battery"])
         set_session_window(p)
         return p
 
@@ -2841,8 +2896,14 @@ def render_point_markdown(p: dict) -> str:
                 for f in p["driver_log_files"]]
     if p["message"]:
         out.append(f"\n> {p['message']}")
+    if p.get("standby_context"):
+        out += ["", sleepstudy_context.context_html(p["standby_context"])]
     out += ["", "<details><summary>Sleep Study evidence</summary>", "",
             "```", p["sleep_summary"], "```", "</details>"]
+    if p.get("log_stats"):
+        from services import driver_log_stats
+        out += ["", "<details><summary>Driver log counts (whole excerpt)</summary>", "",
+                "```", driver_log_stats.to_text(p["log_stats"]), "```", "</details>"]
     if p["agent_report"]:
         out += ["", "### Driver log analysis", "", p["agent_report"]]
     return "\n".join(out)
@@ -3053,6 +3114,9 @@ def _most_common(values) -> str:
     return max(counts, key=counts.get) if counts else ""
 
 
+NOT_FLAGGED = "not flagged"
+
+
 def summarize_run(source: str, points: list[dict], findings: dict,
                   llm_call: Optional[Callable[[str, str], str]] = None,
                   system_prompt: Optional[str] = None,
@@ -3092,6 +3156,10 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         i = p["index"]
         cause_of[i] = dominant_cause(findings[i])[0]
         agree_of[i] = sleepstudy_agreement(findings[i]) or "unclear"
+        # A session the caller asked for (forced, issue time, window) was not
+        # flagged by Sleep Study: there is no Sleep Study cause to confirm or refute.
+        if p.get("selection", "report") != "report":
+            agree_of[i] = NOT_FLAGGED
         factors_of[i] = contributing_factors(findings[i])
         full[i] = reports.get(i) or findings[i]
     causes = {}
@@ -3132,7 +3200,9 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         agree_counts[agree_of[p["index"]]] = agree_counts.get(agree_of[p["index"]], 0) + 1
     hypotheses = {}
     for p in points:
-        hypotheses.setdefault(_hypothesis(p.get("html_verdict")), []).append(p)
+        key = NOT_FLAGGED if p.get("selection", "report") != "report" else _hypothesis(p.get("html_verdict"))
+        hypotheses.setdefault(key, []).append(p)
+    unflagged = len(hypotheses.get(NOT_FLAGGED, []))
 
     # ── Actions, merged across sessions ──
     # Each session's own recommendations, grouped by the cause or follow-up
@@ -3191,10 +3261,14 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                   + f": {len(ps)}/{n_checked} sessions" for name, ps in factor_rank]
         lines += [f"Driver fact '{label}': {len(ps)}/{n_checked} sessions" for label, ps in fact_hits]
         lines += [f"Wake-cause category {name}: {len(ps)}/{n_checked} sessions" for name, ps in ranked]
-        lines += [f"Sleep Study verdict {k}: {v}/{n_checked}" for k, v in agree_counts.items()]
+        lines += [f"Sleep Study verdict {k}: {v}/{n_checked}" for k, v in agree_counts.items() if k != NOT_FLAGGED]
+        if agree_counts.get(NOT_FLAGGED):
+            lines.append(f"Sessions the caller asked for, not flagged by Sleep Study: {agree_counts[NOT_FLAGGED]}/"
+                         f"{n_checked}. Sleep Study raised no cause for them: do not call it confirmed or refuted.")
         for p in points:
+            flagged = p.get("selection", "report") == "report"
             line = (f"Session {p['session_id']} SW DRIPS {_pct(p['sw_drip_pct'])}; Sleep Study: "
-                    f"{p.get('html_verdict', '')}; ")
+                    + (f"{p.get('html_verdict', '')}; " if flagged else "not flagged (asked for by the caller); "))
             if p["index"] in findings:
                 line += f"driver log: {_short_detail(findings[p['index']], 320)}"
             else:
@@ -3227,12 +3301,16 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         conclusion = "No driver logs were checked; this report reflects the Sleep Study evidence only."
 
     # ── Header ──
+    drains = [p["standby_context"]["drain"]["mw"] for p in points
+              if (p.get("standby_context") or {}).get("drain", {}).get("status") == "ok"]
+    drain_stat = ((f"{sum(drains) / len(drains):,.0f} mW", f"avg drain per hour · {len(drains)} battery session(s)")
+                  if drains else ("n/a", "avg drain per hour · not measurable (on AC, or simulated battery)"))
     if all_system:
         worst = [g["worst_sw"] for g in sessions["groups"] if g.get("worst_sw") is not None]
         stats = [("Not needed", "driver log check"),
                  (_pct(min(worst)) if worst else "N/A", "lowest SW DRIPS"),
                  (_short_detail(top_group["blocker"], 40) if top_group else "—", "leading blocker"),
-                 (sessions["system"], "system sessions")]
+                 (sessions["system"], "system sessions"), drain_stat]
         kicker, subtitle = ("MODERN STANDBY · PLATFORM ISSUE",
                             "No wireless session to explain: every bad session is blocked outside the wireless driver.")
     else:
@@ -3245,16 +3323,22 @@ def summarize_run(source: str, points: list[dict], findings: dict,
             lead_label = f"leading cause · {len(lead_ps)}/{n_checked} sessions"
         else:
             lead_name, lead_label = "—", "top root cause"
-        judged = sum(v for k, v in agree_counts.items() if k != "unclear")
+        judged = sum(v for k, v in agree_counts.items() if k not in ("unclear", NOT_FLAGGED))
         held = agree_counts.get("confirmed", 0) + agree_counts.get("partly", 0)
+        held_stat = ((f"{held} / {judged}", "Sleep Study cause held (fully or partly)") if judged else
+                     ("—", "No report cause to verify") if unflagged else
+                     ("—", "Sleep Study cause held (fully or partly)"))
         stats = [(lead_name, lead_label),
                  (f"{n_checked} / {len(points)}", "sessions checked"),
-                 (f"{held} / {judged}" if judged else "—", "Sleep Study cause held (fully or partly)"),
+                 held_stat,
                  (sessions["system"], "system sessions") if sessions["system"]
-                 else (len(factor_rank), "driver-level causes found")]
+                 else (len(factor_rank), "driver-level causes found"),
+                 drain_stat]
         kicker = "MODERN STANDBY · DRIVER LOG CORRELATION"
-        subtitle = (f"{sessions['bad_total']} bad session(s) on battery · {len(points)} wireless analysed · "
-                    f"{sessions['system']} system")
+        subtitle = (f"{sessions['bad_total']} bad session(s) on battery · {len(points)} wireless analysed"
+                    + (f" · {unflagged} caller-selected session{'s' if unflagged != 1 else ''}"
+                       if unflagged else "")
+                    + f" · {sessions['system']} system")
     out = ['<section class="ss-report">',
            '  <header class="ss-report-hero">',
            f'    <div class="ss-report-kicker">{kicker}</div>',
@@ -3322,7 +3406,10 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         out += ['  <section class="ss-report-section">',
                 heading("CROSS-CHECK", "Sleep Study vs driver log", "what each one can see")]
         for hyp, ps in sorted(hypotheses.items(), key=lambda kv: -len(kv[1])):
-            saw = [f'Suspected <b>{esc(hyp or "no clear cause")}</b> in {len(ps)}/{len(points)} session(s)']
+            saw = ([f'<b>Did not flag</b> {len(ps)}/{len(points)} session(s): the caller asked for them '
+                    '(a forced session, an issue time or a window), so there is no Sleep Study cause to check']
+                   if hyp == NOT_FLAGGED else
+                   [f'Suspected <b>{esc(hyp or "no clear cause")}</b> in {len(ps)}/{len(points)} session(s)'])
             shares = [re.search(r"(\d+)% of ([a-z ]+)\)", str(p.get("html_verdict") or "")) for p in ps]
             shares = [m for m in shares if m]
             app = re.search(r"\(([^)]+)\)", hyp or "")
@@ -3353,12 +3440,13 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                     if here:
                         adds.append(f'{esc(label)} · {len(here)}/{len(judged_here)}')
                 counts = {k: sum(1 for p in judged_here if agree_of[p["index"]] == k)
-                          for k in ("confirmed", "partly", "refuted", "unclear")}
+                          for k in ("confirmed", "partly", "refuted", "unclear", NOT_FLAGGED)}
                 verdict = ('<div class="ss-compare-chips">'
                            + chip("Confirmed", "aligned", counts["confirmed"])
                            + chip("Partly", "review", counts["partly"])
                            + chip("Refuted", "review", counts["refuted"])
-                           + chip("Unclear", "pending", counts["unclear"]) + '</div>')
+                           + chip("Unclear", "pending", counts["unclear"])
+                           + chip("Not flagged", "pending", counts[NOT_FLAGGED]) + '</div>')
                 right = ("<ul>" + "".join(f"<li>{a}</li>" for a in adds) + "</ul>" if adds
                          else '<p class="ss-muted">No driver-level cause isolated.</p>') + verdict
             else:
@@ -3409,6 +3497,8 @@ def summarize_run(source: str, points: list[dict], findings: dict,
             if p["index"] in findings:
                 agree = agree_of[p["index"]]
                 cls = {"confirmed": "aligned", "partly": "review", "refuted": "review"}.get(agree, "pending")
+                if agree == NOT_FLAGGED:
+                    agree = "not flagged (asked for)"
                 named = factors_of[p["index"]] or [cause_of[p["index"]]]
                 cause_cell = " ".join(f'<span class="ss-cause-pill">{esc(n)}</span>' for n in named[:3])
                 agree_cell = f'<span class="ss-state-pill {cls}">{esc(agree)}</span>'

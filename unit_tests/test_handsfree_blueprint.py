@@ -288,7 +288,8 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
 class TestHandsfreeRunRoutes(BaseTestCase):
     blueprint = handsfree_bp
 
-    def test_check_now_passes_owner_name(self, mock_orch):
+    @patch(f"{SCHEDULER}.auto_scan_refusal", return_value="")
+    def test_check_now_passes_owner_name(self, _mock_refusal, mock_orch):
         """check_now forwards the owner name to the orchestrator.
 
         Input: POST /handsfree/check_now with an owner_name.
@@ -306,7 +307,8 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         self.assertEqual(resp.get_json(), {"ok": True, "started": True})
         mock_orch.start_check_now.assert_called_once_with("Tester")
 
-    def test_check_now_without_body_passes_none(self, mock_orch):
+    @patch(f"{SCHEDULER}.auto_scan_refusal", return_value="")
+    def test_check_now_without_body_passes_none(self, _mock_refusal, mock_orch):
         """check_now passes None when no owner name is given.
 
         Input: POST /handsfree/check_now with no body.
@@ -322,6 +324,30 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         # Assert
         self.assertEqual(resp.get_json(), {"ok": False, "error": "owner_name required"})
         mock_orch.start_check_now.assert_called_once_with(None)
+
+    @patch(f"{SCHEDULER}.auto_scan_refusal",
+           return_value="automatic scans run only on the Beacon server (server-box).")
+    def test_automatic_scans_refused_off_the_pinned_server(self, _mock_refusal, mock_orch):
+        """Every automatic-scan action is refused when server_host names another PC.
+
+        Input: POST check_now, auto/run_now, email/check_now and auto (Start and
+        settings-only) while auto_scan_refusal reports another server.
+        Expected: 403 {ok: False, error: the refusal} for each; nothing starts.
+        """
+        # Act
+        responses = [self.client.post("/handsfree/check_now", json={"owner_name": "Tester"}),
+                     self.client.post("/handsfree/auto/run_now", json={}),
+                     self.client.post("/handsfree/email/check_now", json={}),
+                     self.client.post("/handsfree/auto", json={"enabled": True, "mode": "4h"}),
+                     self.client.post("/handsfree/auto", json={"max_cases": 3})]
+
+        # Assert
+        for resp in responses:
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(resp.get_json(), {
+                "ok": False, "error": "automatic scans run only on the Beacon server (server-box)."})
+        mock_orch.start_check_now.assert_not_called()
+        mock_orch.start_email_scan.assert_not_called()
 
     @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
     def test_run_case_passes_case_nbr(self, _mock_can, mock_orch):

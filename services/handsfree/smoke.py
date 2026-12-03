@@ -4377,6 +4377,30 @@ def smoke_case_requests(tmp: Path) -> None:
         check("S23.b3 a client never serves requests", sch.run_requests() == 0 and runs == [])
         store._request_file("01000015", "pending").unlink()
 
+        # b4) a run that finished but could not read the case fails its request
+        app_config.handsfree_role = "server"
+        err_draft = store.enqueue(
+            case_nbr="01000018", case_id="", subject="", draft_plain="", draft_html="",
+            confidence=None, mode="error",
+            analysis={"mode": "error", "error": "case fetch failed — no subject/description",
+                      "stages": [{"name": "fetch_case", "status": "error",
+                                  "detail": "failed: OperationalError: 250003: Hit non-retryable SSL error"}]})
+
+        def fake_start_unreadable(case_nbr):
+            states[:] = [{"status": "done", "case_details": {case_nbr: {"draft_id": err_draft["draft_id"]}}}]
+            return {"ok": True, "case_nbr": case_nbr}
+        orch.start_case_run = fake_start_unreadable
+        store.request_case("01000018", requested_by="Ann")
+        sch.run_requests()
+        orch.start_case_run = fake_start
+        unreadable = {r["case_nbr"]: r for r in store.list_requests()}["01000018"]
+        check("S23.b4 a run that could not read the case (error draft) fails the request with the reason, "
+              "instead of reporting it analyzed",
+              unreadable["status"] == "done" and unreadable["ok"] is False
+              and unreadable["draft_id"] == err_draft["draft_id"]
+              and "could not read the case" in unreadable["error"] and "250003" in unreadable["error"],
+              str({k: unreadable.get(k) for k in ("status", "ok", "error", "draft_id")}))
+
         # c) the routes: a client's "Analyze this case" becomes a request; the server runs it
         app = Flask("handsfree_smoke_s23")
         app.register_blueprint(routes.handsfree_bp)

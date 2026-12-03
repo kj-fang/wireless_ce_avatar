@@ -1342,7 +1342,14 @@
 
   // ---------- per-case stage table ----------
 
-  const STAGES = ['fetch_case', 'triage', 'read_images', 'read_case_history', 'check_case_info',
+  // Keep in the same order runner.py actually runs them (fetch_case ->
+  // request_classification -> triage -> read_images -> read_case_history ->
+  // answer_question [question gate] -> driver_check -> check_case_info ->
+  // ...), and keep this in sync with LIVE_COMMON below: any stage missing
+  // here has its started/done events dropped by parseStageEvents(), so its
+  // right-panel row can only ever jump pending -> done, never show running.
+  const STAGES = ['fetch_case', 'request_classification', 'triage', 'read_images',
+                  'read_case_history', 'answer_question', 'driver_check', 'check_case_info',
                   'pick_zip', 'download', 'decompose', 'check_wrt_log', 'check_bt_log',
                   'issue_time', 'pick_etl', 'decode_etl', 'decode_bt', 'agent_analysis',
                   'echo_kb', 'bsod_dumps', 'bsod_download', 'bsod_submit', 'bsod_result'];

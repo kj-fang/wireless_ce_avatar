@@ -1007,21 +1007,9 @@ class HandsfreeRunner:
                 f"timestamp={request_source.get('timestamp') or '(none)'} "
                 f"comment={request_source.get('text') or ''}")
 
-        if (analysis.request_type == "question"
-                and _has_new_archive_since_last_analysis(
-                    analysis.case_nbr, case_ctx.attachment_list, analysis.case_reader)):
-            analysis.request_type = "debug"
-            analysis.customer_question = ""
-            analysis.case_reader["request_type"] = "debug"
-            analysis.case_reader["request_override"] = "new archive after last analysis"
-            self.progress("request_classification",
-                          "classification overridden to debug — new log archive uploaded")
-        if analysis.request_type == "question":
-            with self._stage(analysis, "answer_question"):
-                self._answer_customer_question(analysis)
-            analysis.mode = "question"
-            analysis.ok = bool(analysis.question_answer)
-            return analysis
+        # The question/debug branch is taken later, after the case-category
+        # work (triage, images, case reader) — see "question gate" below — so
+        # a question case carries the same category fields as a debug one.
 
         # -- 2. description triage (always runs; also the no-log fallback) ----
         with self._stage(analysis, "triage"):
@@ -1158,6 +1146,29 @@ class HandsfreeRunner:
                       f"(from the {analysis.domain_decision['winner_label']})"
                       + (f", sub-category {analysis.issue_subcategory}"
                          if analysis.issue_subcategory else ""))
+        # -- question gate ------------------------------------------------------
+        # Category work above is done, so a question case now has the same
+        # triage / issue_domain / case_reader fields as a debug case. The
+        # branch sits before every debug-only step (prefetch, driver check,
+        # Echo advice, waiting_customer / request_info gates, log analysis).
+        # analysis.request_type is final here: the reader applied its BSOD
+        # keyword override to it.
+        if (analysis.request_type == "question"
+                and _has_new_archive_since_last_analysis(
+                    analysis.case_nbr, case_ctx.attachment_list, analysis.case_reader)):
+            analysis.request_type = "debug"
+            analysis.customer_question = ""
+            analysis.case_reader["request_type"] = "debug"
+            analysis.case_reader["request_override"] = "new archive after last analysis"
+            self.progress("request_classification",
+                          "classification overridden to debug — new log archive uploaded")
+        if analysis.request_type == "question":
+            with self._stage(analysis, "answer_question"):
+                self._answer_customer_question(analysis)
+            analysis.mode = "question"
+            analysis.ok = bool(analysis.question_answer)
+            return analysis
+
         # Debug/mixed path only: prefetch the newest archive after classification.
         # A question therefore never downloads a log merely for the debug pipeline.
         prefetch = None

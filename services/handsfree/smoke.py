@@ -637,6 +637,13 @@ def smoke_runner(tmp: Path) -> None:
                   and question_analysis.question_answer.startswith("MLO is supported")
                   and question_analysis.question_echo_answer.startswith("Internal source")
                   and "answer_question" in question_stages
+                  # category work runs BEFORE the question branch, so a question
+                  # case carries the same category fields as a debug case
+                  and question_stages.index("triage")
+                  < question_stages.index("read_case_history")
+                  < question_stages.index("answer_question")
+                  and bool(question_analysis.issue_domain)
+                  and "driver_check" not in question_stages
                   and "download" not in question_stages
                   and "decode_etl" not in question_stages
                   and "agent_analysis" not in question_stages,

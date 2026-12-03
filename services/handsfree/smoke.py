@@ -3586,19 +3586,16 @@ def smoke_server_role(tmp: Path) -> None:
         app_config.avatarfiles_dir = str(files_dir)
         try:
             status_file.write_text("2026-11-04 02:00 OK\nlog: x.log\n", encoding="utf-8")
-            try:
-                sch.configure(True, "4h", owners=["Ann"])
-                check("S21.c3 Start refused while the CLI status file is fresh", False, "no ValueError")
-            except ValueError as e:
-                check("S21.c3 Start refused while the CLI status file is fresh (names the run)",
-                      "Task Scheduler CLI" in str(e) and "2026-11-04 02:00 OK" in str(e)
-                      and store.load_config().get("auto_check_enabled") is False
-                      and sch.status()["cli_last_run"] == "2026-11-04 02:00 OK", str(e))
+            st_fresh = sch.configure(True, "4h", owners=["Ann"])
+            check("S21.c3 a fresh CLI status file no longer blocks Start; the page still sees it",
+                  st_fresh["enabled"] is True and st_fresh["cli_last_run"] == "2026-11-04 02:00 OK",
+                  str({k: st_fresh.get(k) for k in ("enabled", "cli_last_run")}))
+            sch.configure(False, "4h")
             import os as _os, time as _time
             old = _time.time() - 2 * 24 * 3600
             _os.utime(status_file, (old, old))
             st_old = sch.configure(True, "4h", owners=["Ann"])
-            check("S21.c4 a status file older than a day no longer blocks Start",
+            check("S21.c4 a status file older than a day is no longer reported",
                   st_old["enabled"] is True and st_old["cli_last_run"] == "")
             # the CLI side: an owner round steps aside while the page owns the schedule here
             from .scheduler import scheduled_in_app_here
@@ -3616,6 +3613,35 @@ def smoke_server_role(tmp: Path) -> None:
         finally:
             app_config.avatarfiles_dir = orig_files_dir
 
+        # --- c6) server_host pins the automatic scans to one machine ----------
+        store.save_config({"server_host": "Another-Box"})
+        refusal = sch.auto_scan_refusal()
+        can_other = sch.can_schedule_here()
+        refused = []
+        for enabled in (True, False):
+            try:
+                sch.configure(enabled, "4h", owners=["Ann"])
+                refused.append("")
+            except ValueError as e:
+                refused.append(str(e))
+        store.save_config({"server_host": sch._this_host().upper()})
+        here = (sch.auto_scan_refusal(), sch.can_schedule_here())
+        store.save_config({"server_host": ""})
+        check("S21.c6 server_host names another machine: no automatic scan here (Start and Stop refused, "
+              "the refusal names the server and points to Analyze this case); the named machine "
+              "(any letter case) and an unset server_host may scan",
+              "another-box" in refusal and "Analyze this case" in refusal and can_other is False
+              and refused == [refusal, refusal] and here == ("", True) and sch.auto_scan_refusal() == "",
+              f"refusal={refusal!r} can={can_other} refused={refused} here={here}")
+
+        # --- c7) a server started at boot waits for the shares and the network ---
+        answers = [["keys share unreachable", "no route to Snowflake"], ["keys share unreachable"], []]
+        naps: list = []
+        attempts = sch.wait_until_server_can_boot(check=lambda: answers.pop(0),
+                                                  sleep=naps.append, interval_s=7)
+        check("S21.c7 boot wait: re-checks until nothing is missing, sleeping between checks",
+              attempts == 3 and naps == [7, 7] and answers == [], f"attempts={attempts} naps={naps}")
+
         # --- d) _tick: only the pinned host runs the due round --------------
         ran: list = []
         sch.run_once = lambda trigger="manual", on_start=None: ran.append(trigger) or {"ok": True}
@@ -3629,14 +3655,17 @@ def smoke_server_role(tmp: Path) -> None:
         t_client = sch._tick()
         set_role("server")
         t_here = sch._tick()
-        store.save_config({"auto_next_run_at": future})
+        store.save_config({"server_host": "another-box"})
+        t_pinned = sch._tick()
+        store.save_config({"server_host": "", "auto_next_run_at": future})
         t_early = sch._tick()
         store.save_config({"auto_next_run_at": past, "auto_check_enabled": False})
         t_off = sch._tick()
-        check("S21.d _tick: another host / a client / not yet due / disabled -> nothing; "
-              "this server with a due round -> one scheduled run",
-              (t_other, t_client, t_here, t_early, t_off) == (False, False, True, False, False)
-              and ran == ["scheduled"], f"{(t_other, t_client, t_here, t_early, t_off)} ran={ran}")
+        check("S21.d _tick: another host / a client / pinned to another server_host / not yet due / "
+              "disabled -> nothing; this server with a due round -> one scheduled run",
+              (t_other, t_client, t_here, t_pinned, t_early, t_off) == (False, False, True, False, False, False)
+              and ran == ["scheduled"],
+              f"{(t_other, t_client, t_here, t_pinned, t_early, t_off)} ran={ran}")
         sch.run_once = orig_run_once
 
         # --- e) owners in the target and the settings -----------------------
@@ -5690,7 +5719,7 @@ def smoke_review_fixes_2(tmp: Path) -> None:
     t_fail = wrapper._record(ldir, datetime(2026, 11, 10, 6, 0), 1, "scan failed (cli exit 1)", ldir / "c.log")
     check("S28.g a round skipped because the Beacon page schedules the rounds writes last_skipped.txt "
           "and leaves last_status.txt - the CLI-activity marker the page reads - untouched, so the page "
-          "is not locked out for 24 hours; a round that really ran (OK or failed) refreshes the marker",
+          "does not warn about a CLI round that never ran; a round that really ran (OK or failed) refreshes the marker",
           t_ok.name == "last_status.txt" and t_skip.name == "last_skipped.txt"
           and age_h > 29 and (ldir / "last_skipped.txt").read_text(encoding="utf-8").startswith("2026-11-10 02:00 SKIPPED")
           and t_fail.name == "last_status.txt"

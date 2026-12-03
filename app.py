@@ -357,6 +357,11 @@ if __name__ == "__main__":
         if existing:
             _reuse_existing_avatar(existing['url'], existing['pid'], startup_path)
         sys.exit(0)    
+    if handsfree_role == 'server':
+        # Task Scheduler starts the server at boot, possibly before Wi-Fi/VPN:
+        # the keys are read once, so booting without them breaks it until a restart.
+        from services.handsfree.scheduler import wait_until_server_can_boot
+        wait_until_server_can_boot()
     # Create / refresh the Windows Startup shortcut so the app auto-starts on login
     ensure_startup_shortcut()
 

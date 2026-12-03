@@ -404,8 +404,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         # while the Beacon page (app.py --handsfree-role server) schedules the
         # rounds on this machine. A single explicit --case-number run is manual
         # and always allowed.
-        from .scheduler import scheduled_in_app_here
-        reason = scheduled_in_app_here(store.load_config())
+        from .scheduler import auto_scan_refusal, scheduled_in_app_here
+        cfg = store.load_config()
+        refusal = auto_scan_refusal(cfg)
+        if refusal:
+            print(f"[handsfree-cli] round refused: {refusal}", file=sys.stderr)
+            return 1
+        reason = scheduled_in_app_here(cfg)
         if reason:
             print(f"[handsfree-cli] round skipped: {reason}", file=sys.stderr)
             return EXIT_SCHEDULED_IN_APP
@@ -463,12 +468,13 @@ def _poll(run_round, store, interval: float, *, rounds=None, sleep=time.sleep) -
     schedules the rounds on this machine the round is skipped; the loop keeps
     polling and resumes by itself once that schedule is switched off.
     `rounds` / `sleep` exist for the smoke test."""
-    from .scheduler import scheduled_in_app_here
+    from .scheduler import auto_scan_refusal, scheduled_in_app_here
     ran = turn = 0
     while rounds is None or turn < rounds:
         turn += 1
         try:
-            reason = scheduled_in_app_here(store.load_config())
+            cfg = store.load_config()
+            reason = auto_scan_refusal(cfg) or scheduled_in_app_here(cfg)
             if reason:
                 print(f"[handsfree-cli] {datetime.now():%Y-%m-%d %H:%M} round skipped: {reason}")
             else:

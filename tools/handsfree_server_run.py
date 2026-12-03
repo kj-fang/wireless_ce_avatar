@@ -21,10 +21,10 @@ Exit code: 0 ok, 1 scan failed, 2 sign-in failed, 3 bad owners file,
 Alternative: the Beacon page itself schedules the rounds when the app runs
 as the Handsfree server (tools/handsfree_start.py --server, i.e. app.py
 --handsfree-role server) — every setting in "Start automatic analysis" and
-the live panel are then available. One scheduler per server, enforced both
-ways: while that in-app schedule is ON for this machine, the round here is
-skipped (exit 4, status "SKIPPED …"), and the page refuses Start while
-this script wrote last_status.txt in the last 24 hours. Disable the Task
+the live panel are then available. One scheduler per server: while that
+in-app schedule is ON for this machine, the round here is skipped (exit 4,
+status "SKIPPED …"), and the page warns when this script also wrote
+last_status.txt in the last 24 hours. Disable the Task
 Scheduler job for this script when the page takes over (both use the same
 saved Chrome sign-in profile, and the rounds would otherwise run twice).
 """
@@ -126,11 +126,10 @@ def _record(log_dir: Path, started: datetime, code: int, status: str, log_path: 
     """Write the one-line result of this run and return the file written.
 
     last_status.txt is the CLI-ACTIVITY marker: the Beacon page reads it
-    (scheduler.cli_last_run) and, while it is younger than 24 hours, refuses
-    to start its own schedule and warns that both schedulers ran. A run that
+    (scheduler.cli_last_run) and, while it is younger than 24 hours, warns
+    that both schedulers ran. A run that
     was skipped because the page schedules the rounds (exit 4) ran no round,
-    so it must not refresh that marker — otherwise the page stayed locked
-    out for a day after its schedule was stopped. The skip is recorded in
+    so it must not refresh that marker. The skip is recorded in
     last_skipped.txt (and in the run's log) instead."""
     name = "last_skipped.txt" if code == _SKIPPED[0] else "last_status.txt"
     target = log_dir / name

@@ -9,8 +9,24 @@ _snowflake_conn_mode = None  # "proxy" or "privatelink" — tracks how cached co
 _snowflake_lock = threading.Lock()
 
 _PRIVATELINK_HOST = "xd14286-ecdw.privatelink.snowflakecomputing.com"
+_PROXY_HOST = "proxy-dmz.intel.com"
+_PROXY_PORT = 912
 _PROXY_HTTP = "http://proxy-dmz.intel.com:911"
 _PROXY_HTTPS = "http://proxy-dmz.intel.com:912"
+
+
+def route_problem(timeout_s: float = 5.0) -> str:
+    """"" when a TCP connection opens to the proxy or the privatelink host
+    (the two ways _get_connection reaches Snowflake), else why not."""
+    import socket
+    errors = []
+    for host, port in ((_PROXY_HOST, _PROXY_PORT), (_PRIVATELINK_HOST, 443)):
+        try:
+            socket.create_connection((host, port), timeout=timeout_s).close()
+            return ""
+        except OSError as e:
+            errors.append(f"{host}:{port} {type(e).__name__}")
+    return "no route to Snowflake (" + ", ".join(errors) + ")"
 
 
 def _apply_proxy_env(use_privatelink):
@@ -62,8 +78,8 @@ def _connect(passwd, use_privatelink):
         # Pass proxy as connection params so Snowflake doesn't depend on
         # HTTP(S)_PROXY/NO_PROXY staying stable in os.environ (DriverManager
         # clears those vars during Chrome startup).
-        kwargs["proxy_host"] = "proxy-dmz.intel.com"
-        kwargs["proxy_port"] = 912
+        kwargs["proxy_host"] = _PROXY_HOST
+        kwargs["proxy_port"] = _PROXY_PORT
     return snowflake.connector.connect(**kwargs)
 
 

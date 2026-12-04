@@ -111,8 +111,12 @@ STATUS_DRY_RUN      = "dry_run"         # covered, excerpt cut, agent not asked
 
 # WRT names each rolling Wi-Fi log after the moment it was opened:
 #   WiFiLog--HH-MM-SS-mmm--DD-MM-YYYY--00001.LOG
+# People who attach several captures to one bug put a label in front to tell
+# them apart (HrP1_WiFiLog--..., Connected_WiFiLog--...): still that log, and
+# the label says which capture it belongs to.
 _WIFILOG_NAME = re.compile(
-    r"^WiFiLog--(\d{2})-(\d{2})-(\d{2})-(\d{3})--(\d{2})-(\d{2})-(\d{4})--\d+\.LOG$",
+    r"^(?:(?P<label>.*?)[_\-. ]+)?"
+    r"WiFiLog--(\d{2})-(\d{2})-(\d{2})-(\d{3})--(\d{2})-(\d{2})-(\d{4})--\d+\.LOG$",
     re.IGNORECASE,
 )
 # A WiFiLog line: sequence number, HH:MM:SS:mmm, message -- tab separated.
@@ -361,11 +365,61 @@ def _wifilog_start(name: str) -> Optional[datetime]:
     m = _WIFILOG_NAME.match(name)
     if not m:
         return None
-    hh, mi, ss, ms, dd, mo, yy = (int(g) for g in m.groups())
+    hh, mi, ss, ms, dd, mo, yy = (int(g) for g in m.groups()[1:])
     try:
         return datetime(yy, mo, dd, hh, mi, ss, ms * 1000)
     except ValueError:
         return None
+
+
+def _wifilog_label(name: str) -> str:
+    """What a person put in front of a WiFiLog's name ("" for WRT's own)."""
+    m = _WIFILOG_NAME.match(name)
+    return (m.group("label") or "").lower() if m else ""
+
+
+_NAME_CLOCK_STEP = timedelta(minutes=15)     # UTC offsets are whole quarter hours
+_NAME_CLOCK_SLACK = timedelta(minutes=1)
+
+
+def _wifilog_opened(path: str, named: datetime) -> tuple[datetime, str]:
+    """
+    When a WiFiLog was opened, on the clock its lines are stamped in, and
+    where that was read from.
+
+    The lines are in the test machine's local time. The file name is the same
+    moment, but WRT releases up to about mid-2021 wrote it in UTC: a log named
+    16-43-01-487 opens with a line stamped 19:43:01:487 on a UTC+3 machine.
+    Taking such a name as local time puts the whole log hours away from where
+    its lines are. So a name that differs from the first line by a whole
+    UTC offset is moved by that offset; one that agrees with it (or whose
+    file has no readable first line, or differs by some other amount: a quiet
+    driver's first line can come late) is kept as it is.
+    """
+    first = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                parts = line.split("\t", 2)
+                first = _wifilog_clock(parts[1]) if len(parts) == 3 else None
+                if first is not None or i >= 200:
+                    break
+    except OSError:
+        pass
+    if first is None:
+        return named, "file name"
+    hh, mi, ss, ms = first
+    shift = named.replace(hour=hh, minute=mi, second=ss, microsecond=ms * 1000) - named
+    # Offsets run from UTC-12 to UTC+14: the day that keeps the shift in there.
+    if shift > timedelta(hours=14):
+        shift -= timedelta(days=1)
+    elif shift < -timedelta(hours=12):
+        shift += timedelta(days=1)
+    offset = round(shift / _NAME_CLOCK_STEP) * _NAME_CLOCK_STEP
+    if not offset or abs(shift - offset) > _NAME_CLOCK_SLACK:
+        return named, "file name"
+    return named + offset, (f"file name, moved {_fmt_delta(offset)} to the clock of its lines "
+                            f"(the name is in another clock, its first line reads {hh:02d}:{mi:02d}:{ss:02d})")
 
 
 def _wifilog_clock(text: str) -> Optional[tuple[int, int, int, int]]:
@@ -587,7 +641,7 @@ def discover_driver_logs(path: str) -> tuple[dict[str, list[LogSegment]], list[s
         name = os.path.basename(f)
         start = _wifilog_start(name)
         if start is not None:
-            wifilogs.append((start, f))
+            wifilogs.append((*_wifilog_opened(f, start), f))
             continue
         if _is_wifi_driver_etl(name):
             # Decoded already: its <etl>.log is indexed on its own; one this
@@ -644,18 +698,23 @@ def discover_driver_logs(path: str) -> tuple[dict[str, list[LogSegment]], list[s
             found.setdefault(ssa.DEVICE_WIFI, []).append(seg)
 
     # Rolling files hand over to each other, so each one runs until the next
-    # one opens. Only the newest has to be read to know where it ends.
-    wifilogs.sort()
-    for i, (start, f) in enumerate(wifilogs):
-        if i + 1 < len(wifilogs):
-            end = wifilogs[i + 1][0]
-            end_from = "next file's name (" + os.path.basename(wifilogs[i + 1][1]) + ")"
-        else:
-            end = _wifilog_last_time(f, start)
-            end_from = "last line of the file"
-        found.setdefault(ssa.DEVICE_WIFI, []).append(
-            LogSegment(f, ssa.DEVICE_WIFI, "wrt_wifilog", start, end,
-                       "file name", end_from))
+    # one opens. Only the newest has to be read to know where it ends. Files
+    # labelled differently are different captures, each with its own newest.
+    wifilogs.sort(key=lambda entry: (entry[0], entry[2]))
+    captures: dict[str, list] = {}
+    for start, start_from, f in wifilogs:
+        captures.setdefault(_wifilog_label(os.path.basename(f)), []).append((start, start_from, f))
+    for rolling in captures.values():
+        for i, (start, start_from, f) in enumerate(rolling):
+            if i + 1 < len(rolling):
+                end = rolling[i + 1][0]
+                end_from = "next file's name (" + os.path.basename(rolling[i + 1][2]) + ")"
+            else:
+                end = _wifilog_last_time(f, start)
+                end_from = "last line of the file"
+            found.setdefault(ssa.DEVICE_WIFI, []).append(
+                LogSegment(f, ssa.DEVICE_WIFI, "wrt_wifilog", start, end,
+                           start_from, end_from))
 
     if os.path.isdir(path) and not found:
         warnings.append(f"No WiFiLog--*.LOG, WifiDriver*.etl or *.hci.txt files under {path}.")

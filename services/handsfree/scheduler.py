@@ -639,15 +639,23 @@ def run_requests() -> int:
             time.sleep(1)
             state = orchestrator.get_run_state()
         details = (state.get("case_details") or {}).get(case_nbr) or {}
+        draft_id = str(details.get("draft_id") or "")
         ok = state.get("status") == "done"
-        store.finish_request(case_nbr, ok=ok,
-                             error="" if ok else str(state.get("error") or
-                                                     ("still running after an hour"
-                                                      if state.get("status") == "running"
-                                                      else state.get("status") or "failed")),
-                             draft_id=str(details.get("draft_id") or ""))
+        error = "" if ok else str(state.get("error") or
+                                  ("still running after an hour"
+                                   if state.get("status") == "running"
+                                   else state.get("status") or "failed"))
+        rec = store.get(draft_id) if ok and draft_id else None
+        if rec and rec.get("mode") == "error":
+            # The run finished, but the case itself could not be read (IPS/Snowflake
+            # sign-in or network): the requester must not be told it was analyzed.
+            analysis = rec.get("analysis") or {}
+            why = next((str(s.get("detail")) for s in reversed(analysis.get("stages") or [])
+                        if s.get("detail")), "") or analysis.get("error") or "case fetch failed"
+            ok, error = False, f"the server could not read the case: {why}"
+        store.finish_request(case_nbr, ok=ok, error=error, draft_id=draft_id)
         print(f"[handsfree.scheduler] request {case_nbr} from {req.get('requested_by') or '?'}: "
-              + ("done" if ok else f"failed: {state.get('error')}"))
+              + ("done" if ok else f"failed: {error}"))
         ran += 1
     return ran
 

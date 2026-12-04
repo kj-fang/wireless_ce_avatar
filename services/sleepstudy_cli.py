@@ -25,7 +25,9 @@ The simplest use, on the machine that slept:
     (in a checkout: python -m services.sleepstudy_cli <same arguments>)
 
 --report takes the HTML report or the XML one (powercfg /sleepstudy /xml, as
-MCS Analyzer generates it); both are read into the same data. It also takes
+MCS Analyzer generates it); both are read into the same data, and so is the
+older static HTML report (Windows 10 up to about 20H2; local times only, DRIPS
+to the whole percent: report_format "html_static"). It also takes
 a .zip (extracted beside it) or a folder holding exactly one report. Without
 --logs, the driver log beside the report is used; when there is none, the
 report is analysed alone and result.json says missing_driver_log. No report

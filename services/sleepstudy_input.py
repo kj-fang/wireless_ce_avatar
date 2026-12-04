@@ -10,7 +10,8 @@ the command line, so all three accept and refuse the same inputs:
   - a folder: looked into.
 
 A file is a Sleep Study report by its content, never its extension: the HTML
-embeds LocalSprData, the XML's root is <SleepStudy>. No report found is an
+embeds LocalSprData (or, from Windows 10 up to about 20H2, is the static page
+sleepstudy_legacy reads), the XML's root is <SleepStudy>. No report found is an
 error (E_NO_SLEEPSTUDY_REPORT), and so is more than one (
 E_MULTIPLE_SLEEPSTUDY_REPORTS, with the candidates, for the caller to name
 one). No driver log beside the report is not an error: the report can be
@@ -24,9 +25,10 @@ import fnmatch
 import os
 import zipfile
 
-# Driver logs the analysis reads, by file name (lower case).
-DRIVER_LOG_PATTERNS = ("wifilog*.log", "wifidriver*.etl", "wifidriver*.etl.*", "wifidriver*.log",
-                       "*.hci.txt")
+# Driver logs the analysis reads, by file name (lower case). A WiFiLog may
+# carry a label in front of its name (HrP1_WiFiLog--...).
+DRIVER_LOG_PATTERNS = ("wifilog*.log", "*wifilog--*.log", "wifidriver*.etl", "wifidriver*.etl.*",
+                       "wifidriver*.log", "*.hci.txt")
 # A zip larger than this, extracted, is refused (a capture runs to a few GB).
 MAX_EXTRACT_BYTES = 8 * 1024 ** 3
 MAX_EXTRACT_FILES = 50_000
@@ -62,12 +64,15 @@ def report_kind(path: str) -> str:
             while True:
                 chunk = fh.read(1 << 20)
                 if not chunk:
-                    return ""
+                    break
                 if _HTML_MARK in tail + chunk:
                     return "html"
                 tail = chunk[-len(_HTML_MARK):]
     except OSError:
         return ""
+    # No data object: the older report, rendered as static tables.
+    from services.sleepstudy_legacy import is_legacy_report
+    return "html" if is_legacy_report(path) else ""
 
 
 def extract_zip(path: str) -> str:
@@ -173,8 +178,8 @@ def resolve(path: str) -> dict:
     where = os.path.basename(path)
     if not reports:
         raise InputError("E_NO_SLEEPSTUDY_REPORT",
-                         f"{where} holds no Sleep Study report (no HTML with LocalSprData, no XML "
-                         "<SleepStudy>)")
+                         f"{where} holds no Sleep Study report (no powercfg /sleepstudy HTML, no "
+                         "XML <SleepStudy>)")
     if len(reports) > 1:
         raise InputError("E_MULTIPLE_SLEEPSTUDY_REPORTS",
                          f"{where} holds {len(reports)} Sleep Study reports; name the one to analyse",

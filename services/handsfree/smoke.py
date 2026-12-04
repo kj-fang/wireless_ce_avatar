@@ -4377,6 +4377,30 @@ def smoke_case_requests(tmp: Path) -> None:
         check("S23.b3 a client never serves requests", sch.run_requests() == 0 and runs == [])
         store._request_file("01000015", "pending").unlink()
 
+        # b4) a run that finished but could not read the case fails its request
+        app_config.handsfree_role = "server"
+        err_draft = store.enqueue(
+            case_nbr="01000018", case_id="", subject="", draft_plain="", draft_html="",
+            confidence=None, mode="error",
+            analysis={"mode": "error", "error": "case fetch failed — no subject/description",
+                      "stages": [{"name": "fetch_case", "status": "error",
+                                  "detail": "failed: OperationalError: 250003: Hit non-retryable SSL error"}]})
+
+        def fake_start_unreadable(case_nbr):
+            states[:] = [{"status": "done", "case_details": {case_nbr: {"draft_id": err_draft["draft_id"]}}}]
+            return {"ok": True, "case_nbr": case_nbr}
+        orch.start_case_run = fake_start_unreadable
+        store.request_case("01000018", requested_by="Ann")
+        sch.run_requests()
+        orch.start_case_run = fake_start
+        unreadable = {r["case_nbr"]: r for r in store.list_requests()}["01000018"]
+        check("S23.b4 a run that could not read the case (error draft) fails the request with the reason, "
+              "instead of reporting it analyzed",
+              unreadable["status"] == "done" and unreadable["ok"] is False
+              and unreadable["draft_id"] == err_draft["draft_id"]
+              and "could not read the case" in unreadable["error"] and "250003" in unreadable["error"],
+              str({k: unreadable.get(k) for k in ("status", "ok", "error", "draft_id")}))
+
         # c) the routes: a client's "Analyze this case" becomes a request; the server runs it
         app = Flask("handsfree_smoke_s23")
         app.register_blueprint(routes.handsfree_bp)
@@ -6391,14 +6415,11 @@ def smoke_post_tracking(tmp: Path) -> None:
         d12 = _ips_draft("01100012")
         r12 = orch.approve_and_post(d12["draft_id"], via="beacon_page")
         gather.record_handsfree_post = real_record
-        # The rollup reads the flat root (the packaged build's records); this
-        # source run wrote under developer/, so point it there for the count.
+        # This source run wrote under developer/. The Beacon rollup reads both
+        # builds' folders (the server itself is a source run), so it is asked
+        # at the real root, with nothing pointed at developer/ by hand.
         _settle_gather_writes()
-        gather._root_cache = gather._mode_root(root)
-        try:
-            stats = gather._handsfree_stats()
-        finally:
-            gather._root_cache = root
+        stats = gather._handsfree_stats()
     finally:
         gather.record_handsfree_post = real_record_fn
         orch._store, orch.IpsClient, orch._signed_in_identity, uic.UiCommenter, ol.Outlook = orig
@@ -6460,10 +6481,13 @@ def smoke_post_tracking(tmp: Path) -> None:
 
     check("S32.d tracking never gets in the way: with collection switched off for this machine nothing "
           "is written and the post still succeeds; a tracking failure does not fail the post; the "
-          "rollup counts posts by page, visibility and editing",
+          "rollup counts posts by page, visibility and editing, and finds the records of a source "
+          "run (the Beacon server) under developer/ without being pointed there",
           r11["ok"] is True and r12["ok"] is True and len(recs) == before_off
           and "01100011" not in by and "01100012" not in by
           and stats["posts"] == 8 and stats["failed_posts"] == 1 and stats["total_events"] == 9
+          and stats["by_execution_mode"].get("developer", {}).get("post_events") == 9
+          and "exe" not in stats["by_execution_mode"]
           and stats["by_via"] == {"beacon_page": 4, "home_dashboard": 2, "auto_post": 1, "api": 1}
           and stats["by_visibility"] == {"internal": 5, "external": 2, "email": 1}
           and stats["edited_posts"] == 3 and stats["posted_as_suggested"] == 5

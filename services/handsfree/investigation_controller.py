@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from .investigation_contracts import (
-    CaseState, EchoAdvice, EchoAnswer, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput,
+    CaseState, CustomerInput, EchoAdvice, EchoAnswer, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput,
     InvestigationOutput, AgentDecision, LogAnalyzerInput, LogAnalyzerOutput, ModelCallUsage,
     QuestionAnswerOutput, ReviewDraft,
 )
@@ -17,60 +17,237 @@ class InvalidTransition(ValueError):
     pass
 
 
-def finalize_review_draft(state: CaseState) -> CaseState:
-    state = CaseState.model_validate(state)
-    if state.status not in {"COMPLETED", "WAITING_CUSTOMER", "BLOCKED", "INCONCLUSIVE"}:
-        raise InvalidTransition("only stopped workflows can return to Orchestrator for a draft")
-    if state.review_draft is not None:
-        raise InvalidTransition("this case revision already has a review draft")
-    parts = ["INTERNAL REVIEW ONLY. This is a manual test, not a customer response.",
-             "Technical review: pending human approval."]
-    if state.echo_answers:
-        parts.extend(["Echo answer:", state.echo_answers[-1].answer])
+_REVIEW_NOTES = ["INTERNAL REVIEW ONLY. This is a manual test, not a customer response.",
+                 "Technical review: pending human approval."]
+_QUESTION_SECTION_NOTE = ("Question classification and raw Echo response. For the reviewer only — "
+                          "do NOT copy this section into a reply the customer can see.")
+_ECHO_SECTION_NOTE = ("Echo answers may contain Intel-internal engineering information. "
+                      "For the reviewer only — do NOT copy this section into a reply the customer can see.")
+
+
+def _echo_section(lines: list[str], note: str) -> list[str]:
+    """Everything Echo said goes LAST between handsfree's markers (composer.ECHO_SECTION_START/END),
+    so composer.strip_echo_section() can remove it before anything is customer-visible."""
+    from .investigation_reply import _composer
+    composer = _composer()
+    if not lines:
+        return []
+    return ["", composer.ECHO_SECTION_START, note, "", *lines, composer.ECHO_SECTION_END]
+
+
+def _echo_lines(state: CaseState, *, include_answer: bool = True) -> list[str]:
+    lines: list[str] = []
+    if include_answer and state.echo_answers:
+        lines.extend(["Raw Echo answer:", state.echo_answers[-1].answer])
         if state.echo_answers[-1].citations:
-            parts.extend(["Echo sources:", "\n".join(state.echo_answers[-1].citations)])
+            lines.extend(["", "Echo sources:", "\n".join(state.echo_answers[-1].citations)])
     if state.echo_advice:
-        parts.extend(["Echo next-step suggestions:", "\n".join(item.next_step for item in state.echo_advice)])
+        if lines:
+            lines.append("")
+        lines.extend(["Echo knowledge base — suggested next steps (for reference):",
+                      "\n".join(item.next_step for item in state.echo_advice)])
+    return lines
+
+
+def _investigation_sections(state: CaseState) -> list[tuple[str, str]]:
+    """Reviewer-facing findings (evidence and log observations) as (title, body) pairs."""
+    sections: list[tuple[str, str]] = []
     reportable_evidence = [item for item in state.evidence_items
                            if item.source_type not in {"LOG_FILE", "LOG_SECTION"}]
     if reportable_evidence:
-        parts.extend(["Retrieved source reports (not independently verified):", "\n".join(
+        sections.append(("Retrieved source reports (not independently verified):", "\n".join(
             f"[{item.source_reference}] {item.raw_excerpt}" for item in reportable_evidence
-        )])
+        )))
     if state.log_findings:
         observations = [
             f"[{finding.evidence_id} line {observation.source_location.line_start or 'unknown'}] "
             f"{observation.text.split('Source excerpt:', 1)[0].strip()}"
             for finding in state.log_findings for observation in finding.observations
         ]
-        parts.extend(["Log observations (source-backed; not a root-cause diagnosis):",
-                      "\n".join(observations) or "No supported event patterns detected."])
-        parts.extend(["Log-analysis limitations:", "\n".join(
+        sections.append(("Log observations (source-backed; not a root-cause diagnosis):",
+                         "\n".join(observations) or "No supported event patterns detected."))
+        sections.append(("Log-analysis limitations:", "\n".join(
             unknown for finding in state.log_findings for unknown in finding.unknowns
-        )])
+        )))
         interpretations = [interpretation for finding in state.log_findings for interpretation in finding.interpretations]
         if interpretations:
-            parts.extend(["Beacon Log Agent analysis (unverified; human review required):",
-                          "\n\n".join(interpretations)])
-    if state.missing_information:
-        parts.extend(["Information to request:", "\n".join(state.missing_information)])
-    elif state.status == "WAITING_CUSTOMER":
-        parts.append("Please clarify the customer request before continuing.")
+            sections.append(("Beacon Log Agent analysis (unverified; human review required):",
+                             "\n\n".join(interpretations)))
+    return sections
+
+
+def _customer_draft_parts(state: CaseState, kind: str, reply) -> list[str]:
+    """Draft for a case Beacon would answer or question the customer about, laid out like
+    handsfree's question-mode draft: customer text first, reviewer-only Echo section last."""
+    composer = _composer_module()
+    text = reply.text if reply is not None and reply.text else ""
+    if kind == "ANSWER":
+        from .investigation_reply import MANUAL_ANSWER
+        customer = [composer.AI_MARKER, "", "[Answer generated from Echo]", "", "Hello,", "",
+                    text or MANUAL_ANSWER, "", "Thank you!"]
+        internal = [*_REVIEW_NOTES, "", "Original customer question:", state.customer_input.text, "",
+                    *(_echo_lines(state) or ["Raw Echo answer:", "(no answer returned)"])]
+        note = _QUESTION_SECTION_NOTE
+    else:
+        from .investigation_reply import MANUAL_REQUEST, request_items
+        body = MANUAL_REQUEST
+        if text:
+            # The fixed handsfree fallback already carries its own lead-in.
+            body = text if text.startswith("To continue") else (
+                "To continue, we need some additional information:\n\n" + text)
+        customer = [composer.AI_MARKER, "", "Hello,", "", "Thank you for reporting this issue.", "",
+                    body, "", "Thank you!"]
+        items = request_items(state)
+        internal = [*_REVIEW_NOTES, "", "Original customer message:", state.customer_input.text]
+        if kind == "FOLLOW_UP":
+            internal.extend(["", "Customer request: handsfree's fixed information request, used because the "
+                                 "investigation ended without a conclusion. The internal findings below are "
+                                 "not for the customer."])
+        if items:
+            internal.extend(["", "Information to request (internal wording):",
+                             "\n".join(f"  - {item}" for item in items)])
+        # The reviewer still needs what the investigation found while the customer is asked for more.
+        for title, body in _investigation_sections(state):
+            internal.extend(["", title, body])
+        echo = _echo_lines(state)
+        if echo:
+            internal.extend(["", *echo])
+        note = _QUESTION_SECTION_NOTE
+    if reply is not None and reply.error:
+        internal.extend(["", "Customer-safe reply error:", reply.error])
     if state.stop_reason:
-        parts.extend(["Status:", state.stop_reason])
+        internal.extend(["", "Status:", state.stop_reason])
+    return [*customer, *_echo_section(internal, note)]
+
+
+def _composer_module():
+    from .investigation_reply import _composer
+    return _composer()
+
+
+def finalize_review_draft(state: CaseState, customer_reply=None) -> CaseState:
+    state = CaseState.model_validate(state)
+    if state.status not in {"COMPLETED", "WAITING_CUSTOMER", "BLOCKED", "INCONCLUSIVE"}:
+        raise InvalidTransition("only stopped workflows can return to Orchestrator for a draft")
+    if state.review_draft is not None:
+        raise InvalidTransition("this case revision already has a review draft")
+    from .investigation_reply import reply_kind
+    kind = reply_kind(state)
+    reply_usage = []
+    if customer_reply is not None and customer_reply.usage is not None:
+        usage = ModelCallUsage.model_validate(customer_reply.usage)
+        if (kind is None or usage.case_id != state.case_id or usage.run_id != state.run_id
+                or usage.state_revision != state.revision or usage.state != state.status
+                or usage.role != "REPLY_WRITER" or usage.provider != "Avatar LLM"):
+            raise InvalidTransition("reply usage must match the case revision being finalized")
+        reply_usage = [usage]
+    if kind is not None:
+        parts = _customer_draft_parts(state, kind, customer_reply)
+        reason = ("Validated state and source references; rewrote the existing Echo answer or information "
+                  "request for the customer without new technical conclusions" if reply_usage else
+                  "Validated state and source references; no customer-safe rewrite was available")
+    else:
+        # DEBUG work stays an internal (Private-to-Intel) draft, like handsfree's analysis drafts.
+        parts = [_composer_module().AI_MARKER, "", *_REVIEW_NOTES]
+        for title, section_body in _investigation_sections(state):
+            parts.extend([title, section_body])
+        if state.missing_information:
+            parts.extend(["Information to request:", "\n".join(state.missing_information)])
+        if state.stop_reason:
+            parts.extend(["Status:", state.stop_reason])
+        parts.extend(_echo_section(_echo_lines(state), _ECHO_SECTION_NOTE))
+        reason = "Validated state and source references; assembled existing results without new technical conclusions"
+    # Customer-style drafts are one line per element (like handsfree's composer); the internal
+    # debug draft keeps its blank line between sections.
+    body = ("\n" if kind is not None else "\n\n").join(parts)
+    while "\n\n\n" in body:
+        body = body.replace("\n\n\n", "\n\n")
     draft = ReviewDraft(
         draft_id=f"draft-{uuid.uuid4().hex}", case_id=state.case_id, run_id=state.run_id,
-        source_revision=state.revision, outcome=state.status, body="\n\n".join(parts),
+        source_revision=state.revision, outcome=state.status, body=body.strip() + "\n",
         evidence_ids=[item.evidence_id for item in state.evidence_items],
         echo_response_refs=list(state.echo_response_refs),
     )
     decision = AgentDecision(
         decision_id=f"finalization-{uuid.uuid4().hex}", agent="ORCHESTRATOR",
         input_reference=f"{state.case_id}@{state.revision}", decision="DRAFT_READY_FOR_REVIEW",
-        reason="Validated state and source references; assembled existing results without new technical conclusions",
-        output_reference=draft.draft_id, timestamp=datetime.now(timezone.utc), state_revision=state.revision,
+        reason=reason, output_reference=draft.draft_id, timestamp=datetime.now(timezone.utc),
+        state_revision=state.revision, usage_call_ids=[item.call_id for item in reply_usage],
     )
-    return _update(state, review_draft=draft, agent_decisions=[*state.agent_decisions, decision])
+    return _update(state, review_draft=draft, agent_decisions=[*state.agent_decisions, decision],
+                   usage_calls=[*state.usage_calls, *reply_usage],
+                   usage_call_ids=[*state.usage_call_ids, *[item.call_id for item in reply_usage]])
+
+
+def interrupt_run(state: CaseState, reason: str) -> CaseState:
+    """Close a run whose worker stopped (crash, restart, lost claim) as BLOCKED so its partial
+    results can be drafted for human review. Requests that never reported back become ERROR; no
+    evidence or finding is invented or dropped."""
+    from .investigation_contracts import ACTIVE_STATUSES
+    state = CaseState.model_validate(state)
+    if state.status not in ACTIVE_STATUSES:
+        raise InvalidTransition("only an unfinished run can be interrupted")
+    if not reason.strip():
+        raise InvalidTransition("an interrupted run requires a reason")
+    requests = [item.model_copy(update={"status": "ERROR"}) if item.status in {"PENDING", "RUNNING"} else item
+                for item in state.evidence_requests]
+    decision = AgentDecision(
+        decision_id=f"recovery-{uuid.uuid4().hex}", agent="ORCHESTRATOR",
+        input_reference=f"{state.case_id}@{state.revision}", decision="RUN_INTERRUPTED", reason=reason.strip(),
+        output_reference=state.case_id, timestamp=datetime.now(timezone.utc), state_revision=state.revision,
+    )
+    return _update(state, status="BLOCKED", stop_reason=reason.strip(), evidence_requests=requests,
+                   agent_decisions=[*state.agent_decisions, decision])
+
+
+def _new_run(state: CaseState, run_id: str, decision: str, reason: str, **changes) -> CaseState:
+    """Start a fresh, audited run on the same case. Evidence, findings, facts, usage and decisions of
+    earlier runs are kept as history; the round budget, route, stop reason, outstanding customer request
+    and draft belong to the run and start over."""
+    run_id = run_id.strip() if isinstance(run_id, str) else ""
+    if not run_id or run_id == state.run_id:
+        raise InvalidTransition("a new run requires a new run ID")
+    audit = AgentDecision(
+        decision_id=f"{decision.lower()}-{uuid.uuid4().hex}", agent="ORCHESTRATOR",
+        input_reference=f"{state.case_id}@{state.revision}", decision=decision, reason=reason,
+        output_reference=run_id, timestamp=datetime.now(timezone.utc), state_revision=state.revision,
+    )
+    return _update(state, status="RECEIVED", route=None, run_id=run_id, current_round=0, stop_reason=None,
+                   missing_information=[], review_draft=None,
+                   agent_decisions=[*state.agent_decisions, audit], **changes)
+
+
+def resume_with_comment(state: CaseState, comment: CustomerInput, *, run_id: str,
+                        source_snapshot: str) -> CaseState:
+    """A new customer comment arrived for a case that was waiting for the customer or had finished.
+
+    The new comment becomes the trigger and the old one moves to previous_inputs. An identical comment
+    (same ID and text) is refused; an edited one counts as new. The source snapshot must change, which
+    also lets earlier evidence requests be asked again against the new sources."""
+    state = CaseState.model_validate(state)
+    comment = CustomerInput.model_validate(comment)
+    if state.status not in {"WAITING_CUSTOMER", "COMPLETED"}:
+        raise InvalidTransition("only a case waiting for the customer or already completed can take a new comment")
+    if (comment.comment_id, comment.text) in {(item.comment_id, item.text)
+                                              for item in [state.customer_input, *state.previous_inputs]}:
+        raise InvalidTransition("this customer comment was already handled")
+    if not isinstance(source_snapshot, str) or not source_snapshot.strip() or source_snapshot == state.source_snapshot:
+        raise InvalidTransition("a new comment requires a new source snapshot")
+    return _new_run(state, run_id, "RUN_RESUMED",
+                    f"New customer comment {comment.comment_id} received after {state.status}",
+                    customer_input=comment, previous_inputs=[*state.previous_inputs, state.customer_input],
+                    input_revision=state.input_revision + 1, source_snapshot=source_snapshot.strip())
+
+
+def retry_run(state: CaseState, *, run_id: str, reason: str) -> CaseState:
+    """An authorized retry of the same comment after a BLOCKED or INCONCLUSIVE run. Not a new customer
+    trigger: the comment, its input revision and the source snapshot stay as they were."""
+    state = CaseState.model_validate(state)
+    if state.status not in {"BLOCKED", "INCONCLUSIVE"}:
+        raise InvalidTransition("only a blocked or inconclusive case can be retried")
+    if not isinstance(reason, str) or not reason.strip():
+        raise InvalidTransition("a retry requires a reason")
+    return _new_run(state, run_id, "RUN_RETRIED", reason.strip())
 
 
 def _update(state: CaseState, **changes) -> CaseState:
@@ -121,6 +298,9 @@ def apply_classification(state: CaseState, route: Literal["QUESTION", "DEBUG_REQ
         if usage.status != "SUCCEEDED":
             raise InvalidTransition("a route requires a successful classifier call")
         next_state = route_case(state, route)
+        if route == "NEED_CLARIFICATION" and reason.strip():
+            # Keep why it was unclear: the customer request is written from this.
+            next_state = next_state.model_copy(update={"stop_reason": reason.strip()})
     updated = next_state.model_copy(deep=True, update={
         "usage_calls": [*state.usage_calls, usage], "usage_call_ids": [*state.usage_call_ids, usage.call_id],
     })
@@ -193,7 +373,9 @@ def request_evidence(state: CaseState, request: EvidenceRequest) -> CaseState:
     if state.current_round >= state.max_rounds:
         return _update(state, status="INCONCLUSIVE", stop_reason="Investigation round limit reached")
     fingerprint = _fingerprint(request, state.source_snapshot)
-    if any(existing.request_fingerprint == fingerprint for existing in state.evidence_requests):
+    # A request that ended in ERROR produced nothing, so asking again after a retry is not a repeat.
+    if any(existing.request_fingerprint == fingerprint and existing.status != "ERROR"
+           for existing in state.evidence_requests):
         return _update(state, status="INCONCLUSIVE", stop_reason="Repeated evidence request")
     if any(existing.request_id == request.request_id for existing in state.evidence_requests):
         raise InvalidTransition("evidence request ID already exists")

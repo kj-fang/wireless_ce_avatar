@@ -784,6 +784,45 @@ def live_fields(a: "CaseAnalysis") -> dict:
     }
 
 
+# Customer-safe rewrite of a raw Echo answer. Module level so the investigation
+# prototype (investigation_reply.py) reuses the exact same rules instead of a copy.
+QUESTION_REWRITE_SYSTEM = ("You are an Intel Wireless support engineer. "
+                           "Produce a factual, customer-safe reply.")
+
+
+def build_question_rewrite_prompt(question: str, raw_answer: str) -> str:
+    return (
+        "Rewrite the raw Echo knowledge-base answer into a concise reply to the "
+        "customer's IPS question.\n"
+        "Rules:\n"
+        "- Keep only facts supported by the raw answer.\n"
+        "- Preserve supported source details from the raw answer: document number, "
+        "document title, and exact section/table/figure/page when available. If the "
+        "raw answer says a location is unavailable, keep that limitation explicit.\n"
+        "- Remove internal case numbers, references to other customers, private "
+        "investigation notes, and reviewer-only wording.\n"
+        "- Do not add steps, guarantees, document details, or conclusions not present "
+        "in the answer; never invent a document number or location.\n"
+        "- IPS does not support Markdown. Return plain text only: no Markdown bold, "
+        "headings, bullets, code fences, links, or tables.\n"
+        "- Format for readability with short paragraphs and explicit plain-text labels: "
+        "Answer, Details, Conditions, Next steps, Sources.\n"
+        "- Put related items on separate numbered lines such as '1. ...', '2. ...'. "
+        "Keep each paragraph compact and do not return one continuous block.\n"
+        "- End with 'Sources:' followed by one source per line, preserving each supported "
+        "document number/title/location.\n\n"
+        f"Customer question:\n{question}\n\n"
+        f"Raw Echo answer:\n{raw_answer}"
+    )
+
+
+def clean_rewritten_answer(value) -> str:
+    """Normalise newlines / indentation of an LLM rewrite."""
+    answer = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    answer = re.sub(r"\n[ \t]+", "\n", answer)
+    return re.sub(r"\n{3,}", "\n\n", answer).strip()
+
+
 class HandsfreeRunner:
     """One instance per run; stateless between cases."""
 
@@ -2315,38 +2354,14 @@ class HandsfreeRunner:
                           f"Echo unavailable: {analysis.question_error or 'empty answer'}")
             return
 
-        prompt = (
-            "Rewrite the raw Echo knowledge-base answer into a concise reply to the "
-            "customer's IPS question.\n"
-            "Rules:\n"
-            "- Keep only facts supported by the raw answer.\n"
-            "- Preserve supported source details from the raw answer: document number, "
-            "document title, and exact section/table/figure/page when available. If the "
-            "raw answer says a location is unavailable, keep that limitation explicit.\n"
-            "- Remove internal case numbers, references to other customers, private "
-            "investigation notes, and reviewer-only wording.\n"
-            "- Do not add steps, guarantees, document details, or conclusions not present "
-            "in the answer; never invent a document number or location.\n"
-            "- IPS does not support Markdown. Return plain text only: no Markdown bold, "
-            "headings, bullets, code fences, links, or tables.\n"
-            "- Format for readability with short paragraphs and explicit plain-text labels: "
-            "Answer, Details, Conditions, Next steps, Sources.\n"
-            "- Put related items on separate numbered lines such as '1. ...', '2. ...'. "
-            "Keep each paragraph compact and do not return one continuous block.\n"
-            "- End with 'Sources:' followed by one source per line, preserving each supported "
-            "document number/title/location.\n\n"
-            f"Customer question:\n{analysis.customer_question}\n\n"
-            f"Raw Echo answer:\n{analysis.question_echo_answer}"
-        )
+        prompt = build_question_rewrite_prompt(
+            analysis.customer_question, analysis.question_echo_answer)
         try:
             rewritten = app_config.llm_helper.chat(
                 messages=[{"role": "user", "content": prompt}],
-                system_content=("You are an Intel Wireless support engineer. "
-                                "Produce a factual, customer-safe reply."),
+                system_content=QUESTION_REWRITE_SYSTEM,
             )
-            answer = str(rewritten or "").replace("\r\n", "\n").replace("\r", "\n")
-            answer = re.sub(r"\n[ \t]+", "\n", answer)
-            answer = re.sub(r"\n{3,}", "\n\n", answer).strip()
+            answer = clean_rewritten_answer(rewritten)
             analysis.question_answer = answer
             if analysis.question_answer:
                 analysis.question_rewrite_status = "answered"

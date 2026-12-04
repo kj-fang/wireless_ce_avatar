@@ -8,8 +8,12 @@ What it is
   (source, frequency, Start/Stop) and the live panel that shows each round
   while it runs. It also serves the "Analyze this case" requests that the
   client PCs send.
-  The role is built into this package: IntelAvatar_Server_v*.exe always
-  starts as the server (handsfree_role.txt in the _internal folder).
+  The role is built into this package (handsfree_role.txt in the _internal
+  folder), but the team has ONE Beacon server: the first machine that
+  starts in the server role registers itself in the shared config
+  (server_host). Started on any other machine, IntelAvatar_Server_v*.exe
+  says which machine is the server and runs as a client: review and
+  "Analyze this case" only, no rounds.
 
 Before you start
   - Windows 11 on the Intel network (or VPN): the app reads and writes the
@@ -23,9 +27,9 @@ Before you start
   - One scheduler per server. If the Task Scheduler job that runs the
     Handsfree CLI (tools/handsfree_server_run.py) is still installed on
     this machine, disable it while the in-app schedule is ON. The page
-    warns when the CLI also ran in the last 24 h, Start refuses while the
-    CLI's status file is fresh, and the CLI itself steps aside (exit 3)
-    when the in-app schedule is ON for this host.
+    warns when the CLI also ran in the last 24 h, and the CLI itself
+    steps aside when the in-app schedule is ON for this host (exit 3) or
+    when another machine is the registered server (exit 5).
 
 Start
   Double-click "Beacon Server.bat"
@@ -52,9 +56,21 @@ On the page
     owner's queue.
   - Approvals from this page post under the account signed in HERE.
     Reviewing and approving is meant for the owners' client PCs.
-  - Settings saved on this page (owner, dry run, trial mode, posting
-    backend, REST field map) are the team's shared config on the share
-    and are seen by every client.
+  - Settings saved on this page (owner, max cases, trial mode, automatic
+    first responses, latest driver, REST field map) are the team's shared
+    config on the share; only the server can change them. Dry run and
+    Post backend on this page are the SERVER's own (they decide what the
+    server's automatic posts do). Every client PC keeps its own dry run
+    and Post backend under "My settings".
+  - /handsfree/?view=client shows the page as a client PC sees it.
+
+Moving the server to another machine
+  The registration does not move by itself. On the new machine, from a
+  source checkout, run once:
+      python -m services.handsfree.cli --claim-server
+  It registers that machine as the Beacon server and switches off an
+  in-app schedule that is ON on the old one; press Start again on the
+  new server. The old server then runs as a client.
 
 Where things are
   Logs and local data: %USERPROFILE%\Downloads\IntelAvatar_files\logs

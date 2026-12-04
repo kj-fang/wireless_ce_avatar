@@ -45,6 +45,15 @@
     header h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em;
                 font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif; }
     header .sub { color: var(--faint); font-size: 12px; }
+    header .home-link { margin-left: auto; align-self: center; color: var(--muted); font-size: 12.5px;
+                        text-decoration: none; white-space: nowrap; }
+    header .home-link:hover { color: var(--accent); }
+
+    /* One page, two views. The Beacon server shows everything; every other
+       PC (body.hf-client) shows the client view: what only the server does
+       is hidden. Hidden is not the protection - the routes refuse it. */
+    body.hf-client .server-only { display: none !important; }
+    body.hf-server .client-only { display: none !important; }
 
     main { padding: 28px; max-width: 1160px; margin: 0 auto; }
 
@@ -349,14 +358,17 @@
     }
   </style>
 </head>
-<body>
+<body class="hf-{{ 'server' if role == 'server' else 'client' }}">
 <div class="page-grid">
 <header>
   <span class="mark" aria-hidden="true">
     <img src="{{ url_for('static', filename='handsfree_logo.svg') }}" width="34" height="34" alt="">
   </span>
   <h1>Avatar Handsfree</h1>
-  <div class="sub">Hands-free IPS case replies — detect newly assigned cases → analyze → review → post Private-to-Intel</div>
+  <div class="sub server-only">Hands-free IPS case replies — detect newly assigned cases → analyze → review → post Private-to-Intel</div>
+  <div class="sub client-only">Hands-free IPS case replies — send a case to the Beacon server → review its draft → post Private-to-Intel</div>
+  {% if preview %}<span class="pill warn" title="This is the Beacon server showing the page as a reviewer's PC sees it. Open /handsfree/ without ?view=client for the full page.">CLIENT VIEW PREVIEW</span>{% endif %}
+  <a class="home-link" href="/" title="Back to the Avatar home page">&larr; Avatar home</a>
 </header>
 
 <main>
@@ -374,42 +386,49 @@
           <path d="M9 5l8 7-8 7" />
         </svg>
       </span>
-      Settings</h3>
+      <span class="server-only">Settings</span><span class="client-only">My settings</span></h3>
     <div id="settings-body">
+      {% if preview %}
+      <div class="hint client-only">Preview on the Beacon server: saving here changes the server's own dry run and Post backend.
+        On a reviewer's PC these two settings are kept on that PC and apply only to the drafts approved there.</div>
+      {% else %}
+      <div class="hint client-only">These two settings are kept on this PC and apply only to the drafts you approve here.
+        Everything else (what is analyzed, trial mode, automatic first responses, the latest driver) is set on the Beacon server.</div>
+      {% endif %}
       <div class="controls">
-        <label>Case owner:
+        <label class="server-only">Case owner:
           <input type="text" id="cfg-owner" style="width: 220px;" placeholder="e.g. Charles P Chu">
         </label>
-        <label id="cfg-max-cases-label" title="The most cases one 'Check for new cases' run analyzes on the PC that runs it (also the cap of the server's command-line round). Automatic rounds and Run now use 'Max cases per round' instead. Hidden on a PC that may not scan.">Max cases per run:
+        <label id="cfg-max-cases-label" class="server-only" title="The most cases one 'Check for new cases' run analyzes on the PC that runs it (also the cap of the server's command-line round). Automatic rounds and Run now use 'Max cases per round' instead. Hidden on a PC that may not scan.">Max cases per run:
           <input type="number" id="cfg-max-cases" min="1" max="15" step="1" style="width: 64px;">
         </label>
-        <label title="Kill-switch: when checked, nothing is ever posted to IPS">
+        <label title="{% if role == 'server' %}The server's own dry run: when checked, the server posts nothing to IPS - no automatic first response, no approval made on this machine. Each reviewer's PC has its own dry run (My settings there).{% else %}When checked, Approve on this PC posts nothing to IPS. It is this PC's own setting: other reviewers and the server are not affected.{% endif %}">
           <input type="checkbox" id="cfg-dry-run"> dry run (posting disabled)
         </label>
-        <label title="A case's first reply that asks the customer for missing items (request logs / request info / first response) posts PUBLICLY without review, under the IPS account of the machine running the analysis. Dry run still blocks it.">
+        <label class="server-only" title="A case's first reply that asks the customer for missing items (request logs / request info / first response) posts PUBLICLY without review, under the IPS account of the machine running the analysis. Dry run still blocks it.">
           <input type="checkbox" id="cfg-auto-post-fr"> auto-post first response (missing items)
         </label>
-        <label>Post backend:
+        <label title="How an approved draft is written into IPS from this PC: rest = the IPS REST API, ui = the IPS web page driven in Chrome (Private-to-Intel only), auto = REST first, the web page if REST cannot post.">Post backend:
           <select id="cfg-backend">
             <option value="rest">rest</option>
             <option value="ui">ui</option>
             <option value="auto">auto</option>
           </select>
         </label>
-        <label title="The latest released Wi-Fi driver the customer drafts ask an outdated customer to validate on. Empty = the value the Handsfree server reads from the PAE Wi-Fi Dashboard once a day; a full version here (e.g. 24.90.0.3) overrides it for everyone.">Latest driver (manual override):
+        <label class="server-only" title="The latest released Wi-Fi driver the customer drafts ask an outdated customer to validate on. Empty = the value the Handsfree server reads from the PAE Wi-Fi Dashboard once a day; a full version here (e.g. 24.90.0.3) overrides it for everyone.">Latest driver (manual override):
           <input type="text" id="cfg-latest-driver" style="width: 120px;" placeholder="empty = use the report">
         </label>
-        <span class="status-line" id="cfg-latest-driver-auto" title="What the Handsfree server last read from the PAE Wi-Fi Dashboard (PV / PV-HF rows, highest version up to this work week)"></span>
-        <button class="ghost" id="latest-driver-refresh-btn" onclick="refreshLatestDriver()" title="Asks the Handsfree server to re-read the PAE Wi-Fi Dashboard now (within about 30 seconds)">Refresh now</button>
+        <span class="status-line server-only" id="cfg-latest-driver-auto" title="What the Handsfree server last read from the PAE Wi-Fi Dashboard (PV / PV-HF rows, highest version up to this work week)"></span>
+        <button class="ghost server-only" id="latest-driver-refresh-btn" onclick="refreshLatestDriver()" title="Asks the Handsfree server to re-read the PAE Wi-Fi Dashboard now (within about 30 seconds)">Refresh now</button>
         <button class="primary" onclick="saveConfig()">Save settings</button>
         <span class="status-line" id="cfg-status"></span>
       </div>
-      <div class="controls divider">
+      <div class="controls divider server-only">
         <label title="Tuning on historical IPS cases: closed cases of the automatic-analysis list view are included, and every run's drafts are flagged TRIAL and can never be posted">
           <input type="checkbox" id="cfg-trial" onchange="toggleTrial()"> trial mode (include closed cases, posting disabled)
         </label>
       </div>
-      <div style="margin-top: 12px;">
+      <div class="server-only" style="margin-top: 12px;">
         <div class="controls">
           <span class="field-map-note">rest_field_map (read-only — saving it still requires the DevTools
             <code>POST /handsfree/config</code> call, so the verified privacy mapping can't be
@@ -423,26 +442,28 @@
   </div>
 
   <div class="panel" id="step1-panel">
-    <div class="eyebrow">Step 1 · Detect &amp; analyze</div>
-    <div class="tabs" role="tablist">
+    <div class="eyebrow"><span class="server-only">Step 1 · Detect &amp; analyze</span><span class="client-only">Step 1 · Analyze a case</span></div>
+    <div class="tabs server-only" role="tablist">
       <button class="tab active" id="tab-btn-new" role="tab" onclick="showTab('new')">Check for new cases</button>
       <button class="tab" id="tab-btn-auto" role="tab" onclick="showTab('auto')">Start automatic analysis</button>
     </div>
     <div id="tab-new">
       <div class="controls">
-        <label>Case owner:
+        <label class="server-only">Case owner:
           <input type="text" id="owner-name" value="{{ config.owner_name or '' }}"
                  placeholder="e.g. Charles P Chu" style="width: 220px;">
         </label>
-        <button class="primary" id="check-btn" onclick="checkNow()">
+        <button class="primary server-only" id="check-btn" onclick="checkNow()">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M6 4.5l14 7.5-14 7.5z" /></svg>
           Check for new cases</button>
-        <span class="status-line" id="run-status">idle</span>
+        {# The script rewrites #run-status's class, so the view switch sits on a wrapper. #}
+        <span class="server-only"><span class="status-line" id="run-status">idle</span></span>
         <span class="status-line" id="request-status"></span>
         <span class="status-line" style="margin-left:auto;">
           posting backend: <b id="backend-name">{{ config.post_backend }}</b>
           <span id="dry-run-badge" class="pill warn"
+                title="{% if role == 'server' %}The server's dry run: the server posts nothing (Settings). Reviewers' PCs have their own.{% else %}This PC's dry run: Approve here posts nothing. Change it in My settings.{% endif %}"
                 {% if not config.dry_run %}style="display:none;"{% endif %}>DRY RUN — posting disabled</span>
           <span id="auto-post-fr-badge" class="pill warn" title="First replies asking for missing items post without review"
                 {% if not config.auto_post_first_response %}style="display:none;"{% endif %}>AUTO-POST first response</span>
@@ -453,7 +474,7 @@
         </span>
       </div>
       <div class="controls divider">
-        <label>…or analyze one specific case:
+        <label><span class="server-only">…or analyze one specific case:</span><span class="client-only">IPS case to analyze:</span>
           <input type="text" id="case-nbr" placeholder="IPS case number, e.g. 01009610"
                  style="width: 210px; font-family: var(--mono); font-size: 12.5px;"
                  onkeydown="if(event.key==='Enter')runCase()">
@@ -465,7 +486,7 @@
           Analyze this case</button>
       </div>
     </div>
-    <div id="tab-auto" style="display:none;">
+    <div id="tab-auto" class="server-only" style="display:none;">
       <div class="hint">{% if role == 'server' %}This PC is the <b>Handsfree server</b>: <b>Start automatic analysis</b> runs the rounds below on
         the chosen frequency inside this app, and the live panel shows each round as it runs. While it is ON, disable the Task Scheduler
         job that runs <code>tools/handsfree_server_run.py</code> (same sign-in profile, duplicate rounds).{% else %}Scheduled rounds run on
@@ -568,7 +589,7 @@
                 title="Collect every human mail naming this case (Inbox + Sent Items) and run the pipeline on that thread; the reply answers the newest customer mail">Analyze the email thread</button>
       </div>
     </div>
-    <div class="row" id="progress-row">
+    <div class="row server-only" id="progress-row">
       <div class="col log-col">
         <div class="status-line" style="margin-bottom: 4px;">Raw run log</div>
         <div id="run-log"></div>
@@ -669,11 +690,15 @@
 </main>
 <aside id="live-panel" aria-live="polite" aria-label="Live analysis">
   <div class="lp-top"><span class="lp-title">Live analysis</span></div>
-  <div class="lp-empty" style="margin-top: 10px;">No run yet — start one in Step 1{% if role == 'server' %}, or wait for the next scheduled round;{% else %} and{% endif %} its progress shows here.</div>
+  <div class="lp-empty" style="margin-top: 10px;">{% if role == 'server' %}No run yet — start one in Step 1, or wait for the next scheduled round; its progress shows here.{% else %}Open a draft in the review queue to replay how it was analyzed. A case you send in Step 1 is analyzed on the Beacon server; its draft appears in the queue when it is done.{% endif %}</div>
 </aside>
 </div>
 
 <script>
+  // Which view this page is: the full page of the Beacon server, or the
+  // client view of every other PC (also the server's ?view=client preview).
+  // It decides what is shown and sent; what a PC may do is the routes' call.
+  const IS_SERVER_VIEW = {{ 'true' if role == 'server' else 'false' }};
   let currentDraftId = null;
   let currentDraftMode = null;
   let pollTimer = null;
@@ -723,6 +748,13 @@
     document.getElementById('cfg-field-map').textContent =
       JSON.stringify(cfg.rest_field_map || {}, null, 2);
     applyConfigBadge(cfg);
+    if (cfg.local_settings_error) {
+      // This PC's settings file could not be read: posting is off until saved.
+      const status = document.getElementById('cfg-status');
+      status.textContent = cfg.local_settings_error;
+      status.className = 'status-line error';
+      document.getElementById('settings-panel').classList.add('open');
+    }
   }
 
   async function loadConfig() {
@@ -936,6 +968,14 @@
   }
 
   function configBody() {
+    if (!IS_SERVER_VIEW) {
+      // My settings: this PC's own two, kept on this PC. The server's
+      // settings are not this page's to send (the route refuses them).
+      return {
+        dry_run: document.getElementById('cfg-dry-run').checked,
+        post_backend: document.getElementById('cfg-backend').value,
+      };
+    }
     const maxRaw = parseInt(document.getElementById('cfg-max-cases').value, 10);
     return {
       owner_name: document.getElementById('cfg-owner').value.trim(),
@@ -1124,7 +1164,8 @@
     } catch (e) {
       document.getElementById('auto-status').textContent = 'status unavailable: ' + e;
     }
-    loadListViews();
+    // The list-view dropdown is the server's: no IPS query for it on a client.
+    if (IS_SERVER_VIEW) loadListViews();
   }
 
   // ---------- IPS list view dropdown (+ "other…" typed fallback) ----------
@@ -1232,8 +1273,9 @@
 
   function serverUnreachable(e) {
     setRunButtons(false);
-    const line = document.getElementById('run-status');
-    line.textContent = 'server unreachable (' + e + ') — the app may have been restarted; reload this page';
+    // The client view has no run of its own: its status line is the requests'.
+    const line = document.getElementById(IS_SERVER_VIEW ? 'run-status' : 'request-status');
+    line.textContent = 'Avatar on this PC is unreachable (' + e + ') — the app may have been restarted; reload this page';
     line.className = 'status-line error';
   }
 
@@ -1275,16 +1317,28 @@
   async function runCase() {
     const caseNbr = document.getElementById('case-nbr').value.trim();
     if (!caseNbr) { alert('Enter an IPS case number.'); return; }
-    const isServer = {{ 'true' if role == 'server' else 'false' }};
-    if (isServer) { await startRun('/handsfree/run_case', {case_nbr: caseNbr}); return; }
-    // Client: the server runs it. Hand the request over and follow it.
+    // The route decides where the case runs, and its answer says which: on
+    // the Beacon server the run starts in this app; on every other PC the
+    // case becomes a request the server serves (requested: true).
+    setRunButtons(true);
     let j;
     try {
       j = await postJson('/handsfree/run_case', {case_nbr: caseNbr});
     } catch (e) { serverUnreachable(e); return; }
-    if (!j.ok) { alert('Failed: ' + (j.error || 'unknown')); return; }
-    document.getElementById('case-nbr').value = '';
-    watchRequests(j.request && j.request.case_nbr);
+    if (!j.ok) {
+      alert('Failed to start: ' + (j.error || 'unknown'));
+      setRunButtons(false);
+      return;
+    }
+    if (j.requested) {
+      setRunButtons(false);
+      document.getElementById('case-nbr').value = '';
+      watchRequests(j.request && j.request.case_nbr);
+      return;
+    }
+    liveHistory = null;   // a new run takes the panel back
+    stageCasePinned = null;
+    startPolling();
   }
 
   // ---------- case requests served by the server (client role) ----------
@@ -2551,7 +2605,9 @@
     if (!order.length) {
       panel.innerHTML = head + `<div class="lp-empty" style="margin-top: 10px;">` +
         (s.status === 'running' ? 'Looking for cases to analyze…'
-                                : 'No run yet — start one in Step 1 and its progress shows here.') + `</div>`;
+         : IS_SERVER_VIEW ? 'No run yet — start one in Step 1 and its progress shows here.'
+         : 'Open a draft in the review queue to replay how it was analyzed. A case you send in Step 1 '
+           + 'is analyzed on the Beacon server; its draft appears in the queue when it is done.') + `</div>`;
       return;
     }
     const runningCase = [...order].reverse().find(c => details[c] && !details[c].finished);

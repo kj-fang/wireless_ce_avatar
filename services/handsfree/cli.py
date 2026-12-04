@@ -32,6 +32,7 @@ _SSO_REFRESH_WAIT_S = 120
 # Exit code of an owner / list-view round that stepped aside because the
 # Beacon page schedules the rounds on this machine (see main()).
 EXIT_SCHEDULED_IN_APP = 3
+EXIT_NOT_THE_SERVER = 5      # --schedule-check: another machine is the registered server
 
 
 def _configure_output() -> None:
@@ -82,7 +83,12 @@ def _build_parser() -> argparse.ArgumentParser:
     targets.add_argument(
         "--schedule-check",
         action="store_true",
-        help="Only read the shared settings: exit 3 when the Beacon page schedules the rounds on this machine (a CLI round must then not start, not even its sign-in check), else 0.",
+        help="Only read the shared settings: exit 3 when the Beacon page schedules the rounds on this machine, exit 5 when another machine is the registered Beacon server (a CLI round must then not start, not even its sign-in check), else 0.",
+    )
+    targets.add_argument(
+        "--claim-server",
+        action="store_true",
+        help="Make THIS machine the one Beacon server (shared setting server_host), taking the role over from the machine that holds it; an in-app schedule that is ON on that machine is switched off. Stop Beacon on the old server first.",
     )
     parser.add_argument(
         "--interval",
@@ -104,7 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Persist dry_run=true so posting is disabled if an approve call is made.",
+        help="Persist dry_run=true in the shared settings: the server posts nothing (no auto-posted first response, no approval made on the server). A reviewer's PC has its own dry run (My settings).",
     )
     parser.add_argument(
         "--auto-post-first-response",
@@ -158,16 +164,50 @@ def _schedule_check() -> int:
     scheduled task can ask BEFORE its sign-in check opens the SSO Chrome
     profile that the in-app scheduler is using."""
     from .queue import HandsfreeShareUnavailable
-    from .scheduler import scheduled_in_app_here
+    from .scheduler import auto_scan_refusal, scheduled_in_app_here
     try:
-        reason = scheduled_in_app_here(_store().load_config())
+        cfg = _store().load_config()
     except HandsfreeShareUnavailable as e:
         print(f"[handsfree-cli] {e}", file=sys.stderr)
         return 1
+    refusal = auto_scan_refusal(cfg)
+    if refusal:
+        print(f"[handsfree-cli] round skipped: {refusal}", file=sys.stderr)
+        return EXIT_NOT_THE_SERVER
+    reason = scheduled_in_app_here(cfg)
     if reason:
         print(f"[handsfree-cli] round skipped: {reason}", file=sys.stderr)
         return EXIT_SCHEDULED_IN_APP
     print("[handsfree-cli] the Beacon page does not schedule the rounds on this machine")
+    return 0
+
+
+def _claim_server() -> int:
+    """--claim-server: this machine becomes the one Beacon server. Reads and
+    writes the shared config only - no services, no Chrome."""
+    import socket
+    from .queue import HandsfreeShareUnavailable
+    from .scheduler import claim_server, pinned_server
+    try:
+        store = _store()
+        before = pinned_server(store.load_config())
+        holder = claim_server(store, take_over=True)
+    except (HandsfreeShareUnavailable, OSError, ValueError) as e:
+        print(f"[handsfree-cli] server role not claimed: {e}", file=sys.stderr)
+        return 1
+    here = socket.gethostname()
+    if holder.casefold() != here.casefold():
+        print(f"[handsfree-cli] server role not claimed: the shared config names {holder}",
+              file=sys.stderr)
+        return 1
+    if before == here.casefold():
+        print(f"[handsfree-cli] {here} already is the Beacon server; nothing changed")
+    elif before:
+        print(f"[handsfree-cli] {here} is now the Beacon server (was {before}). An in-app "
+              f"schedule that was ON on {before} is switched off: press Start on this machine. "
+              f"Beacon on {before} runs as a client from its next request on.")
+    else:
+        print(f"[handsfree-cli] {here} is now the Beacon server (nobody was registered)")
     return 0
 
 
@@ -364,6 +404,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _sso_refresh()
     if args.schedule_check:
         return _schedule_check()
+    if args.claim_server:
+        return _claim_server()
     if args.interval <= 0:
         print("[handsfree-cli] --interval must be greater than zero", file=sys.stderr)
         return 2
@@ -404,7 +446,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         # while the Beacon page (app.py --handsfree-role server) schedules the
         # rounds on this machine. A single explicit --case-number run is manual
         # and always allowed.
-        from .scheduler import auto_scan_refusal, scheduled_in_app_here
+        from .scheduler import auto_scan_refusal, claim_server, scheduled_in_app_here
+        # A round is server work: with nobody registered, the machine that
+        # runs it registers (a server that only runs the scheduled task never
+        # starts the app). A registered server keeps the role.
+        claim_server(store)
         cfg = store.load_config()
         refusal = auto_scan_refusal(cfg)
         if refusal:

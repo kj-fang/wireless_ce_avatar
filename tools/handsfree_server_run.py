@@ -76,6 +76,11 @@ _SKIPPED = (4, "SKIPPED - the Beacon page schedules the rounds on this server; "
                "disable this scheduled task while that is ON")
 
 
+_NOT_THE_SERVER = (5, "SKIPPED - another machine is the registered Beacon server; disable this "
+                      "scheduled task here, or run 'python -m services.handsfree.cli "
+                      "--claim-server' to make this machine the server")
+
+
 def _round(owners_file: Path, log) -> tuple[int, str]:
     # Ask FIRST, before any Chrome starts: the sign-in check below opens the
     # saved SSO Chrome profile, which the in-app scheduler of the Beacon page
@@ -85,6 +90,8 @@ def _round(owners_file: Path, log) -> tuple[int, str]:
     rc = _cli(log, "--schedule-check")
     if rc == 3:          # services.handsfree.cli.EXIT_SCHEDULED_IN_APP
         return _SKIPPED
+    if rc == 5:          # services.handsfree.cli.EXIT_NOT_THE_SERVER
+        return _NOT_THE_SERVER
     if rc != 0:
         return 1, f"shared settings unreadable - round not started (cli exit {rc})"
     if _cli(log, "--sso-check") != 0:

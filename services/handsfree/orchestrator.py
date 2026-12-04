@@ -1437,7 +1437,15 @@ def _approve_and_post_locked(draft_id: str, edited_plain: Optional[str],
     store = _store()
     _approval.visibility = visibility       # for the usage record of a failed post
     _approval.reviewer = reviewer           # a failed post has no posted_by to read it from
-    cfg = store.load_config()
+    # dry_run and post_backend are this PC's own (local_settings): a reviewer
+    # decides them for their approvals. The server's auto-posted first
+    # response is not a reviewer's approval - it follows the shared config,
+    # whatever process runs the analysis (the app or the CLI).
+    if getattr(_approval, "via", "") == "auto_post":
+        cfg = store.load_config()
+    else:
+        from . import local_settings
+        cfg = local_settings.effective_config(store)
     rec = store.get(draft_id)
     if rec is None:
         return {"ok": False, "error": f"draft not found: {draft_id}"}
@@ -1446,7 +1454,11 @@ def _approve_and_post_locked(draft_id: str, edited_plain: Optional[str],
     if rec.get("status") == "skipped":
         return {"ok": False, "error": "skipped case — there is no draft to post"}
     if cfg.get("dry_run"):
-        return {"ok": False, "error": "dry_run is enabled in config — posting disabled"}
+        if cfg.get("local_settings_error"):
+            return {"ok": False, "error": f"dry_run: {cfg['local_settings_error']}"}
+        where = ("My settings on this PC" if cfg.get("settings_scope") == "pc"
+                 else "the server's Settings")
+        return {"ok": False, "error": f"dry_run is enabled in {where} — posting disabled"}
     if rec.get("trial"):
         return {"ok": False, "error": "trial draft (tuning run on a historical case) — "
                                       "posting is disabled for trial drafts", "draft": rec}

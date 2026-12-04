@@ -63,14 +63,24 @@ def _file_error(e):
 
 @handsfree_bp.route("/")
 def index():
-    from services.handsfree import scheduler
+    """One page, two views. The Beacon server gets the full page; every other
+    PC gets the client view: review queue, IPS sign-in, 'Analyze this case'
+    and its own two settings. The view only decides what is SHOWN - what a PC
+    may do is decided by the routes (_server_only). ?view=client shows the
+    client view on the server (a preview; the server still acts as one)."""
+    from services.handsfree import local_settings, scheduler
     try:
-        cfg = _store().load_config()
+        store = _store()
+        cfg = local_settings.effective_config(store)
         share_error = ""
+        is_server = scheduler.can_schedule_here(cfg)
     except HandsfreeShareUnavailable as e:
         cfg, share_error = dict(HandsfreeStore.DEFAULT_CONFIG), str(e)
+        is_server = scheduler.role() == "server"
+    preview = is_server and request.args.get("view", "").strip().lower() == "client"
     return render_template("handsfree.html", config=cfg, share_error=share_error,
-                           role=scheduler.role())
+                           role="server" if is_server and not preview else "client",
+                           preview=preview)
 
 
 # ---------- this reviewer: the IPS sign-in of this PC ----------
@@ -132,9 +142,19 @@ def _refuse_auto_scan():
     return (jsonify({"ok": False, "error": reason}), 403) if reason else None
 
 
+def _server_only():
+    """403 on every PC but the Beacon server, else None. For what only the
+    server does: running a scan on this machine, changing the round
+    settings and the shared settings. Hiding the buttons on the client view
+    is a convenience; this is the protection."""
+    from services.handsfree import scheduler
+    reason = scheduler.server_only_refusal()
+    return (jsonify({"ok": False, "error": reason}), 403) if reason else None
+
+
 @handsfree_bp.route("/check_now", methods=["POST"])
 def check_now():
-    refused = _refuse_auto_scan()
+    refused = _refuse_auto_scan() or _server_only()
     if refused:
         return refused
     body = request.get_json(silent=True) or {}
@@ -210,6 +230,10 @@ def auto_check():
     if "enabled" not in body:
         # Settings only (a field edited on the page, e.g. the owners file
         # path): saved and reported back, the schedule itself left alone.
+        # They are the server's round settings: only the server changes them.
+        refused = _server_only()
+        if refused:
+            return refused
         try:
             cfg = scheduler.save_settings(
                 max_cases=body.get("max_cases"), source=body.get("source"),
@@ -248,6 +272,9 @@ def _email_settings_of(body: dict) -> dict:
 @handsfree_bp.route("/email/run_case", methods=["POST"])
 def email_run_case():
     """Manual: the email thread of one typed case number through the pipeline."""
+    refused = _server_only()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     return jsonify(orchestrator.start_email_case_run(body.get("case_nbr")))
 
@@ -257,7 +284,7 @@ def email_check_now():
     """Scan the Outlook folder right away for mail that names an IPS case
     and analyze those cases (the settings from the page are saved first)."""
     from services.handsfree import scheduler
-    refused = _refuse_auto_scan()
+    refused = _refuse_auto_scan() or _server_only()
     if refused:
         return refused
     body = request.get_json(silent=True) or {}
@@ -283,7 +310,7 @@ def auto_run_now():
     saved first — the schedule itself is left alone."""
     import threading
     from services.handsfree import scheduler
-    refused = _refuse_auto_scan()
+    refused = _refuse_auto_scan() or _server_only()
     if refused:
         return refused
     if orchestrator._run_lock.locked():
@@ -660,14 +687,29 @@ def chatbot_handoff():
 @handsfree_bp.route("/config", methods=["GET", "POST"])
 def config():
     store = _store()
+    # The config as it applies on this PC: the shared (server) settings, and
+    # on every PC but the server this PC's own dry_run / post_backend
+    # (local_settings). A client changes only those two; the rest is the
+    # server's to change.
+    from services.handsfree import local_settings, scheduler
     if request.method == "GET":
-        return jsonify(store.load_config())
+        return jsonify(local_settings.effective_config(store))
     body = request.get_json(silent=True) or {}
     allowed = {"owner_name", "post_backend", "max_cases_per_run",
                "dry_run", "rest_field_map", "ui_locators", "trial_mode",
                "email_reply_all", "email_display_draft", "auto_post_first_response",
                "latest_driver_manual"}
     updates = {k: v for k, v in body.items() if k in allowed}
+    shared = store.load_config()
+    if local_settings.uses_local(shared):
+        server_keys = sorted(k for k in updates if k not in local_settings.LOCAL_KEYS)
+        if server_keys:
+            # All or nothing: a mixed body changes nothing on this PC either.
+            return jsonify({"ok": False,
+                            "error": f"{', '.join(server_keys)}: "
+                                     + scheduler.server_setting_refusal(shared)}), 403
+        local_settings.save(shared, updates)
+        return jsonify(local_settings.effective_config(store, shared))
     if "latest_driver_manual" in updates:
         # Settings override of the latest released driver: empty (use the
         # report) or a full x.y.z.w, stored normalised.
@@ -681,7 +723,7 @@ def config():
             updates["latest_driver_manual"] = format_version(v)
         else:
             updates["latest_driver_manual"] = ""
-    return jsonify(store.save_config(updates))
+    return jsonify(local_settings.effective_config(store, store.save_config(updates)))
 
 
 @handsfree_bp.route("/latest_driver/refresh", methods=["POST"])
@@ -701,6 +743,9 @@ def latest_driver_refresh():
 
 @handsfree_bp.route("/discover_fields", methods=["POST"])
 def discover_fields():
+    refused = _server_only()
+    if refused:
+        return refused
     try:
         return jsonify(orchestrator.discover_rest_fields())
     except Exception as e:

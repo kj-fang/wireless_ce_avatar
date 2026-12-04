@@ -3557,8 +3557,10 @@ def smoke_server_role(tmp: Path) -> None:
             sch.configure(True, "4h")
             check("S21.b client: Start refused", False, "no ValueError")
         except ValueError as e:
-            check("S21.b client: Start refused with the server hint",
-                  "client" in str(e) and "--handsfree-role server" in str(e), str(e))
+            check("S21.b client: Start refused - the text says the server starts the rounds and "
+                  "does not tell a user how to start as one",
+                  "client" in str(e) and "Beacon server" in str(e)
+                  and "--handsfree-role" not in str(e) and "--server" not in str(e), str(e))
         st_c = sch.status()
         check("S21.b2 client status: can_schedule False, no host yet, Stop still allowed",
               st_c["role"] == "client" and st_c["can_schedule"] is False and st_c["host"] == ""
@@ -3848,10 +3850,10 @@ def smoke_server_role(tmp: Path) -> None:
                                                              "owners": ["Charles", "Dana"]})
             r_get = client.get("/handsfree/auto")
             sch.configure(False, "4h")
-            check("S21.h /auto: a client gets 403 on Start (settings-only POST still fine); the server "
-                  "starts it and GET reports role/host/owners",
+            check("S21.h /auto: a client gets 403 on Start and on a settings-only POST (the round "
+                  "settings are the server's); the server starts it and GET reports role/host/owners",
                   r_client.status_code == 403 and "client" in r_client.get_json()["error"]
-                  and r_settings.status_code == 200
+                  and r_settings.status_code == 403 and "Beacon server" in r_settings.get_json()["error"]
                   and r_server.status_code == 200 and r_server.get_json()["enabled"] is True
                   and r_get.get_json()["role"] == "server" and r_get.get_json()["owners"] == ["Charles", "Dana"]
                   and r_get.get_json()["host"] == sch._this_host(),
@@ -4741,23 +4743,31 @@ def smoke_driver_release(tmp: Path) -> None:
     try:
         from flask import Flask
         from blueprints.handsfree import handsfree_routes as routes
+        from configs.global_configs import app_config
         orig_routes_store = routes._store
+        role_l = getattr(app_config, "handsfree_role", "client")
         store_l = HandsfreeStore(tmp / "handsfree_s24l")
         routes._store = lambda: store_l
         try:
             app = Flask("handsfree_smoke_s24")
             app.register_blueprint(routes.handsfree_bp)
             client = app.test_client()
+            app_config.handsfree_role = "server"       # the override is the server's setting
             r_ok = client.post("/handsfree/config", json={"latest_driver_manual": " 24.90.0.3 "})
             r_bad = client.post("/handsfree/config", json={"latest_driver_manual": "nope"})
             r_clear = client.post("/handsfree/config", json={"latest_driver_manual": ""})
+            app_config.handsfree_role = "client"       # Refresh now works from any PC
+            r_client_cfg = client.post("/handsfree/config", json={"latest_driver_manual": "24.91.0.1"})
             r_ref = client.post("/handsfree/latest_driver/refresh")
             cfg_l = store_l.load_config()
         finally:
             routes._store = orig_routes_store
-        check("S24.l routes: /config stores a full x.y.z.w override (normalised) and refuses anything "
-              "else with 400; clearing works; POST /latest_driver/refresh stamps the request",
+            app_config.handsfree_role = role_l
+        check("S24.l routes: on the server /config stores a full x.y.z.w override (normalised) and "
+              "refuses anything else with 400; clearing works; a client cannot set it (403, nothing "
+              "stored); POST /latest_driver/refresh stamps the request from any PC",
               r_ok.status_code == 200 and r_ok.get_json()["latest_driver_manual"] == "24.90.0.3"
+              and r_client_cfg.status_code == 403 and cfg_l["latest_driver_manual"] == ""
               and r_bad.status_code == 400 and "24.90.0.3" in r_bad.get_json()["error"]
               and r_clear.status_code == 200 and r_clear.get_json()["latest_driver_manual"] == ""
               and r_ref.status_code == 200 and r_ref.get_json()["ok"] is True
@@ -5789,9 +5799,15 @@ def smoke_review_fixes_3(tmp: Path) -> None:
                      and len(store.list_drafts()) == 1)
         # GET is never refused; the app's own pages are same-origin
         r_get_evil = client.get("/handsfree/config", headers={"Origin": "https://evil.example"})
-        r_cfg_same = client.post("/handsfree/config", json={"max_cases_per_run": 5},
-                                 headers={"Origin": "http://localhost"})
-        r_cfg_tool = client.post("/handsfree/config", json={"max_cases_per_run": 6})   # a script: no Origin
+        from configs.global_configs import app_config as _cfg29
+        role29 = getattr(_cfg29, "handsfree_role", "client")
+        _cfg29.handsfree_role = "server"               # the shared settings are the server's to write
+        try:
+            r_cfg_same = client.post("/handsfree/config", json={"max_cases_per_run": 5},
+                                     headers={"Origin": "http://localhost"})
+            r_cfg_tool = client.post("/handsfree/config", json={"max_cases_per_run": 6})   # a script: no Origin
+        finally:
+            _cfg29.handsfree_role = role29
         r_reset_same = client.post(reset, json={"purge_downloads": False}, environ_base=local,
                                    headers={"Origin": "http://localhost"})
         check("S29.a cross-site requests cannot change shared state: an HTML form POST to the reset "
@@ -6491,6 +6507,305 @@ def _settle_gather_writes(timeout: float = 10.0) -> None:
             t.join(max(0.0, deadline - time.time()))
 
 
+# ---------------------------------------------------------------- S33
+def smoke_client_view(tmp: Path) -> None:
+    print("[S33] One Beacon server, a client view for every other PC, and each PC's own dry run / "
+          "post backend")
+    import json
+    import os
+    import socket
+    import threading
+    from configs.global_configs import app_config
+    from flask import Flask
+    from blueprints.handsfree import handsfree_routes as routes
+    from . import cli as cli_mod
+    from . import local_settings as local
+    from . import orchestrator as orch
+    from . import scheduler as sch
+    from .composer import compose_html
+    from .queue import HandsfreeStore
+
+    here = socket.gethostname()
+    repo = Path(__file__).resolve().parents[2]
+    saved_cfg = (getattr(app_config, "handsfree_role", "client"),
+                 getattr(app_config, "handsfree_started_as", ""),
+                 getattr(app_config, "avatarfiles_dir", None))
+    saved_env = os.environ.pop("INTELAVATAR_HANDSFREE_ROLE", None)
+    saved_stores = (sch._store, orch._store, cli_mod._store, routes._store)
+    orch_names = ("start_check_now", "start_email_scan", "start_email_case_run", "discover_rest_fields")
+    saved_orch = {n: getattr(orch, n) for n in orch_names}
+
+    def use(store):
+        sch._store = orch._store = cli_mod._store = routes._store = lambda: store
+
+    try:
+        # --- a) the claim: first server registers, the holder keeps the role ---
+        s1 = HandsfreeStore(tmp / "handsfree_s33a")
+        first = s1.claim_server_host(here)
+        kept = s1.claim_server_host("Other-Box")
+        same = s1.claim_server_host(here.upper())
+        s2 = HandsfreeStore(tmp / "handsfree_s33a2")
+        s2.save_config({"auto_check_enabled": True, "auto_check_host": "sched-box"})
+        scheduled = s2.claim_server_host(here)
+        s3 = HandsfreeStore(tmp / "handsfree_s33a3")
+        s3.save_config({"auto_check_enabled": False, "auto_check_host": "old-box"})
+        stale = s3.claim_server_host(here)
+        race_dir = tmp / "handsfree_s33race"
+        HandsfreeStore(race_dir)
+        winners: list = []
+        racers = [threading.Thread(target=lambda n=n: winners.append(
+            HandsfreeStore(race_dir).claim_server_host(f"box-{n}"))) for n in range(6)]
+        for t in racers:
+            t.start()
+        for t in racers:
+            t.join()
+        try:
+            s1.claim_server_host("  ")
+            empty_refused = False
+        except ValueError:
+            empty_refused = True
+        check("S33.a claim: an empty server_host takes the caller; a registered holder keeps the role "
+              "whoever asks (its own name in any letter case included); with nobody registered but the "
+              "in-app schedule ON elsewhere, THAT machine is registered (a schedule that is off does not "
+              "count); six claims at once agree on one holder; an empty name is refused",
+              first == here and kept == here and same == here
+              and s1.load_config()["server_host"] == here
+              and scheduled == "sched-box" and s2.load_config()["server_host"] == "sched-box"
+              and s2.load_config()["auto_check_enabled"] is True
+              and stale == here
+              and len(winners) == 6 and len(set(winners)) == 1
+              and HandsfreeStore(race_dir).load_config()["server_host"] == winners[0]
+              and empty_refused,
+              f"first={first!r} kept={kept!r} same={same!r} scheduled={scheduled!r} stale={stale!r} "
+              f"winners={sorted(set(winners))} empty_refused={empty_refused}")
+
+        # --- b) a server start settles its role before the app is built -------
+        sb = HandsfreeStore(tmp / "handsfree_s33b")
+        use(sb)
+        app_config.handsfree_role, app_config.handsfree_started_as = "server", ""
+        note_here = sch.settle_server_role()
+        st_here = sch.status()
+        sb.save_config({"server_host": "Prod-Box"})
+        app_config.handsfree_role = "server"
+        note_other = sch.settle_server_role()
+        st_other = sch.status()
+        tries: list = []
+        naps: list = []
+
+        def flaky():
+            tries.append(1)
+            if len(tries) < 3:
+                raise OSError("share gone")
+            return "settled"
+
+        settled = sch.settle_server_role_when_reachable(settle=flaky, sleep=naps.append, interval_s=7)
+        check("S33.b a server start claims the role and stays the server; when another machine holds it "
+              "the process steps down to a client (role client, started_as server), is told who the "
+              "server is and how to take over; a second server start reuses such an instance instead of "
+              "asking to stop it, a real client still blocks it; the claim is retried while the share "
+              "is unreachable",
+              note_here == "" and st_here["role"] == "server" and st_here["started_as"] == "server"
+              and st_here["server_host"] == here and st_here["can_schedule"] is True
+              and "Prod-Box" in note_other and "--claim-server" in note_other
+              and sch.role() == "client" and st_other["role"] == "client"
+              and st_other["started_as"] == "server" and st_other["server_host"] == "Prod-Box"
+              and st_other["can_schedule"] is False
+              and sch.role_mismatch("server", "client", "http://x", "server") == ""
+              and sch.role_mismatch("server", "client", "http://x", "client") != ""
+              and sch.role_mismatch("server", "client", "http://x") != ""
+              and sch.role_mismatch("server", "server", "http://x") == ""
+              and settled == "settled" and len(tries) == 3 and naps == [7, 7],
+              f"here={note_here!r}/{st_here.get('role')}/{st_here.get('started_as')}/{st_here.get('server_host')} "
+              f"other={note_other[:60]!r}/{st_other.get('role')}/{st_other.get('started_as')} "
+              f"tries={len(tries)} naps={naps}")
+
+        # --- c) take-over: --claim-server moves the role and frees the schedule ---
+        sc = HandsfreeStore(tmp / "handsfree_s33c")
+        use(sc)
+        sc.save_config({"server_host": "old-box", "auto_check_enabled": True,
+                        "auto_check_host": "old-box", "auto_check_mode": "nightly",
+                        "auto_next_run_at": "2026-12-05T23:00:00+08:00"})
+        rc_other = cli_mod.main(["--schedule-check"])
+        rc_claim = cli_mod.main(["--claim-server"])
+        cfg_c = sc.load_config()
+        rc_here = cli_mod.main(["--schedule-check"])
+        rc_again = cli_mod.main(["--claim-server"])
+        sc.save_config({"server_host": "old-box", "auto_check_enabled": True, "auto_check_host": here})
+        sc.claim_server_host(here, take_over=True)
+        own_schedule_kept = sc.load_config()["auto_check_enabled"] is True
+        check("S33.c take-over: --schedule-check answers 5 while another machine is the server; "
+              "--claim-server registers this machine and switches off the in-app schedule that was ON "
+              "on the old server (its mode is kept); claiming again changes nothing; a schedule that is "
+              "ON on this machine survives a take-over",
+              rc_other == cli_mod.EXIT_NOT_THE_SERVER == 5 and rc_claim == 0
+              and cfg_c["server_host"].casefold() == here.casefold()
+              and cfg_c["auto_check_enabled"] is False and cfg_c["auto_check_host"] == ""
+              and cfg_c["auto_next_run_at"] == "" and cfg_c["auto_check_mode"] == "nightly"
+              and rc_here == 0 and rc_again == 0 and own_schedule_kept,
+              f"rc={rc_other}/{rc_claim}/{rc_here}/{rc_again} host={cfg_c.get('server_host')!r} "
+              f"enabled={cfg_c.get('auto_check_enabled')} sched_host={cfg_c.get('auto_check_host')!r} "
+              f"own_kept={own_schedule_kept}")
+
+        # --- d) the routes: what only the server does is refused elsewhere -----
+        sd = HandsfreeStore(tmp / "handsfree_s33d")
+        use(sd)
+        ran: list = []
+        orch.start_check_now = lambda *a, **k: (ran.append("check"), {"ok": True})[1]
+        orch.start_email_scan = lambda *a, **k: (ran.append("email_scan"), {"ok": True})[1]
+        orch.start_email_case_run = lambda *a, **k: (ran.append("email_case"), {"ok": True})[1]
+        orch.discover_rest_fields = lambda *a, **k: (ran.append("discover"), {"fields": []})[1]
+        app = Flask("handsfree_smoke_s33", template_folder=str(repo / "templates"),
+                    static_folder=str(repo / "static"))
+        app.register_blueprint(routes.handsfree_bp)
+        client = app.test_client()
+
+        def server_only_calls(with_run_now=True):
+            calls = [client.post("/handsfree/check_now", json={"owner_name": "Ann"}),
+                     client.post("/handsfree/email/check_now", json={}),
+                     client.post("/handsfree/email/run_case", json={"case_nbr": "01009610"}),
+                     client.post("/handsfree/discover_fields"),
+                     client.post("/handsfree/auto", json={"max_cases": 4})]
+            if with_run_now:
+                calls.append(client.post("/handsfree/auto/run_now", json={}))
+            return calls
+
+        app_config.handsfree_role = "client"
+        on_client = server_only_calls()
+        client_left = (list(ran), sd.load_config().get("auto_check_max_cases"))
+        app_config.handsfree_role = "server"
+        sd.save_config({"server_host": "Other-Box"})
+        taken_over = server_only_calls()
+        taken_left = (list(ran), sd.load_config().get("auto_check_max_cases"))
+        sd.save_config({"server_host": here})
+        on_server = server_only_calls(with_run_now=False)   # a real round is not started here
+        check("S33.d routes: Check for new cases, Run now, both Outlook runs, Discover fields and the "
+              "round settings answer 403 on a client (nothing registered - only the role stands in the "
+              "way) and on a server whose role another machine holds, the text pointing to 'Analyze this "
+              "case'; nothing starts and no setting is saved; the registered server runs them",
+              [r.status_code for r in on_client] == [403] * 6
+              and all(r.get_json()["ok"] is False and "Analyze this case" in r.get_json()["error"]
+                      for r in on_client + taken_over)
+              and [r.status_code for r in taken_over] == [403] * 6
+              and all("other-box" in r.get_json()["error"] for r in taken_over)
+              and client_left == ([], None) and taken_left == ([], None)
+              and [r.status_code for r in on_server] == [200] * 5
+              and ran == ["check", "email_scan", "email_case", "discover"]
+              and sd.load_config().get("auto_check_max_cases") == 4,
+              f"client={[r.status_code for r in on_client]} taken={[r.status_code for r in taken_over]} "
+              f"server={[r.status_code for r in on_server]} ran={ran} "
+              f"left={client_left}/{taken_left} max={sd.load_config().get('auto_check_max_cases')}")
+
+        # --- e) dry run and post backend are each PC's own ---------------------
+        local_dir = tmp / "s33_local"
+        local_dir.mkdir()
+        local_file = local_dir / local.FILE_NAME
+        app_config.avatarfiles_dir = str(local_dir)
+        app_config.handsfree_role = "client"
+        sd.save_config({"server_host": "", "dry_run": True, "post_backend": "rest", "trial_mode": False})
+        seeded = client.get("/handsfree/config").get_json()
+        seeded_file = json.loads(local_file.read_text(encoding="utf-8"))
+        sd.save_config({"dry_run": False, "post_backend": "ui"})       # the team goes live
+        after_live = client.get("/handsfree/config").get_json()
+        p_own = client.post("/handsfree/config", json={"dry_run": False, "post_backend": "auto"})
+        shared_after_own = sd.load_config()
+        p_mixed = client.post("/handsfree/config", json={"dry_run": True, "trial_mode": True})
+        after_mixed = (client.get("/handsfree/config").get_json()["dry_run"], sd.load_config()["trial_mode"])
+        p_odd = client.post("/handsfree/config", json={"post_backend": "carrier pigeon"})
+        local_file.write_text("{not json", encoding="utf-8")
+        unreadable = client.get("/handsfree/config").get_json()
+        p_fix = client.post("/handsfree/config", json={"dry_run": False})
+        app_config.handsfree_role = "server"
+        srv = client.get("/handsfree/config").get_json()
+        p_srv = client.post("/handsfree/config", json={"dry_run": True, "trial_mode": True})
+        shared_srv = sd.load_config()
+        file_after_srv = json.loads(local_file.read_text(encoding="utf-8"))
+        check("S33.e settings: a client's first read copies the shared dry run / post backend into its "
+              "own file and is independent from then on (the shared values changing does not change "
+              "it); a client saves only its own two - on this PC, the share untouched; a body that "
+              "also names a server setting is refused whole (403, nothing saved anywhere); an unknown "
+              "backend becomes auto; an unreadable file reads as dry run with the reason until saved "
+              "again; the server reads and writes the shared config and never the local file",
+              seeded["dry_run"] is True and seeded["post_backend"] == "rest" and seeded["settings_scope"] == "pc"
+              and seeded_file == {"dry_run": True, "post_backend": "rest"}
+              and after_live["dry_run"] is True and after_live["post_backend"] == "rest"
+              and p_own.status_code == 200 and p_own.get_json()["dry_run"] is False
+              and p_own.get_json()["post_backend"] == "auto"
+              and shared_after_own["dry_run"] is False and shared_after_own["post_backend"] == "ui"
+              and p_mixed.status_code == 403 and "trial_mode" in p_mixed.get_json()["error"]
+              and after_mixed == (False, False)
+              and p_odd.status_code == 200 and p_odd.get_json()["post_backend"] == "auto"
+              and unreadable["dry_run"] is True and "My settings" in unreadable.get("local_settings_error", "")
+              and p_fix.status_code == 200 and p_fix.get_json()["dry_run"] is False
+              and "local_settings_error" not in p_fix.get_json()
+              and srv["settings_scope"] == "server" and srv["dry_run"] is False and srv["post_backend"] == "ui"
+              and p_srv.status_code == 200 and shared_srv["dry_run"] is True and shared_srv["trial_mode"] is True
+              and file_after_srv["dry_run"] is False,
+              f"seeded={seeded.get('dry_run')}/{seeded.get('post_backend')}/{seeded_file} "
+              f"after_live={after_live.get('dry_run')}/{after_live.get('post_backend')} "
+              f"own={p_own.status_code} shared={shared_after_own.get('dry_run')}/{shared_after_own.get('post_backend')} "
+              f"mixed={p_mixed.status_code}/{after_mixed} odd={p_odd.get_json().get('post_backend')!r} "
+              f"unreadable={unreadable.get('dry_run')}/{unreadable.get('local_settings_error', '')[:40]!r} "
+              f"fix={p_fix.status_code} srv={srv.get('settings_scope')}/{srv.get('dry_run')} "
+              f"p_srv={p_srv.status_code} file={file_after_srv}")
+
+        # --- f) Approve follows this PC's dry run; auto-post follows the server's ---
+        app_config.handsfree_role = "client"
+        body = "Hello, here is the analysis."
+        rec = sd.enqueue(case_nbr="01090001", case_id="500S33", subject="s", draft_plain=body,
+                         draft_html=compose_html(body), confidence=70, mode="full", analysis={})
+        sd.update(rec["draft_id"], trial=True)      # past the dry-run gate the next refusal is "trial draft"
+        sd.save_config({"dry_run": False, "trial_mode": False})
+        local.save(sd.load_config(), {"dry_run": True})
+        mine_on = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = "auto_post"
+        auto_shared_off = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = ""
+        sd.save_config({"dry_run": True})
+        local.save(sd.load_config(), {"dry_run": False})
+        mine_off = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = "auto_post"
+        auto_shared_on = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = ""
+        check("S33.f approve: this PC's dry run stops this PC's approval while the shared one is off, "
+              "and this PC posts while the shared one is on (independent both ways); the server's "
+              "automatic first response follows the shared dry run and ignores the local one",
+              mine_on["ok"] is False and "dry_run" in mine_on["error"] and "My settings" in mine_on["error"]
+              and "trial draft" in auto_shared_off["error"]
+              and "trial draft" in mine_off["error"]
+              and "dry_run" in auto_shared_on["error"] and "server" in auto_shared_on["error"],
+              f"mine_on={mine_on.get('error')!r} auto_off={auto_shared_off.get('error')!r} "
+              f"mine_off={mine_off.get('error')!r} auto_on={auto_shared_on.get('error')!r}")
+
+        # --- g) one template, two views; the home page links to it ------------
+        sd.save_config({"server_host": "", "dry_run": False})
+        app_config.handsfree_role = "client"
+        page_client = client.get("/handsfree/").get_data(as_text=True)
+        app_config.handsfree_role = "server"
+        page_server = client.get("/handsfree/").get_data(as_text=True)
+        page_preview = client.get("/handsfree/?view=client").get_data(as_text=True)
+        home = (repo / "templates" / "index.html").read_text(encoding="utf-8")
+        check("S33.g page: the same template renders the client view (body hf-client, the script told "
+              "so) on a client and the full page on the server; ?view=client on the server previews the "
+              "client view and says so; the Avatar home page has the button that opens it",
+              '<body class="hf-client">' in page_client and "const IS_SERVER_VIEW = false;" in page_client
+              and "CLIENT VIEW PREVIEW" not in page_client and "My settings" in page_client
+              and '<body class="hf-server">' in page_server and "const IS_SERVER_VIEW = true;" in page_server
+              and "CLIENT VIEW PREVIEW" not in page_server
+              and '<body class="hf-client">' in page_preview and "CLIENT VIEW PREVIEW" in page_preview
+              and 'id="home-open-handsfree" href="/handsfree/"' in home,
+              f"client={'hf-client' in page_client} server={'hf-server' in page_server} "
+              f"preview={'CLIENT VIEW PREVIEW' in page_preview} home={'home-open-handsfree' in home}")
+    finally:
+        sch._store, orch._store, cli_mod._store, routes._store = saved_stores
+        for name, fn in saved_orch.items():
+            setattr(orch, name, fn)
+        orch._approval.via = ""
+        (app_config.handsfree_role, app_config.handsfree_started_as,
+         app_config.avatarfiles_dir) = saved_cfg
+        if saved_env is not None:
+            os.environ["INTELAVATAR_HANDSFREE_ROLE"] = saved_env
+
+
 def run_smoke() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="handsfree_smoke_"))
     # Usage tracking (services.gather_service) writes every Beacon post to a
@@ -6533,6 +6848,7 @@ def run_smoke() -> int:
         smoke_review_fixes_4(tmp)
         smoke_session_renewal_identity(tmp)
         smoke_post_tracking(tmp)
+        smoke_client_view(tmp)
     finally:
         _settle_gather_writes()
         shutil.rmtree(tmp, ignore_errors=True)

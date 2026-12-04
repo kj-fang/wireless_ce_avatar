@@ -43,6 +43,10 @@ class GlobalConfig:
         # analysis rounds). Set once at start (app.py --handsfree-role /
         # INTELAVATAR_HANDSFREE_ROLE); read through services.handsfree.scheduler.role().
         self.handsfree_role: str = 'client'
+        # The role the process was started with; 'server' while handsfree_role
+        # is 'client' means a server start that stepped down because another
+        # machine is the registered Beacon server (scheduler.settle_server_role).
+        self.handsfree_started_as: str = ''
         # Download results storage
         self.download_results: Dict[str, Dict[str, Any]] = {}
     

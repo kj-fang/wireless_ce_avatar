@@ -332,9 +332,14 @@ if __name__ == "__main__":
         if handsfree_role == 'server':
             # The instance that is running must BE a server: opening a client's
             # page and exiting would leave the requests and rounds unserved.
-            from services.handsfree.scheduler import role_mismatch, running_role
-            problem = role_mismatch('server', running_role(existing.get('url') or ''),
-                                    existing.get('url') or '')
+            from services.handsfree.scheduler import role_mismatch, running_info, stepped_down_message
+            running = running_info(existing.get('url') or '')
+            problem = role_mismatch('server', running['role'], existing.get('url') or '',
+                                    running['started_as'])
+            if not problem and running['role'] != 'server':
+                # It was started as the server too and stepped down: another
+                # machine is the registered server. Starting again changes nothing.
+                print(f"ℹ️ {stepped_down_message(running['server_host'] or 'another machine')}")
             if problem:
                 print(f"❌ {problem}", file=sys.stderr)
                 if getattr(sys, 'frozen', False):
@@ -360,8 +365,26 @@ if __name__ == "__main__":
     if handsfree_role == 'server':
         # Task Scheduler starts the server at boot, possibly before Wi-Fi/VPN:
         # the keys are read once, so booting without them breaks it until a restart.
-        from services.handsfree.scheduler import wait_until_server_can_boot
+        from services.handsfree.scheduler import settle_server_role_when_reachable, wait_until_server_can_boot
         wait_until_server_can_boot()
+        # One Beacon server: register this machine in the shared config when
+        # nobody is; when another machine holds the role this process runs as
+        # a client (app_config.handsfree_role is switched before create_app()).
+        notice = settle_server_role_when_reachable()
+        if notice:
+            handsfree_role = 'client'
+            print(f"⚠️ {notice}", file=sys.stderr)
+            if getattr(sys, 'frozen', False):
+                # A packaged build has no console to read that on. Not modal
+                # for the start: an unattended machine must still come up.
+                def _tell(text=notice):
+                    try:
+                        import ctypes
+                        ctypes.windll.user32.MessageBoxW(0, text, "Beacon", 0x40)
+                    except Exception:
+                        pass
+                import threading
+                threading.Thread(target=_tell, daemon=True).start()
     # Create / refresh the Windows Startup shortcut so the app auto-starts on login
     ensure_startup_shortcut()
 

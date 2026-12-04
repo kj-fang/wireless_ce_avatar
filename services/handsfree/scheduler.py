@@ -127,29 +127,58 @@ def bundled_role(base: Optional[str] = None) -> str:
     return value if value in ROLES else ""
 
 
-def running_role(instance_url: str, timeout: float = 5.0) -> str:
-    """The Beacon role of the Avatar already running at instance_url, asked
-    over its own /handsfree/auto: "server", "client", or "" when it cannot
-    be asked (an older build without roles, or still starting)."""
+def started_as() -> str:
+    """The role this process was STARTED with. It differs from role() only
+    for a server start on a machine that is not the registered server
+    (settle_server_role): that process runs as a client."""
+    try:
+        from configs.global_configs import app_config
+        value = str(getattr(app_config, "handsfree_started_as", "") or "").strip().lower()
+    except Exception:
+        value = ""
+    return value if value in ROLES else role()
+
+
+def running_info(instance_url: str, timeout: float = 5.0) -> dict:
+    """What the Avatar already running at instance_url says about itself over
+    its own /handsfree/auto: {"role", "started_as", "server_host"}, each ""
+    when it cannot be asked (an older build, or still starting)."""
     import json
     from urllib.request import ProxyHandler, Request, build_opener
+    info = {"role": "", "started_as": "", "server_host": ""}
     try:
         req = Request(str(instance_url).rstrip("/") + "/handsfree/auto")
         with build_opener(ProxyHandler({})).open(req, timeout=timeout) as r:
-            value = str(json.loads(r.read().decode("utf-8")).get("role") or "").strip().lower()
+            data = json.loads(r.read().decode("utf-8"))
     except Exception:
-        return ""
-    return value if value in ROLES else ""
+        return info
+    for key in ("role", "started_as"):
+        value = str(data.get(key) or "").strip().lower()
+        info[key] = value if value in ROLES else ""
+    info["server_host"] = str(data.get("server_host") or "").strip()
+    return info
 
 
-def role_mismatch(wanted: str, running: str, instance_url: str = "") -> str:
+def running_role(instance_url: str, timeout: float = 5.0) -> str:
+    """The Beacon role of the Avatar already running at instance_url:
+    "server", "client", or "" when it cannot be asked (running_info)."""
+    return running_info(instance_url, timeout)["role"]
+
+
+def role_mismatch(wanted: str, running: str, instance_url: str = "",
+                  running_started_as: str = "") -> str:
     """Why the Avatar that is already running cannot stand in for the one
     being started, or "" when it can. The role is fixed per process, and
     only a SERVER serves the clients' case requests and runs the scheduled
     rounds — so starting the Beacon Server while a client (or an older
     build) is running must not just open that instance's page and exit:
-    nothing would be served. A client start is content with any instance."""
+    nothing would be served. A client start is content with any instance.
+    So is a server start when the running instance was itself started as the
+    server and stepped down because another machine is the registered server
+    (running_started_as == "server"): starting it again changes nothing."""
     if str(wanted or "").lower() != "server" or str(running or "").lower() == "server":
+        return ""
+    if str(running_started_as or "").lower() == "server":
         return ""
     what = (f"as the Beacon {str(running).upper()}" if running
             else "without the Beacon server role (an older build, or still starting)")
@@ -184,6 +213,81 @@ def can_schedule_here(cfg: Optional[dict] = None) -> bool:
     """Only the server role may start the schedule, run its rounds and serve
     the case requests - and only on server_host when one is set."""
     return role() == "server" and not auto_scan_refusal(cfg)
+
+
+def server_only_refusal(cfg: Optional[dict] = None) -> str:
+    """Why this PC may not do what only the Beacon server does (run a scan,
+    change the shared settings), or "" when it is the server. Covers a
+    client, a server start that stepped down, and a server whose role was
+    taken over while it runs."""
+    if can_schedule_here(cfg):
+        return ""
+    return (f"only the Beacon server{_other_server(cfg)} does this. On this PC use "
+            "'Analyze this case': the server analyzes the case and the draft shows in the "
+            "review queue.")
+
+
+def server_setting_refusal(cfg: Optional[dict] = None) -> str:
+    """Why this PC may not save a setting that belongs to the Beacon server,
+    or "" when it is the server. The caller names the settings in front."""
+    if can_schedule_here(cfg):
+        return ""
+    return (f"set on the Beacon server{_other_server(cfg)}, not on this PC. Here you can "
+            "change dry run and Post backend.")
+
+
+def _other_server(cfg: Optional[dict] = None) -> str:
+    """' (host)' when another machine is the registered server, else ''."""
+    pinned = pinned_server(cfg)
+    return f" ({pinned})" if pinned and pinned != _this_host() else ""
+
+
+def claim_server(store=None, take_over: bool = False) -> str:
+    """Register this machine as the Beacon server in the shared config when
+    nobody is (HandsfreeStore.claim_server_host); returns the machine that
+    holds the role afterwards, as registered."""
+    import socket
+    store = store if store is not None else _store()
+    return store.claim_server_host(socket.gethostname(), take_over=take_over)
+
+
+def stepped_down_message(holder: str) -> str:
+    return (f"The Beacon server is {holder}. This PC was started with the server role but "
+            "is not that machine, so it runs as a Beacon client: it reviews drafts and sends "
+            "'Analyze this case' requests to the server, and runs no scans of its own. "
+            f"To move the server role to this PC, stop Beacon on {holder} and run "
+            "'python -m services.handsfree.cli --claim-server' here.")
+
+
+def settle_server_role(store=None) -> str:
+    """For a process started with the server role, before the app is built:
+    claim the role, and step down to a client when another machine holds it.
+    Returns "" when this machine is the server, else the notice to show.
+    Raises what the store raises when the share cannot be read or written -
+    the caller retries: a server never continues unregistered."""
+    from configs.global_configs import app_config
+    app_config.handsfree_started_as = "server"
+    holder = claim_server(store)
+    if holder.casefold() == _this_host():
+        return ""
+    app_config.handsfree_role = "client"
+    return stepped_down_message(holder)
+
+
+def settle_server_role_when_reachable(settle=settle_server_role, sleep=time.sleep,
+                                      interval_s: float = 30) -> str:
+    """settle_server_role(), retried until the shared config answers: the
+    share can drop between the boot check and the claim, and a server that
+    went on without registering could become a second one."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return settle()
+        except Exception as e:
+            print(f"[handsfree.server] server role not settled yet (try {attempt}): "
+                  f"{type(e).__name__}: {e} - next try in {interval_s:g}s")
+            sleep(interval_s)
 
 
 _BOOT_RETRY_S = 30
@@ -410,6 +514,10 @@ def status(cfg: Optional[dict] = None) -> dict:
         # Where the schedule runs: this machine's role, the machine that
         # pressed Start, and whether that is this one.
         "role": role(),
+        # A server start that stepped down reports role "client" and
+        # started_as "server"; server_host is the registered server.
+        "started_as": started_as(),
+        "server_host": str(cfg.get("server_host") or "").strip(),
         "can_schedule": can_schedule_here(cfg),
         # Why this PC may not scan at all (server_host names another machine),
         # "" when it may: the page hides the settings that only matter to a
@@ -516,8 +624,7 @@ def save_settings(max_cases=None, source=None, list_view=None, list_views=None,
 
 
 CLIENT_CANNOT_SCHEDULE = ("this PC runs Beacon as a client: scheduled rounds are started "
-                          "on the Handsfree server (start Beacon there with --server / "
-                          "app.py --handsfree-role server)")
+                          "and stopped on the Beacon server")
 
 
 def configure(enabled: bool, mode: str, max_cases: Optional[int] = None,

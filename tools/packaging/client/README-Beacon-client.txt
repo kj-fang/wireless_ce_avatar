@@ -43,8 +43,12 @@ On the page
   - "Open in Avatar analysis" opens the Avatar chatbot with the case's
     decoded log preloaded and the issue filled in. It is greyed out with
     "no log to analysis" when the server analysed the case without a log.
-  - "Start automatic analysis" shows the server's schedule read-only
-    (host, next round, last result). Start/Stop exist only on the server.
+  - "My settings" holds the two settings of THIS PC: dry run (Approve
+    posts nothing while it is on) and Post backend. They apply only to
+    the drafts you approve here. Everything else, and the automatic
+    analysis itself, is set and started on the Beacon server.
+  - From the Avatar home page, "Open Handsfree" on the Handsfree
+    dashboard opens this page.
 
 Where things are
   Logs and local data: %USERPROFILE%\Downloads\IntelAvatar_files\logs

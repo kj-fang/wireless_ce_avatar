@@ -371,18 +371,61 @@ class HandsfreeStore:
         # cannot be read is never replaced by the defaults plus one field.
         with _LOCK, shared_file_lock(self.config_path):
             current = read_json_for_update(self.config_path, what="shared config")
-            merged = {**copy.deepcopy(self.DEFAULT_CONFIG), **current, **(cfg or {})}
-            _atomic_write(self.config_path, json.dumps(merged, indent=2))
-            # Prime the read cache with what was just written: two writes
-            # inside one mtime tick with equal sizes would otherwise look
-            # unchanged to load_config and the second merge would start
-            # from the first's stale snapshot.
-            try:
-                st = os.stat(self.config_path)
-                self._config_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(merged))
-            except OSError:
-                self._config_cache = None
+            return self._write_config(current, cfg or {})
+
+    def _write_config(self, current: dict, updates: dict) -> dict:
+        """Write current + updates over the defaults. The caller holds _LOCK
+        and the shared file lock and has read `current` inside them."""
+        merged = {**copy.deepcopy(self.DEFAULT_CONFIG), **current, **updates}
+        _atomic_write(self.config_path, json.dumps(merged, indent=2))
+        # Prime the read cache with what was just written: two writes
+        # inside one mtime tick with equal sizes would otherwise look
+        # unchanged to load_config and the second merge would start
+        # from the first's stale snapshot.
+        try:
+            st = os.stat(self.config_path)
+            self._config_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(merged))
+        except OSError:
+            self._config_cache = None
         return merged
+
+    def claim_server_host(self, host: str, take_over: bool = False) -> str:
+        """Register `host` as the one Beacon server (shared config key
+        server_host) and return the machine that holds the role afterwards.
+
+        Compare-and-set under the same locks as save_config, so two servers
+        starting at once agree on one holder:
+          - a holder is already registered: it keeps the role (returned
+            unchanged) unless take_over;
+          - nobody is registered, but the in-app schedule is ON on another
+            machine: that machine is the server in use - it is registered,
+            not the caller, so an upgrade never takes the rounds away from
+            the machine that runs them;
+          - otherwise the caller is registered.
+        A take-over from another machine also switches the in-app schedule
+        off: it is bound to the machine that pressed Start (auto_check_host)
+        and would otherwise stay "ON" on a machine that may no longer run it.
+        """
+        host = str(host or "").strip()
+        if not host:
+            raise ValueError("claim_server_host: empty host name")
+        with _LOCK, shared_file_lock(self.config_path):
+            current = read_json_for_update(self.config_path, what="shared config")
+            holder = str(current.get("server_host") or "").strip()
+            if holder and (not take_over or holder.casefold() == host.casefold()):
+                return holder
+            updates: dict = {"server_host": host}
+            scheduled_on = str(current.get("auto_check_host") or "").strip()
+            schedule_elsewhere = bool(current.get("auto_check_enabled") and scheduled_on
+                                      and scheduled_on.casefold() != host.casefold())
+            if take_over:
+                if schedule_elsewhere:
+                    updates.update({"auto_check_enabled": False, "auto_check_host": "",
+                                    "auto_next_run_at": ""})
+            elif schedule_elsewhere:
+                updates["server_host"] = scheduled_on
+            self._write_config(current, updates)
+            return updates["server_host"]
 
     # ------------------------------------------------------------------
     # ledger (one file per case)

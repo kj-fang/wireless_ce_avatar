@@ -3624,6 +3624,7 @@ def smoke_server_role(tmp: Path) -> None:
         store.save_config({"server_host": "Another-Box"})
         refusal = sch.auto_scan_refusal()
         can_other = sch.can_schedule_here()
+        status_other = sch.status()["scan_refusal"]
         refused = []
         for enabled in (True, False):
             try:
@@ -3633,13 +3634,17 @@ def smoke_server_role(tmp: Path) -> None:
                 refused.append(str(e))
         store.save_config({"server_host": sch._this_host().upper()})
         here = (sch.auto_scan_refusal(), sch.can_schedule_here())
+        status_here = sch.status()["scan_refusal"]
         store.save_config({"server_host": ""})
         check("S21.c6 server_host names another machine: no automatic scan here (Start and Stop refused, "
               "the refusal names the server and points to Analyze this case); the named machine "
-              "(any letter case) and an unset server_host may scan",
+              "(any letter case) and an unset server_host may scan; the status carries the refusal "
+              "for the page (it hides Max cases per run)",
               "another-box" in refusal and "Analyze this case" in refusal and can_other is False
-              and refused == [refusal, refusal] and here == ("", True) and sch.auto_scan_refusal() == "",
-              f"refusal={refusal!r} can={can_other} refused={refused} here={here}")
+              and refused == [refusal, refusal] and here == ("", True) and sch.auto_scan_refusal() == ""
+              and status_other == refusal and status_here == "" and sch.status()["scan_refusal"] == "",
+              f"refusal={refusal!r} can={can_other} refused={refused} here={here} "
+              f"status={status_other!r}/{status_here!r}")
 
         # --- c7) a server started at boot waits for the shares and the network ---
         answers = [["keys share unreachable", "no route to Snowflake"], ["keys share unreachable"], []]

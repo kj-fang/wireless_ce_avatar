@@ -411,6 +411,10 @@ def status(cfg: Optional[dict] = None) -> dict:
         # pressed Start, and whether that is this one.
         "role": role(),
         "can_schedule": can_schedule_here(cfg),
+        # Why this PC may not scan at all (server_host names another machine),
+        # "" when it may: the page hides the settings that only matter to a
+        # PC that scans (Max cases per run).
+        "scan_refusal": auto_scan_refusal(cfg),
         "host": cfg.get("auto_check_host") or "",
         "runs_here": _runs_here(cfg),
         "cli_last_run": cli_last_run(),

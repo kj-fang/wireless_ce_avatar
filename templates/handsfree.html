@@ -380,7 +380,7 @@
         <label>Case owner:
           <input type="text" id="cfg-owner" style="width: 220px;" placeholder="e.g. Charles P Chu">
         </label>
-        <label>Max cases per run:
+        <label id="cfg-max-cases-label" title="The most cases one 'Check for new cases' run analyzes on the PC that runs it (also the cap of the server's command-line round). Automatic rounds and Run now use 'Max cases per round' instead. Hidden on a PC that may not scan.">Max cases per run:
           <input type="number" id="cfg-max-cases" min="1" max="15" step="1" style="width: 64px;">
         </label>
         <label title="Kill-switch: when checked, nothing is ever posted to IPS">
@@ -924,11 +924,22 @@
     return row && row.contains(document.activeElement);
   }
 
+  // "Max cases per run" caps the scans a PC runs itself. Where the shared
+  // server_host names another machine this PC runs none, so the field is
+  // hidden and Save leaves the shared value alone (the status of
+  // /handsfree/auto says so, renderAuto applies it).
+  let scanRefusedHere = false;
+
+  function applyScanRefusal(refusal) {
+    scanRefusedHere = !!refusal;
+    document.getElementById('cfg-max-cases-label').style.display = scanRefusedHere ? 'none' : '';
+  }
+
   function configBody() {
     const maxRaw = parseInt(document.getElementById('cfg-max-cases').value, 10);
     return {
       owner_name: document.getElementById('cfg-owner').value.trim(),
-      max_cases_per_run: Math.min(15, Math.max(1, isNaN(maxRaw) ? 3 : maxRaw)),
+      ...(scanRefusedHere ? {} : {max_cases_per_run: Math.min(15, Math.max(1, isNaN(maxRaw) ? 3 : maxRaw))}),
       dry_run: document.getElementById('cfg-dry-run').checked,
       auto_post_first_response: document.getElementById('cfg-auto-post-fr').checked,
       post_backend: document.getElementById('cfg-backend').value,
@@ -1043,6 +1054,7 @@
       return;
     }
     autoEnabled = !!a.enabled;
+    applyScanRefusal(a.scan_refusal);
     const modeSel = document.getElementById('auto-mode');
     if (document.activeElement !== modeSel) modeSel.value = a.mode || 'nightly';
     const maxEl = document.getElementById('auto-max');

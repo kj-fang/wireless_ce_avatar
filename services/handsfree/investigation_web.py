@@ -6,6 +6,7 @@ import queue
 import secrets
 import tempfile
 import threading
+import weakref
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +14,7 @@ from flask import Flask, Response, jsonify, render_template, request, stream_wit
 from werkzeug.serving import make_server
 
 from .investigation_demo import run_manual_question
+from .investigation_store import InvestigationStore
 
 
 class DemoDisconnected(Exception):
@@ -26,6 +28,9 @@ def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
     token = secrets.token_urlsafe(32)
     gate = threading.Lock()
     llm_cache = []
+    # The demo keeps its one case between runs so a new customer comment can continue it.
+    session = tempfile.TemporaryDirectory(prefix="beacon_flow_demo_")
+    weakref.finalize(app, session.cleanup)
 
     @app.before_request
     def local_host_only():
@@ -63,10 +68,12 @@ def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
         description = data.get("description", "")
         log_text = data.get("log_text", "")
         log_domain = data.get("log_domain", "wifi")
+        resume = data.get("resume", False)
         if (not isinstance(comment, str) or not 1 <= len(comment.strip()) <= 4000
                 or not isinstance(description, str) or len(description) > 16000
             or not isinstance(log_text, str) or len(log_text) > 100_000
             or not isinstance(log_domain, str) or log_domain not in {"wifi", "bt"}
+                or not isinstance(resume, bool)
                 or not isinstance(history, list) or len(history) > 20
                 or any(not isinstance(item, str) or not item.strip() or len(item) > 4000 for item in history)):
             return jsonify(error="Check the comment, description and history lengths"), 400
@@ -93,18 +100,28 @@ def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
                         llm_cache.append(_build_llm(None))
                     else:
                         llm_cache.append(llm_factory())
-                with tempfile.TemporaryDirectory(prefix="beacon_flow_demo_") as temporary:
-                    runner_args = {
-                        "llm": llm_cache[0], "history": history, "description": description,
-                        "progress": lambda event: emit({"type": "progress", **event}),
-                    }
-                    if log_text:
-                        runner_args["log_text"] = log_text
-                        runner_args["log_domain"] = log_domain
-                    result = runner(comment, Path(temporary), **runner_args)
+                runner_args = {
+                    "llm": llm_cache[0], "history": history, "description": description,
+                    "progress": lambda event: emit({"type": "progress", **event}),
+                }
+                if log_text:
+                    runner_args["log_text"] = log_text
+                    runner_args["log_domain"] = log_domain
+                if resume:
+                    runner_args["resume"] = True
+                else:
+                    InvestigationStore(Path(session.name)).purge("MANUAL001")    # a new case replaces the old one
+                result = runner(comment, Path(session.name), **runner_args)
                 emit({"type": "result", "result": result})
             except DemoDisconnected:
                 pass
+            except ValueError as error:
+                # Input and state problems (for example nothing to continue) carry a safe, written message.
+                if not disconnected.is_set():
+                    try:
+                        emit({"type": "error", "message": str(error) or "Run failed."})
+                    except DemoDisconnected:
+                        pass
             except Exception:
                 if not disconnected.is_set():
                     try:

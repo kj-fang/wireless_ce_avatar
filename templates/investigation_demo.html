@@ -25,6 +25,7 @@
           <label>Description <span class="optional">optional</span><textarea id="description" maxlength="16000" placeholder="Case context..."></textarea></label>
         </div>
         <div class="log-input"><label for="log-domain">Log type</label><select id="log-domain"><option value="wifi">Wi-Fi</option><option value="bt">Bluetooth</option></select><label for="log-excerpt">Parsed log excerpt <span class="optional">optional · up to 100,000 characters</span></label><textarea id="log-excerpt" maxlength="100000" placeholder="Paste a scoped, already-decoded Wi-Fi or Bluetooth log excerpt..."></textarea><span class="field-note">Used only for Debug cases. Log Agent may send log content to the configured model; selected lines and its report may be sent to Echo.</span></div>
+        <label class="continue-case" id="continue-label" hidden><input type="checkbox" id="continue-case"> Continue the previous case: treat the message above as a new customer comment</label>
         <div class="form-footer"><span>Case text is sent to the configured Claude and Echo services.</span><button class="run-button" id="run-button" type="submit"><span aria-hidden="true">&#9654;</span> Run</button></div>
       </form>
     </section>

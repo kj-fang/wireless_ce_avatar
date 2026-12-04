@@ -10,17 +10,18 @@ from pathlib import Path
 from typing import Callable
 
 from .investigation_contracts import (
-    CaseState, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput, InvestigationOutput,
+    CaseState, CustomerInput, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput, InvestigationOutput,
     LogAnalyzerOutput,
 )
 from .investigation_controller import (
     apply_classification, apply_investigation_plan, apply_log_analysis, apply_question_answer,
     apply_retrieval, block_question_answer, finalize_review_draft, log_analysis_handoff,
-    finish_investigation, request_evidence, route_case,
+    finish_investigation, request_evidence, resume_with_comment, route_case,
 )
 from .investigation_echo import plan_next_step
 from .investigation_log_analyzer import MAX_WIFI_LOG_CHARS, analyze_with_beacon_agent, load_beacon_skills
 from .investigation_question import answer_question, classify_input
+from .investigation_reply import reply_kind, write_customer_reply
 from .investigation_retrieval import TextSource, evaluate_text_batches, retrieve_log_candidate, retrieve_text_evidence
 from .investigation_store import InvestigationStore
 
@@ -153,8 +154,11 @@ def run_echo_sample(root: Path, *, ask: Callable[[str], str] | None = None) -> d
 
 def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask_investigation=None,
                         history: list[str] | None = None, description: str = "",
-                        log_text: str = "", log_domain: str = "wifi",
+                        log_text: str = "", log_domain: str = "wifi", resume: bool = False,
                         progress: Callable[[dict], None] | None = None) -> dict:
+    """Run one manual case. With resume=True the comment is a new customer comment on the case a
+    previous call left in `root` (waiting for the customer or completed): a new audited run that keeps
+    the earlier evidence and sees the earlier comments."""
     comment = comment.strip()
     if not comment:
         raise ValueError("question must not be empty")
@@ -169,18 +173,39 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         raise ValueError(f"parsed log excerpt must not exceed {MAX_WIFI_LOG_CHARS} characters")
     if log_domain not in {"wifi", "bt"}:
         raise ValueError("log domain must be wifi or bt")
-    now = datetime.now(timezone.utc)
-    state = CaseState.model_validate({
-        "case_id": "MANUAL001", "run_id": "MANUAL-RUN",
-        "customer_input": {"comment_id": "MANUAL-COMMENT", "source_reference": "manual/comment", "text": comment},
-        "created_at": now, "updated_at": now, "source_snapshot": "manual-snapshot",
-    })
     store = InvestigationStore(root)
-    store.save(state, expected_revision=None)
+    if resume:
+        state = store.load("MANUAL001")
+        if state is None:
+            raise ValueError("There is no earlier case to continue; run a case first")
+    else:
+        now = datetime.now(timezone.utc)
+        state = CaseState.model_validate({
+            "case_id": "MANUAL001", "run_id": "MANUAL-RUN",
+            "customer_input": {"comment_id": "MANUAL-COMMENT", "source_reference": "manual/comment", "text": comment},
+            "created_at": now, "updated_at": now, "source_snapshot": "manual-snapshot",
+        })
+        store.save(state, expected_revision=None)
     events = [state.status]
+
+    def persist(next_state: CaseState) -> CaseState:
+        saved = store.save(next_state, expected_revision=state.revision)
+        events.append(saved.status)
+        return saved
+
+    earlier = []
+    if resume:
+        number = len(state.previous_inputs) + 2
+        earlier = [item.text for item in [*state.previous_inputs, state.customer_input]]
+        state = persist(resume_with_comment(
+            state, CustomerInput(comment_id=f"MANUAL-COMMENT-{number}", source_reference="manual/comment", text=comment),
+            run_id=f"MANUAL-RUN-{number}", source_snapshot=f"manual-snapshot-{number}"))
     sources = [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
-                          source_reference=f"manual/history/{index}", text=text)
-               for index, text in enumerate(history, 1)]
+                          source_reference=f"manual/earlier/{index}", text=text)
+               for index, text in enumerate(earlier, 1)]
+    sources += [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
+                           source_reference=f"manual/history/{index}", text=text)
+                for index, text in enumerate(history, 1)]
     sources.append(TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
                               source_reference="manual/comment", text=comment))
     available_types = ["CUSTOMER_COMMENT"]
@@ -194,16 +219,17 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         available_types.append("LOG_FILE")
         source_counts["LOG_FILE"] = 1
 
-    def persist(next_state: CaseState) -> CaseState:
-        saved = store.save(next_state, expected_revision=state.revision)
-        events.append(saved.status)
-        return saved
-
     def report(role: str, phase: str, message: str, **details) -> None:
         if progress is not None:
             progress({"role": role, "phase": phase, "message": message,
                       "state": state.status, "round": state.current_round, **details})
 
+    if resume:
+        report("ORCHESTRATOR", "started",
+               f"Continuing the case with a new customer comment (run {state.run_id}): "
+               f"{len(earlier)} earlier comment(s), {len(state.evidence_items)} evidence item(s) and "
+               f"{len(state.agent_decisions)} earlier decision(s) kept; round count restarts at 0",
+               step="RESUMED", model_usage="NO_MODEL_CALL")
     report("ORCHESTRATOR", "started", "Classifying the latest customer comment")
     classification = classify_input(state, llm)
     decision = classification.decision
@@ -304,9 +330,21 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                                if len(evaluated.usage_calls) > 1 else [],
                    model_usage=None if evaluated.usage_calls else "NO_MODEL_CALL",
                    assessments=assessment_details, evidence=evidence_details)
+    reply = None
+    kind = reply_kind(state)
+    if kind is not None:
+        what = "answer" if kind == "ANSWER" else "request for information"
+        report("ORCHESTRATOR", "started", f"Writing a customer-safe {what} from the validated result",
+               step="WRITING_REPLY")
+        reply = write_customer_reply(state, llm)
+        report("ORCHESTRATOR", "completed" if reply.text else "failed",
+               "Customer-safe reply ready; human review required" if reply.text else
+               f"Customer-safe reply unavailable; manual review required. {reply.error}".strip(),
+               step="REPLY_READY", usage=reply.usage.model_dump(mode="json") if reply.usage else None,
+               model_usage=None if reply.usage else "NO_MODEL_CALL")
     report("ORCHESTRATOR", "started", "Validating references and assembling the internal review draft",
            step="FINALIZING_DRAFT", model_usage="NO_MODEL_CALL")
-    state = persist(finalize_review_draft(state))
+    state = persist(finalize_review_draft(state, customer_reply=reply))
     report("ORCHESTRATOR", "completed", "Draft ready for human technical review",
            step="DRAFT_READY", draft_id=state.review_draft.draft_id,
            technical_review_status=state.review_draft.technical_review_status, model_usage="NO_MODEL_CALL")

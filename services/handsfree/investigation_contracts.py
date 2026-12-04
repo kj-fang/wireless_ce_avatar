@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 
 NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+# A run that is still in progress: nobody is waiting for the customer and nothing has been decided.
+ACTIVE_STATUSES = frozenset({"RECEIVED", "ROUTING", "QUESTION_ANSWERING", "INVESTIGATING", "RETRIEVING",
+                             "ANALYZING_LOG"})
+# Finished cases whose stored state may be deleted once the retention period passed. WAITING_CUSTOMER is
+# deliberately absent: an outstanding customer request must survive until the customer replies or a reset.
+EXPIRABLE_STATUSES = frozenset({"COMPLETED", "BLOCKED", "INCONCLUSIVE"})
 SourceType = Literal[
     "CUSTOMER_COMMENT", "SCREENSHOT", "DOCUMENT", "PREVIOUS_ANALYSIS",
     "LOG_FILE", "LOG_SECTION", "CODE", "OTHER",
@@ -14,8 +21,23 @@ SourceType = Literal[
 Confidence = Literal["HIGH", "MEDIUM", "LOW", "UNKNOWN"]
 
 
+def _to_utc(value):
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(timezone.utc)
+    return value
+
+
 class ContractModel(BaseModel):
     model_config = ConfigDict(extra="forbid", revalidate_instances="always")
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def normalize_to_utc(cls, value):
+        """Every stored instant is UTC, so states written on machines in different time zones compare
+        and sort the same way. The instant itself never changes."""
+        if isinstance(value, list):
+            return [_to_utc(item) for item in value]
+        return _to_utc(value)
 
 
 class TimeRange(ContractModel):
@@ -245,6 +267,8 @@ class CaseState(ContractModel):
     schema_version: Literal["1"] = "1"
     case_id: NonEmptyString
     customer_input: CustomerInput
+    # Comments handled by earlier runs of this case, oldest first (kept when a new comment resumes it).
+    previous_inputs: list[CustomerInput] = Field(default_factory=list)
     route: Literal["QUESTION", "DEBUG_REQUIRED", "NEED_CLARIFICATION"] | None = None
     status: Literal[
         "RECEIVED", "ROUTING", "QUESTION_ANSWERING", "INVESTIGATING", "RETRIEVING",
@@ -285,6 +309,12 @@ class CaseState(ContractModel):
             raise ValueError("current_round must not exceed max_rounds")
         if self.updated_at < self.created_at:
             raise ValueError("updated_at must not precede created_at")
+
+        # An edited comment keeps its ID but not its text, and counts as new input; only an identical
+        # (ID, text) pair is the same comment seen twice.
+        handled = [(item.comment_id, item.text) for item in [self.customer_input, *self.previous_inputs]]
+        if len(handled) != len(set(handled)):
+            raise ValueError("a customer comment can only be handled once")
 
         statements = self.confirmed_facts + self.inferences + self.echo_knowledge + self.other_statements
         collections = (

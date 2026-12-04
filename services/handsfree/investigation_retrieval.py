@@ -120,7 +120,9 @@ def evaluate_text_batches(state: CaseState, request: EvidenceRequest,
                 "status": "PARTIAL" if assessed else "ERROR", "evidence_items": retained,
                 "assessment_decisions": decisions, "usage_call_ids": [item.call_id for item in usage_calls],
                 "reason": f"Assessment batch {batch_number}/{batch_count} failed; "
-                          f"{assessed}/{len(identifiers)} candidates assessed. Remaining coverage is incomplete.",
+                          f"{assessed}/{len(identifiers)} candidates assessed. Remaining coverage is incomplete."
+                          + (result.output.reason.split("not accepted.", 1)[1]
+                             if "not accepted." in result.output.reason else ""),
             })
             return BatchedRetrieval(EvidenceRetrievalOutput.model_validate(output), usage_calls)
         retained.extend(result.output.evidence_items)
@@ -178,13 +180,17 @@ def evaluate_text_candidates(state: CaseState, request: EvidenceRequest,
     start = time.monotonic()
     model = str(getattr(llm, "model", "") or "")
     response = None
+    failure_detail = ""
     try:
         response = llm.client.chat.completions.create(
             model=model, messages=[{"role": "user", "content": prompt}], temperature=0.1, max_tokens=2000,
         )
         call_status = "SUCCEEDED"
-    except Exception:
+    except Exception as error:
         call_status = "FAILED"
+        # Keep only the exception type and a short message so the cause is visible in the
+        # activity log; the prompt (customer text) is never part of this string.
+        failure_detail = f" Model call error: {type(error).__name__}: {' '.join(str(error).split())[:200]}"
     usage = _classification_usage(state, model, started_at, max(0, int((time.monotonic() - start) * 1000)),
                                   call_status, getattr(response, "usage", None), role="EVIDENCE_RETRIEVAL")
     usage = usage.model_copy(update={"call_id": f"retrieval-{uuid.uuid4().hex}"})
@@ -237,10 +243,21 @@ def evaluate_text_candidates(state: CaseState, request: EvidenceRequest,
                       if status == "NO_RELEVANT_MATCH" else "",
         })
         return EvaluatedRetrieval(EvidenceRetrievalOutput.model_validate(output), usage)
-    except (AttributeError, IndexError, TypeError, ValidationError, ValueError):
+    except (AttributeError, IndexError, TypeError, ValidationError, ValueError) as error:
+        if not failure_detail:
+            # The model call itself worked but its output was rejected. Report which check failed.
+            # For schema errors list only field paths and error types: pydantic's own message
+            # echoes the offending input values, which may contain customer text.
+            if isinstance(error, ValidationError):
+                summary = "; ".join(f"{'.'.join(str(part) for part in item['loc'])}: {item['type']}"
+                                    for item in error.errors()[:5])
+            else:
+                summary = " ".join(str(error).split())[:200]
+            failure_detail = f" Output rejected: {type(error).__name__}: {summary}"
         output = candidates.model_copy(update={
             "status": "ERROR", "evidence_items": [], "usage_call_ids": [usage.call_id],
-            "reason": "Evidence assessment unavailable or invalid; unverified candidates were not accepted",
+            "reason": "Evidence assessment unavailable or invalid; unverified candidates were not accepted."
+                      + failure_detail,
         })
         return EvaluatedRetrieval(EvidenceRetrievalOutput.model_validate(output), usage)
 

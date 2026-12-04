@@ -19,7 +19,7 @@
     ['EVIDENCE_RETRIEVAL', 'LOG_ANALYZER'], ['QUESTION_ANSWER', 'INVESTIGATION'],
     ['QUESTION_ANSWER', 'ORCHESTRATOR'], ['INVESTIGATION', 'ORCHESTRATOR'],
     ['EVIDENCE_RETRIEVAL', 'ORCHESTRATOR'],
-    ['INVESTIGATION', 'LOG_ANALYZER'], ['LOG_ANALYZER', 'INVESTIGATION'],
+    ['LOG_ANALYZER', 'INVESTIGATION'], ['LOG_ANALYZER', 'ORCHESTRATOR'],
   ];
   function boundaryPoint(rect, control, bounds, gap = 7) {
     const center = {x: rect.left + rect.width / 2 - bounds.left, y: rect.top + rect.height / 2 - bounds.top};
@@ -59,6 +59,15 @@
         const targetPort = boundaryPoint(target, {x: targetCenter.x, y: -1}, bounds);
         const topLane = Math.max(2, Math.min(source.top, target.top) - bounds.top - 9);
         path.setAttribute('d', `M ${sourcePort.x} ${sourcePort.y} L ${sourceCenter.x} ${topLane} L ${targetCenter.x} ${topLane} L ${targetPort.x} ${targetPort.y}`);
+      } else if (from === 'LOG_ANALYZER' && to === 'ORCHESTRATOR') {
+        // Mirrors the EVIDENCE_RETRIEVAL -> ORCHESTRATOR top lane above: a direct
+        // line between these two would cut through the Investigation node, since
+        // Orchestrator sits vertically between the upper and lower node rows. Route
+        // below the bottom row instead - nothing else shares Orchestrator's column.
+        const sourcePort = boundaryPoint(source, {x: sourceCenter.x, y: bounds.height + 1}, bounds);
+        const targetPort = boundaryPoint(target, {x: targetCenter.x, y: bounds.height + 1}, bounds);
+        const bottomLane = Math.min(bounds.height - 2, Math.max(source.bottom, target.bottom) - bounds.top + 9);
+        path.setAttribute('d', `M ${sourcePort.x} ${sourcePort.y} L ${sourceCenter.x} ${bottomLane} L ${targetCenter.x} ${bottomLane} L ${targetPort.x} ${targetPort.y}`);
       } else {
         path.setAttribute('d', `M ${start.x} ${start.y} Q ${control.x} ${control.y} ${end.x} ${end.y}`);
       }
@@ -145,6 +154,9 @@
     const missing = calls.some(call => call.total_tokens == null);
     $('usage-label').textContent = `${reported.toLocaleString()} reported tokens${missing ? ' · partial total' : ''}`;
     $('run-state').textContent = data.state.status;
+    // A case waiting for the customer, or finished, can take a new customer comment.
+    const resumable = ['WAITING_CUSTOMER', 'COMPLETED'].includes(data.state.status);
+    $('continue-label').hidden = !resumable; $('continue-case').checked = false;
     $('run-state').className = `run-state ${data.state.status === 'COMPLETED' ? 'finished' : ''}`;
     $('round-count').querySelector('strong').textContent = `${data.state.current_round || 0} / 3`;
     const evidence = data.state.evidence_items || [];
@@ -177,6 +189,7 @@
     edges.forEach(path => path.classList.remove('active', 'visited'));
     $('error').hidden = true; $('result').textContent = 'Waiting for result...'; $('result').classList.add('empty');
     $('route-label').textContent = 'Routing pending'; $('usage-label').textContent = 'Awaiting usage';
+    $('continue-label').hidden = true; $('continue-case').checked = false;
     $('evidence-details').hidden = true; $('round-count').querySelector('strong').textContent = '0 / 3';
     showRole('ORCHESTRATOR');
   }
@@ -189,6 +202,7 @@
       description: $('description').value,
       log_text: $('log-excerpt').value,
       log_domain: $('log-domain').value,
+      resume: $('continue-case').checked,
     };
     if (!payload.comment) return;
     if (payload.history.length > 20 || payload.history.some(value => value.length > 4000)) {

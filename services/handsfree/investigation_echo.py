@@ -60,6 +60,8 @@ def plan_next_step(state: CaseState, *, ask: Callable[[str], str] | None = None,
     recent_evidence = text_evidence[-10:]
     context = {
         "customer_comment": state.customer_input.text[:4000],
+        # Comments from earlier runs of this case (newest last); the customer_comment above is the one to answer.
+        "earlier_customer_comments": [item.text[:1000] for item in state.previous_inputs[-5:]],
         "confirmed_facts": [item.text for item in state.confirmed_facts[:10]],
         "available_source_types": list(available_source_types),
         "available_source_counts": available_source_counts,

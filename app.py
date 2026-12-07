@@ -7,29 +7,66 @@ import os
 import sys
 import webbrowser
 
+_SLEEPSTUDY_CMDS = ("sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-bridge", "*_SLEEPSTUDY_BRIDGE")
+# -i/-s take their own value as the next token; order and position don't matter.
+_TWO_TOKEN_FLAGS = {"-i": "interface", "--interface": "interface",
+                    "-s": "service", "--service": "service"}
+# -s/--service values, compared case-insensitively (see data/CLI_arguments_changes.md).
+_CHATBOT_SERVICE_ALIASES = {"001", "chatbot"}
+_SLEEPSTUDY_SERVICE_ALIASES = {"002", "sleepstudy"}
+
+
+def _parse_leading_flags(argv):
+    """Pull -i/-s (and their values) out of argv wherever they appear.
+
+    Returns (flags, remaining): `remaining` is argv[0] plus every token not
+    consumed as one of those flags' values, in original order.
+    """
+    flags = {}
+    remaining = [argv[0]]
+    i = 1
+    while i < len(argv):
+        key = _TWO_TOKEN_FLAGS.get(argv[i])
+        if key and i + 1 < len(argv):
+            flags[key] = argv[i + 1]
+            i += 2
+            continue
+        remaining.append(argv[i])
+        i += 1
+    return flags, remaining
+
+
 # Command-line tools for other teams start before anything below prints to
 # stdout or starts the web app: their stdout is a result (one JSON line) or,
-# for `sleepstudy-mcp`, the MCP protocol channel.
-#   IntelAvatar.exe sleepstudy-analyze ...   analyse (services/sleepstudy_cli.py)
-#   IntelAvatar.exe sleepstudy-collect ...   collect the Wi-Fi driver log only
+# for `sleepstudy-bridge mcp`, the MCP protocol channel. Recognized either as
+# the bare subcommand, or with the unified -i/-s prefix in any order/position
+# (see data/CLI_arguments_changes.md, data/ADR-0001-sleepstudy-cli-entrypoint-dispatch.md):
+#   IntelAvatar.exe sleepstudy-analyze ...               analyse (services/sleepstudy_cli.py)
+#   IntelAvatar.exe sleepstudy-collect ...               collect the Wi-Fi driver log only
 #   IntelAvatar.exe sleepstudy-mcs ...       MCS Analyzer run folder or plan (services/sleepstudy_bridge.py)
 #   IntelAvatar.exe sleepstudy-mcs-etw ...   MCS Analyzer live ETW capture (its etl-findings)
 #   IntelAvatar.exe sleepstudy-mcp           MCP server over stdio
 # `sleepstudy-bridge from-mcs | from-mcs-etw | mcp` is the older spelling of the last three.
+#   IntelAvatar.exe -i web -s 002 sleepstudy-analyze ... same, with the -i/-s prefix
 _SLEEPSTUDY_BRIDGE = {"sleepstudy-mcs": "from-mcs", "sleepstudy-mcs-etw": "from-mcs-etw", "sleepstudy-mcp": "mcp"}
-if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in (
-        "sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-bridge", *_SLEEPSTUDY_BRIDGE):
-    _argv = sys.argv[2:]
-    if sys.argv[1] in _SLEEPSTUDY_BRIDGE:
-        from services.sleepstudy_bridge import main as _tool
-        _argv = [_SLEEPSTUDY_BRIDGE[sys.argv[1]]] + _argv
-    elif sys.argv[1] == "sleepstudy-bridge":
-        from services.sleepstudy_bridge import main as _tool
-    elif sys.argv[1] == "sleepstudy-collect":
-        from services.sleepstudy_cli import collect_main as _tool
-    else:
-        from services.sleepstudy_cli import main as _tool
-    sys.exit(_tool(_argv, flat=True) if sys.argv[1] in _SLEEPSTUDY_BRIDGE else _tool(_argv))
+if __name__ == "__main__" and len(sys.argv) > 1:
+    _flags, _rest = _parse_leading_flags(sys.argv)
+    # A bare -s 002/Sleepstudy with no subcommand can't tell us which of the
+    # three tools to run, so it falls through to the normal Avatar startup path below instead.
+    if (len(_rest) > 1 and _rest[1] in _SLEEPSTUDY_CMDS
+            and _flags.get("service", "002").strip().lower() in _SLEEPSTUDY_SERVICE_ALIASES):
+        _cmd = _rest[1]
+		_argv = _rest[2:]
+		if _cmd in _SLEEPSTUDY_BRIDGE:
+	        from services.sleepstudy_bridge import main as _tool
+	        _argv = [_SLEEPSTUDY_BRIDGE[_cmd]] + _argv
+	    elif _cmd == "sleepstudy-bridge":
+            from services.sleepstudy_bridge import main as _tool
+        elif _cmd == "sleepstudy-collect":
+            from services.sleepstudy_cli import collect_main as _tool
+        else:
+            from services.sleepstudy_cli import main as _tool
+    	sys.exit(_tool(_argv, flat=True) if _cmd in _SLEEPSTUDY_BRIDGE else _tool(_argv))
 
 # Force UTF-8 stdout/stderr so emoji print() calls don't crash on Windows
 # cp1252 consoles (this is undone by cachelib/flask-session locale init).
@@ -298,7 +335,13 @@ def create_app():
 if __name__ == "__main__":
     # Parse command-line arguments
     parser = argparse.ArgumentParser()
-    parser.add_argument('--port', type=int, default=None, help='Override the port for this run only (not persisted). Defaults to the machine-local persisted port (initially 48596).')
+    parser.add_argument('-i', '--interface', default='Web',
+                        help="Launch interface (default: 'Web', opens the Chrome driver browser).")
+    parser.add_argument('-s', '--service', default='001',
+                        help="Service to run (case-insensitive): '001'/'Chatbot' (default) or "
+                             "'002'/'Sleepstudy'. '002'/'Sleepstudy' is normally handled by the "
+                             "sleepstudy-* subcommands before this parser runs.")
+    parser.add_argument('-p', '--port', type=int, default=None, help='Override the port for this run only (not persisted). Defaults to the machine-local persisted port (initially 48596).')
     parser.add_argument('--no-tray', action='store_true',
                         help='Disable the system tray manager (tray mode enabled by default, for both the packaged exe and `python app.py`).')
     # Internal only: the packaged exe re-launches itself with this flag to become the
@@ -312,6 +355,14 @@ if __name__ == "__main__":
                              "'server' also runs the scheduled analysis rounds from the Beacon page. "
                              "Falls back to the INTELAVATAR_HANDSFREE_ROLE environment variable, then to the "
                              "role baked into a packaged build (handsfree_role.txt next to the bundled files).")
+    # For -s 001 (Chatbot). required=False: argparse can't make these conditionally
+    # required on --service, so any "-s 001 needs -f" validation belongs to the Chatbot code path.
+    parser.add_argument('-f', '--file', type=str, default=None,
+                        help="Input file for -s 001 (Chatbot); file type not yet restricted.")
+    parser.add_argument('-d', '--dest', type=str, default=None,
+                        help="Destination for -s 001 (Chatbot) results; defaults to the --file location if not given.")
+    parser.add_argument('-t', '--issue-time', type=str, default=None,
+                        help='Issue time for -s 001 (Chatbot), format "YYYY/MM/DD HH/MM/SS".')
     parser.add_argument('input_paths', nargs='*', help='Optional local analysis file paths passed from Windows SendTo.')
     args = parser.parse_args()
     from services.handsfree.scheduler import bundled_role

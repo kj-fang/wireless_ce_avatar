@@ -122,6 +122,24 @@
     a.case-link { color: var(--accent, #4ea1ff); text-decoration: none; border-bottom: 1px dotted currentColor; }
     a.case-link:hover { text-decoration: none; border-bottom-style: solid; }
     button.log-folder-btn { height: 26px; padding: 0 10px; font-size: 12px; white-space: nowrap; }
+    /* The review queue stays inside its panel at every window width: seven
+       columns (the date sits under the case number, the confidence under
+       the mode), the subject takes what is left, the action buttons wrap,
+       and a panel too narrow even for that scrolls the table, not the page. */
+    .table-wrap { overflow-x: auto; container-type: inline-size; }
+    #queue-table th, #queue-table td { padding: 9px 8px; }
+    #queue-table th { white-space: nowrap; }
+    #queue-table td.subject { overflow-wrap: anywhere; min-width: 120px; }
+    #queue-table .sub { display: block; margin-top: 4px; font-size: 11.5px; color: var(--faint);
+                        white-space: nowrap; }
+    #queue-table td .pill { white-space: nowrap; }
+    #queue-table td .pill.next-owner { white-space: normal; border-radius: 10px; }
+    #queue-table .row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+    /* Room for Folder + Avatar + Reset side by side: keep them on one line
+       (the subject gives way); narrower, they stack. */
+    @container (min-width: 900px) {
+      #queue-table .row-actions { flex-wrap: nowrap; }
+    }
 
     /* ---------- pills ---------- */
     .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px;
@@ -678,13 +696,16 @@
               style="display: none; height: 28px; padding: 0 11px; font-size: 12px;"
               title="Opens a Chrome window for Intel SSO; the sign-in is kept on this PC">Sign in to IPS</button>
     </h3>
+    <div class="table-wrap">
     <table id="queue-table">
       <thead><tr>
-  <th>Case</th><th>Owner</th><th>Subject</th><th>Mode</th><th>Confidence</th>
-  <th>Status</th><th>Action owner</th><th>Created</th><th>Actions</th>
+  <th title="The IPS case, and when this draft was created">Case</th><th>Owner</th><th>Subject</th>
+  <th title="How the case was handled, and the analysis confidence when there is one">Mode</th>
+  <th>Status</th><th>Action owner</th><th>Actions</th>
       </tr></thead>
       <tbody></tbody>
     </table>
+    </div>
   </div>
 
   <div class="panel" id="draft-panel" style="display:none;">
@@ -1828,6 +1849,12 @@
 
   const ACTION_OWNER_TEXT = {intel: 'Intel (case owner)', customer: 'Customer'};
 
+  // "12-07 13:47" under the case number (the year only when it is not this one).
+  function createdText(iso) {
+    const s = String(iso || '').slice(0, 16).replace('T', ' ');
+    return s.slice(0, 4) === String(new Date().getFullYear()) ? s.slice(5) : s;
+  }
+
   async function loadQueue() {
     const showClosed = document.getElementById('show-closed').checked;
     const params = new URLSearchParams();
@@ -1844,12 +1871,12 @@
     tbody.innerHTML = '';
     const firstOfCase = new Set();   // the Reset button shows once per case
     if (j.error) {
-      tbody.innerHTML = '<tr><td colspan="9" style="color:var(--bad, #c33);">could not load the queue: '
+      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--bad, #c33);">could not load the queue: '
         + esc(j.error) + '</td></tr>';
       return;
     }
     if (j.signed_out) {
-      tbody.innerHTML = '<tr><td colspan="9" style="color:var(--muted);">' + (
+      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">' + (
         ipsLogin.status === 'signing_in'
           ? 'signing in to IPS — your cases appear in a moment'
           : 'not signed in to IPS: use "Sign in to IPS" to see your cases, or tick "everyone\'s cases"'
@@ -1864,14 +1891,13 @@
         const tr = document.createElement('tr');
         tr.className = 'skipped-row';
         tr.innerHTML =
-          `<td class="case-nbr">${caseLink(it.case_nbr, it.case_id)}</td>` +
+          `<td class="case-nbr">${caseLink(it.case_nbr, it.case_id)}` +
+          `<span class="sub" title="${esc(it.created_at || '')}">${esc(createdText(it.created_at))}</span></td>` +
           `<td>${esc(it.owner_name || '—')}</td>` +
-          `<td title="${esc(it.subject || '')}">${esc(it.skip_reason || 'skipped')}</td>` +
+          `<td class="subject" title="${esc(it.subject || '')}">${esc(it.skip_reason || 'skipped')}</td>` +
           `<td><span class="pill">${esc(it.mode || '')}</span></td>` +
-          `<td>—</td>` +
           `<td><span class="pill">skipped</span></td>` +
           `<td>—</td>` +
-          `<td>${esc((it.created_at || '').slice(0, 16))}</td>` +
           `<td>—</td>`;
         tbody.appendChild(tr);
         return;
@@ -1882,25 +1908,25 @@
                       : it.status === 'pending_review' ? 'warn' : '';
       const tr = document.createElement('tr');
       tr.innerHTML =
-        `<td class="case-nbr">${caseLink(it.case_nbr, it.case_id)}</td>` +
+        `<td class="case-nbr">${caseLink(it.case_nbr, it.case_id)}` +
+        `<span class="sub" title="created ${esc(it.created_at || '')}">${esc(createdText(it.created_at))}</span></td>` +
         `<td>${esc(it.owner_name || '—')}</td>` +
-        `<td>${esc((it.subject || '').slice(0, 70))}</td>` +
+        `<td class="subject" title="${esc(it.subject || '')}">${esc((it.subject || '').slice(0, 70))}</td>` +
         `<td><span class="pill">${esc(it.mode || '')}</span>` +
         (it.trial ? ` <span class="pill warn" title="tuning run on a historical case — cannot be posted">TRIAL</span>` : '') +
         (it.email ? ` <span class="pill" title="${esc('from ' + (it.email.sender_name || it.email.sender_email || '?') + ' · ' + (it.email.subject || ''))}">${it.source === 'email' ? 'email thread' : 'email'}</span>` : '') +
+        (it.confidence != null ? `<span class="sub" title="Analysis confidence">confidence ${it.confidence}/100</span>` : '') +
         `</td>` +
-        `<td>${it.confidence != null ? it.confidence + '/100' : '—'}</td>` +
         `<td><span class="pill dot ${statusCls}">${esc(it.status)}</span>` +
         (it.auto_posted ? ` <span class="pill" title="Posted automatically (auto-post first response)">AUTO</span>` : '') +
         `</td>` +
         // Who acts next, as read from the comment thread (hover = the step).
         (it.action_owner
-          ? `<td><span class="pill ${it.action_owner === 'intel' ? 'warn' : ''}" ` +
+          ? `<td><span class="pill next-owner ${it.action_owner === 'intel' ? 'warn' : ''}" ` +
             `title="${esc(it.next_action || '')}">${esc(ACTION_OWNER_TEXT[it.action_owner] || it.action_owner)}</span></td>`
           : `<td style="color:var(--faint);">—</td>`) +
-        `<td>${esc((it.created_at || '').slice(0, 16))}</td>` +
         // Only cases whose WRT log was decoded (decode_etl reached) have one.
-        `<td style="white-space: nowrap;">` +
+        `<td><div class="row-actions">` +
         (it.log_dir
           ? `<button class="ghost log-folder-btn lp-btn-sm" title="${esc(it.log_dir)}">` +
             `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" ` +
@@ -1911,7 +1937,7 @@
         `<button class="ghost avatar-btn lp-btn-sm" title="${esc(avatarHandoffTitle(!!it.log_dir))}"${it.log_dir ? '' : ' disabled'}>Avatar</button> ` +
         (firstOfCase.has(it.case_nbr) ? '' :
           `<button class="ghost reset-btn lp-btn-sm" title="Forget this case's Handsfree history so the next run starts fresh">Reset</button>`) +
-        `</td>`;
+        `</div></td>`;
       firstOfCase.add(it.case_nbr);
       tr.onclick = () => openDraft(it.draft_id);
       const logBtn = tr.querySelector('.log-folder-btn');
@@ -1925,7 +1951,7 @@
       tbody.appendChild(tr);
     });
     if (!(j.items || []).length) {
-      tbody.innerHTML = '<tr><td colspan="9" style="color:var(--muted);">queue is empty — run a check above</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">queue is empty — run a check above</td></tr>';
     }
   }
 

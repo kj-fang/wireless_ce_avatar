@@ -142,6 +142,26 @@
                            white-space: pre-line; line-height: 1.6; }
     @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 
+    /* ---------- the cases this PC's user sent to the server ---------- */
+    #my-requests { border-top: 1px solid var(--border); padding-top: 12px; }
+    #my-requests .req-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+                             font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em;
+                             text-transform: uppercase; color: var(--faint); margin-bottom: 4px; }
+    #req-notify-note { text-transform: none; letter-spacing: 0; font-weight: 400; }
+    #req-notify-btn[hidden] { display: none; }      /* button.ghost sets display */
+    .req-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 5px 0;
+               font-size: 12.5px; }
+    .req-row .req-case { font-family: var(--mono); min-width: 74px; }
+    .req-row .req-text { color: var(--muted); flex: 1; min-width: 220px; }
+    .req-row.failed .req-text { color: var(--bad); }
+    #toast-stack { position: fixed; right: 18px; bottom: 18px; z-index: 50; display: flex;
+                   flex-direction: column; gap: 8px; max-width: 360px; }
+    .toast { background: var(--panel2); border: 1px solid var(--border-strong); border-left: 3px solid var(--good);
+             border-radius: 8px; padding: 10px 14px; font-size: 12.5px; line-height: 1.5; cursor: pointer;
+             box-shadow: 0 8px 24px rgba(0,0,0,0.45); }
+    .toast.bad { border-left-color: var(--bad); }
+    .toast div { color: var(--muted); }
+
     /* ---------- run log + stage table ---------- */
     #run-log { max-height: 34vh; min-height: 60px; overflow: auto; background: var(--field);
                border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
@@ -499,6 +519,15 @@
             <path d="M6 4.5l14 7.5-14 7.5z" /></svg>
           Analyze this case</button>
       </div>
+      {# The cases this PC's user sent to the server, from "waiting" to the result. #}
+      <div id="my-requests" hidden>
+        <div class="req-head">My requests
+          <button class="ghost lp-btn-sm" id="req-notify-btn" onclick="askToNotify()" hidden
+                  title="Show a Windows notification when a case you sent is ready, also while this window is in the background">Notify me when ready</button>
+          <span id="req-notify-note"></span>
+        </div>
+        <div id="my-requests-rows"></div>
+      </div>
     </div>
     <div id="tab-auto" class="server-only" style="display:none;">
       <div class="hint">{% if role == 'server' %}This PC is the <b>Handsfree server</b>: <b>Start automatic analysis</b> runs the rounds below on
@@ -702,6 +731,7 @@
     </details>
   </div>
 </main>
+<div id="toast-stack" aria-live="polite"></div>
 <aside id="live-panel" aria-live="polite" aria-label="Live analysis">
   <div class="lp-top"><span class="lp-title">Live analysis</span></div>
   <div class="lp-empty" style="margin-top: 10px;">{% if role == 'server' %}No run yet — start one in Step 1, or wait for the next scheduled round; its progress shows here.{% else %}Open a draft in the review queue to replay how it was analyzed. A case you send in Step 1 is analyzed on the Beacon server; its draft appears in the queue when it is done.{% endif %}</div>
@@ -1335,6 +1365,7 @@
     // The route decides where the case runs, and its answer says which: on
     // the Beacon server the run starts in this app; on every other PC the
     // case becomes a request the server serves (requested: true).
+    askToNotify();        // now, while this is still the click: the browser asks once
     setRunButtons(true);
     let j;
     try {
@@ -1348,7 +1379,7 @@
     if (j.requested) {
       setRunButtons(false);
       document.getElementById('case-nbr').value = '';
-      watchRequests(j.request && j.request.case_nbr);
+      watchRequests(j.request);
       return;
     }
     liveHistory = null;   // a new run takes the panel back
@@ -1356,28 +1387,150 @@
     startPolling();
   }
 
-  // ---------- case requests served by the server (client role) ----------
-  // The server picks a request up on its next tick (within 30 s), runs the
-  // case, and the draft lands in the shared queue; this line follows it.
+  // ---------- case requests served by the server ----------
+  // The server picks a request up on its next tick (within 30 s, after the
+  // round it may be in), runs the case, and the draft lands in the shared
+  // queue. "My requests" follows the ones this PC's user sent from waiting
+  // to the result and says so when one finishes: a toast on this page, the
+  // window title, and a desktop notification when the browser allows it.
+  // #request-status keeps the other people's requests.
+  const REQUEST_POLL_MS = 5000;
+  const REQUEST_SHOW_DONE_MS = 24 * 3600 * 1000;    // a result stays listed for a day
+  const SENT_KEY = 'hfSentRequests';                // case -> when this browser asked (ms)
+  const DISMISSED_KEY = 'hfDismissedRequests';      // case -> finished_at of the result dismissed
+  const PAGE_TITLE = document.title;
   let requestTimer = null;
-  let requestWatchCase = null;
+  let lastRequestItems = null;   // the last /requests answer
+  let lastRequestState = {};     // case -> status this page saw last (never forgotten)
+  let lastHealth = null;         // the last /server_health answer
+
+  // What this browser sent and dismissed survives a reload in localStorage.
+  // Without it (a private window) the page still works from the records on
+  // the share, which carry who asked.
+  function hfLoad(key) {
+    try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function hfSave(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* not kept */ }
+  }
+
+  function clockText(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return '?';
+    const time = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hour12: false});
+    return d.toDateString() === new Date().toDateString() ? time
+      : d.toLocaleDateString([], {month: '2-digit', day: '2-digit'}) + ' ' + time;
+  }
+
+  function spanText(ms) {
+    const s = Math.max(0, Math.round((ms || 0) / 1000));
+    if (s < 90) return s + ' s';
+    if (s < 5400) return Math.round(s / 60) + ' min';
+    return (s / 3600).toFixed(1) + ' h';
+  }
+
+  // Mine: the share's record names this PC's user, or this browser sent it.
+  // (The record of a case that was already running names whoever asked
+  // first.) A result from before this browser asked is not its answer.
+  function isMyRequest(r, sent) {
+    if (r.mine) return true;
+    const asked = sent[r.case_nbr];
+    if (!asked) return false;
+    return r.status !== 'done' || Date.parse(r.finished_at || '') >= asked - 5 * 60000;
+  }
+
+  function myRequests(items) {
+    const sent = hfLoad(SENT_KEY);
+    return (items || []).filter(r => isMyRequest(r, sent));
+  }
+
+  function waitingText(r, items) {
+    const h = lastHealth || {};
+    if (h.level === 'down') {
+      return 'the server is not answering (see the status at the top); it runs when the server is back';
+    }
+    const ahead = items.filter(o => o.case_nbr !== r.case_nbr && (o.status === 'running'
+      || (o.status === 'pending' && (o.requested_at || '') < (r.requested_at || '')))).length;
+    const queue = ahead ? ahead + ' case' + (ahead > 1 ? 's' : '') + ' ahead of yours' : '';
+    if (h.busy === 'round') {
+      return 'the server is in a round since ' + clockText(h.busy_since) + '; your case runs after it'
+             + (queue ? ' (' + queue + ')' : '');
+    }
+    return queue || 'the server picks it up within half a minute';
+  }
+
+  function requestRow(r, items) {
+    let pill, text, actions = '', cls = '';
+    if (r.status === 'pending') {
+      pill = '<span class="pill dot warn">waiting</span>';
+      text = 'sent ' + clockText(r.requested_at) + ' · ' + waitingText(r, items);
+    } else if (r.status === 'running') {
+      pill = '<span class="pill dot warn live">analyzing</span>';
+      text = 'on the server' + (r.host ? ' (' + r.host + ')' : '') + ' since ' + clockText(r.started_at)
+             + ' · ' + spanText(Date.now() - Date.parse(r.started_at)) + ' so far';
+    } else if (r.ok) {
+      const took = Date.parse(r.finished_at) - Date.parse(r.started_at);
+      pill = '<span class="pill dot good">ready</span>';
+      text = 'analyzed ' + clockText(r.finished_at) + (took > 0 ? ' (took ' + spanText(took) + ')' : '')
+             + (r.draft_id ? '' : ' · the draft is in the review queue below');
+      if (r.draft_id) {
+        actions = `<button class="primary lp-btn-sm" data-draft="${esc(r.draft_id)}" `
+                  + `onclick="openRequestDraft(this.dataset.draft)">Open draft</button>`;
+      }
+    } else {
+      cls = ' failed';
+      pill = '<span class="pill dot bad">failed</span>';
+      text = clockText(r.finished_at) + ' · ' + (r.error || 'unknown error');
+      actions = `<button class="ghost lp-btn-sm" data-case="${esc(r.case_nbr)}" `
+                + `onclick="retryRequest(this.dataset.case)">Try again</button>`;
+    }
+    if (r.status === 'done') {
+      actions += ` <button class="ghost lp-btn-sm" title="Remove from this list" data-case="${esc(r.case_nbr)}" `
+                 + `data-finished="${esc(r.finished_at || '')}" `
+                 + `onclick="dismissRequest(this.dataset.case, this.dataset.finished)">Dismiss</button>`;
+    }
+    return `<div class="req-row${cls}"><span class="req-case">${esc(r.case_nbr)}</span>${pill}`
+           + `<span class="req-text">${esc(text)}</span>${actions}</div>`;
+  }
 
   function renderRequests(items) {
+    items = items || [];
+    lastRequestItems = items;
+    const dismissed = hfLoad(DISMISSED_KEY);
+    const now = Date.now();
+    const mine = myRequests(items).filter(r => r.status !== 'done' || (
+      dismissed[r.case_nbr] !== r.finished_at
+      && now - Date.parse(r.finished_at || '') < REQUEST_SHOW_DONE_MS));
+    // Running first, then the waiting ones in the order the server serves
+    // them (oldest first), then the results, newest first.
+    const rank = {running: 0, pending: 1, done: 2};
+    mine.sort((a, b) => (rank[a.status] - rank[b.status]) || (a.status === 'pending'
+      ? (a.requested_at || '').localeCompare(b.requested_at || '')
+      : (b.finished_at || '').localeCompare(a.finished_at || '')));
+    const live =items.filter(r => r.status === 'pending' || r.status === 'running');
+    const myLive = mine.some(r => r.status !== 'done');
+
+    document.getElementById('my-requests').hidden = !mine.length;
+    document.getElementById('my-requests-rows').innerHTML = mine.map(r => requestRow(r, items)).join('');
+    const canAsk = 'Notification' in window;
+    document.getElementById('req-notify-btn').hidden =
+      !(myLive && canAsk && Notification.permission === 'default');
+    document.getElementById('req-notify-note').textContent = !myLive ? ''
+      : canAsk && Notification.permission === 'granted'
+        ? 'you get a Windows notification when it is ready'
+      : canAsk && Notification.permission === 'denied'
+        ? 'notifications are blocked for this page in the browser: the result shows here'
+      : '';
+
+    // Everybody else's requests: one line, as before.
+    const mineCases = new Set(mine.map(r => r.case_nbr));
+    const others = live.filter(r => !mineCases.has(r.case_nbr));
     const el = document.getElementById('request-status');
-    const live = (items || []).filter(r => r.status === 'pending' || r.status === 'running');
-    const mine = requestWatchCase ? (items || []).find(r => r.case_nbr === requestWatchCase) : null;
-    const bits = [];
-    if (mine && mine.status === 'done') {
-      bits.push('case ' + mine.case_nbr + (mine.ok ? ' analyzed on the server — see the queue below'
-                                                   : ' failed on the server: ' + (mine.error || 'unknown')));
-    }
-    live.forEach(r => bits.push('case ' + r.case_nbr + (r.status === 'running'
+    el.textContent = others.map(r => 'case ' + r.case_nbr + (r.status === 'running'
       ? ' running on the server' + (r.host ? ' (' + r.host + ')' : '')
-      : ' waiting for the server') + (r.requested_by ? ' · asked by ' + r.requested_by : '')));
-    el.textContent = bits.join(' · ');
-    el.className = 'status-line ' + (live.some(r => r.status === 'running') ? 'running'
-                   : (mine && mine.status === 'done') ? (mine.ok ? 'done' : 'error') : '');
-    return {live: live.length, mine};
+      : ' waiting for the server') + (r.requested_by ? ' · asked by ' + r.requested_by : '')).join(' · ');
+    el.className = 'status-line ' + (others.some(r => r.status === 'running') ? 'running' : '');
+    return live.length;
   }
 
   async function refreshRequests() {
@@ -1385,19 +1538,106 @@
     try {
       j = await (await fetch('/handsfree/requests')).json();
     } catch (e) { return; }
-    const r = renderRequests(j.items);
-    if (r.mine && r.mine.status === 'done') {
-      requestWatchCase = null;
+    const items = j.items || [];
+    // A request this page saw waiting or running that now has a result.
+    const finished = [];
+    myRequests(items).forEach(r => {
+      const before = lastRequestState[r.case_nbr];
+      if (r.status === 'done' && (before === 'pending' || before === 'running')) finished.push(r);
+      lastRequestState[r.case_nbr] = r.status;
+    });
+    const live = renderRequests(items);
+    if (finished.length) {
+      finished.forEach(announceRequest);
       loadQueue();
+      refreshServerHealth();
     }
-    if (!r.live && !requestWatchCase && requestTimer) { clearInterval(requestTimer); requestTimer = null; }
+    if (!live && requestTimer) { clearInterval(requestTimer); requestTimer = null; }
   }
 
-  function watchRequests(caseNbr) {
-    if (caseNbr) requestWatchCase = caseNbr;
-    if (!requestTimer) requestTimer = setInterval(refreshRequests, 5000);
+  // `sent`: the request record /run_case just answered with (null at page
+  // load: only look at what is already on the share).
+  function watchRequests(sent) {
+    if (sent && sent.case_nbr) {
+      const mine = hfLoad(SENT_KEY), dismissed = hfLoad(DISMISSED_KEY);
+      const weekAgo = Date.now() - 7 * 24 * 3600 * 1000;
+      Object.keys(mine).forEach(k => { if (mine[k] < weekAgo) delete mine[k]; });
+      mine[sent.case_nbr] = Date.now();
+      delete dismissed[sent.case_nbr];
+      hfSave(SENT_KEY, mine);
+      hfSave(DISMISSED_KEY, dismissed);
+      lastRequestState[sent.case_nbr] = sent.status === 'running' ? 'running' : 'pending';
+      refreshServerHealth();     // why it waits (a round, a server that is down) - now, not in a minute
+    }
+    if (!requestTimer) requestTimer = setInterval(refreshRequests, REQUEST_POLL_MS);
     refreshRequests();
   }
+
+  async function openRequestDraft(draftId) {
+    await openDraft(draftId);
+    const panel = document.getElementById('draft-panel');
+    if (panel.style.display !== 'none') panel.scrollIntoView({behavior: 'smooth', block: 'start'});
+  }
+
+  function retryRequest(caseNbr) {
+    document.getElementById('case-nbr').value = caseNbr;
+    runCase();
+  }
+
+  function dismissRequest(caseNbr, finishedAt) {
+    const dismissed = hfLoad(DISMISSED_KEY);
+    dismissed[caseNbr] = finishedAt;
+    hfSave(DISMISSED_KEY, dismissed);
+    renderRequests(lastRequestItems);
+  }
+
+  // The browser's permission for desktop notifications: asked on the click
+  // that sends a case (or on the button), never on page load.
+  function askToNotify() {
+    if (!('Notification' in window) || Notification.permission !== 'default') return;
+    try {
+      const asked = Notification.requestPermission(() => renderRequests(lastRequestItems));
+      if (asked && asked.then) asked.then(() => renderRequests(lastRequestItems)).catch(() => {});
+    } catch (e) { /* no notifications in this browser */ }
+  }
+
+  function showToast(title, body, kind, onClick) {
+    const toast = document.createElement('div');
+    toast.className = 'toast ' + (kind || '');
+    toast.innerHTML = `<b>${esc(title)}</b><div>${esc(body)}</div>`;
+    toast.onclick = () => { toast.remove(); if (onClick) onClick(); };
+    document.getElementById('toast-stack').appendChild(toast);
+    // Twenty seconds in view; a page nobody is looking at keeps it until it is.
+    const expire = () => {
+      if (!document.hidden) { toast.remove(); return; }
+      document.addEventListener('visibilitychange', () => setTimeout(() => toast.remove(), 20000),
+                                {once: true});
+    };
+    setTimeout(expire, 20000);
+  }
+
+  function announceRequest(r) {
+    const ok = !!r.ok;
+    const title = 'Case ' + r.case_nbr + (ok ? ' is ready for review' : ' could not be analyzed');
+    const body = ok ? 'The Beacon server finished the analysis.' + (r.draft_id ? ' Click to open the draft.' : '')
+                    : (r.error || 'unknown error');
+    const open = ok && r.draft_id ? () => { window.focus(); openRequestDraft(r.draft_id); } : null;
+    showToast(title, body, ok ? 'good' : 'bad', open);
+    if (!document.hidden && document.hasFocus()) return;      // the user is looking at the page
+    document.title = (ok ? '✓ ' : '✗ ') + r.case_nbr + (ok ? ' ready' : ' failed') + ' · ' + PAGE_TITLE;
+    if ('Notification' in window && Notification.permission === 'granted') {
+      try {
+        const note = new Notification('Beacon: ' + title, {body, tag: 'beacon-request-' + r.case_nbr});
+        note.onclick = () => { window.focus(); if (open) open(); note.close(); };
+      } catch (e) { /* the toast and the title already say it */ }
+    }
+  }
+
+  function restoreTitle() {
+    if (!document.hidden) document.title = PAGE_TITLE;
+  }
+  window.addEventListener('focus', restoreTitle);
+  document.addEventListener('visibilitychange', restoreTitle);
 
   // ---- is the Beacon server working? ----
   // The server writes a small status record to the share (a beat every
@@ -1412,6 +1652,8 @@
   }
 
   function renderServerHealth(h) {
+    lastHealth = h;       // "My requests" says why a request is still waiting
+    if (lastRequestItems) renderRequests(lastRequestItems);
     const box = document.getElementById('server-health');
     const pill = document.getElementById('server-health-pill');
     const lines = (h.lines || []).join('\n');

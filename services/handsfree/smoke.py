@@ -4430,6 +4430,12 @@ def smoke_case_requests(tmp: Path) -> None:
               and r_s.get_json().get("ok") is True and runs == ["01000017"]
               and not store._request_file("01000017", "pending").exists(),
               f"c={r_c.get_json()} bad={r_bad.get_json()} list={r_list.get_json()} s={r_s.get_json()} runs={runs}")
+        store.request_case("01000918", requested_by="Somebody Else")
+        mine = {i["case_nbr"]: i.get("mine") for i in client.get("/handsfree/requests").get_json()["items"]}
+        store._request_file("01000918", "pending").unlink()
+        check("S23.c2 /requests marks the requests this PC's user sent as mine (the page's "
+              "\"My requests\"), and nobody else's",
+              mine.get("01000016") is True and mine.get("01000918") is False, f"{mine}")
 
         # d) the approve route passes the reviewer's visibility choice through
         seen: list = []

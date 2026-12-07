@@ -395,15 +395,19 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         self.assertTrue(updates["latest_driver_refresh_requested_at"])
         mock_ensure.assert_not_called()
 
+    @patch(f"{ROUTES}._windows_user", return_value="tester@box")
+    @patch(f"{ROUTES}._signed_in_name", return_value="")
     @patch(f"{SCHEDULER}.role", return_value="client")
-    def test_requests_lists_the_share_requests(self, _mock_role, mock_store_cls):
+    def test_requests_lists_the_share_requests(self, _mock_role, _mock_name, _mock_user, mock_store_cls):
         """GET /requests returns the case requests and this PC's role.
 
-        Input: GET /handsfree/requests where the store lists one request.
-        Expected: 200 with {items, role}.
+        Input: GET /handsfree/requests where the store lists one request
+        that somebody else asked for.
+        Expected: 200 with {items, role}; the request is not marked mine.
         """
         # Arrange
-        mock_store_cls.return_value.list_requests.return_value = [{"case_nbr": "00123456", "status": "pending"}]
+        mock_store_cls.return_value.list_requests.return_value = [
+            {"case_nbr": "00123456", "status": "pending", "requested_by": "Somebody Else"}]
 
         # Act
         resp = self.client.get("/handsfree/requests")
@@ -411,7 +415,37 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         # Assert
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json(), {
-            "items": [{"case_nbr": "00123456", "status": "pending"}], "role": "client"})
+            "items": [{"case_nbr": "00123456", "status": "pending",
+                       "requested_by": "Somebody Else", "mine": False}], "role": "client"})
+
+    @patch(f"{ROUTES}._windows_user", return_value="tester@box")
+    @patch(f"{ROUTES}._signed_in_name", return_value="Reviewer One")
+    @patch(f"{SCHEDULER}.role", return_value="client")
+    def test_requests_marks_the_ones_this_user_asked_for(self, _mock_role, _mock_name, _mock_user,
+                                                         mock_store_cls):
+        """GET /requests marks the requests of this PC's user as mine.
+
+        Input: GET /handsfree/requests signed in as "Reviewer One" on the PC
+        of Windows user tester@box; the share holds a request under the IPS
+        name (other letter case), one under the Windows user (sent before
+        signing in), one of somebody else and one without a requester.
+        Expected: mine is true for the first two only.
+        """
+        # Arrange
+        mock_store_cls.return_value.list_requests.return_value = [
+            {"case_nbr": "01000001", "status": "running", "requested_by": "REVIEWER ONE"},
+            {"case_nbr": "01000002", "status": "done", "requested_by": "tester@box"},
+            {"case_nbr": "01000003", "status": "pending", "requested_by": "Somebody Else"},
+            {"case_nbr": "01000004", "status": "done"}]
+
+        # Act
+        resp = self.client.get("/handsfree/requests")
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([(r["case_nbr"], r["mine"]) for r in resp.get_json()["items"]],
+                         [("01000001", True), ("01000002", True),
+                          ("01000003", False), ("01000004", False)])
 
 
 @patch(f"{ROUTES}.orchestrator")

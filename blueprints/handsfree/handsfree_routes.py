@@ -177,18 +177,36 @@ def run_case():
         return jsonify({"ok": False, "error": (f"{raw!r} is not an IPS case number (six to "
                                                "eight digits, e.g. 01009610)") if raw
                                               else "empty case number"})
-    import socket
-    who = _signed_in_name() or f"{os.environ.get('USERNAME', '?')}@{socket.gethostname()}"
+    who = _signed_in_name() or _windows_user()
     req = _store().request_case(case_nbr, requested_by=who)
     return jsonify({"ok": True, "requested": True, "request": req})
+
+
+def _windows_user() -> str:
+    """Who asks from this PC when nobody is signed in to IPS."""
+    import socket
+    return f"{os.environ.get('USERNAME', '?')}@{socket.gethostname()}"
+
+
+def _requester_names() -> set:
+    """Every name a request sent from this PC can carry (see run_case)."""
+    try:
+        signed_in = _signed_in_name()
+    except Exception:
+        signed_in = ""
+    return {n.casefold() for n in (signed_in, _windows_user()) if n}
 
 
 @handsfree_bp.route("/requests")
 def list_requests():
     """The case requests on the share (pending / running on the server /
-    finished in the last week), for the page's status line."""
+    finished in the last week). `mine` marks the ones this PC's user asked
+    for: the page lists those as "My requests" and says when one is done."""
     from services.handsfree import scheduler
-    return jsonify({"items": _store().list_requests(), "role": scheduler.role()})
+    me = _requester_names()
+    items = [dict(r, mine=str(r.get("requested_by") or "").casefold() in me)
+             for r in _store().list_requests()]
+    return jsonify({"items": items, "role": scheduler.role()})
 
 
 @handsfree_bp.route("/status")

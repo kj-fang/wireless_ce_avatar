@@ -31,9 +31,18 @@ On the page
   - The queue shows only the cases IPS lists under your name. Tick
     "everyone's cases" to see all owners.
   - "Analyze this case": type a case number and the request goes to the
-    Beacon server, which runs the analysis. The line under the button
-    follows the request (pending / running / done) and the draft appears
-    in your queue when it is finished.
+    Beacon server, which runs the analysis. "My requests" under the
+    button follows each case you sent: waiting (and why: the server is in
+    a round, cases ahead of yours, the server is down), analyzing, then
+    ready with "Open draft", or failed with the reason and "Try again".
+    It is still there after you reload or reopen the page; a result stays
+    listed for a day or until you press Dismiss.
+    When a case finishes while the page is open you are told: a message
+    on the page, a mark in the window title and, once you allowed it in
+    the browser (asked the first time you send a case), a Windows
+    notification you can click to open the draft. With the page closed
+    there is no notification; the result is in "My requests" when you
+    open it again.
   - Open a draft and edit the text if needed. Under the text, "Post as"
     decides who sees the comment: "Internal to Intel" is preselected on
     every draft; pick "External to customer" only when the reply is meant

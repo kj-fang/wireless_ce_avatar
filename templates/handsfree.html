@@ -134,6 +134,12 @@
     .pill.dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%;
                         background: currentColor; flex: none; }
     .pill.live::before { animation: breathe 1.8s var(--ease) infinite; }
+
+    /* ---------- is the Beacon server working? (every PC) ---------- */
+    #server-health { margin: 0 0 12px; }
+    #server-health .pill { cursor: pointer; white-space: normal; font-size: 12px; padding: 3px 11px; }
+    #server-health-lines { margin: 6px 0 0 12px; color: var(--muted); font-size: 12px;
+                           white-space: pre-line; line-height: 1.6; }
     @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 
     /* ---------- run log + stage table ---------- */
@@ -372,6 +378,14 @@
 </header>
 
 <main>
+  {# Read from the share by every PC: no need to log in to the server to see
+     whether its rounds still run. Click the pill for the facts behind it. #}
+  <div id="server-health" hidden>
+    <span class="pill dot" id="server-health-pill" role="button" tabindex="0"
+          onclick="toggleServerHealth()"
+          onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleServerHealth();}"></span>
+    <div id="server-health-lines" hidden></div>
+  </div>
   {% if share_error %}
   <div class="panel" style="border-color: var(--bad, #c33);">
     <b>Shared Handsfree folder unavailable</b> — the review queue cannot be read or written.
@@ -1142,7 +1156,8 @@
          + (a.email_watch_enabled ? ' + Outlook ' + (a.email_folder || 'Inbox') : '') : 'off'));
     if (autoEnabled && a.host) bits.push(a.runs_here && a.can_schedule ? 'runs in this app' : 'runs on ' + a.host);
     if (autoEnabled && a.next_run_at) bits.push('next round ' + a.next_run_at.slice(0, 16).replace('T', ' '));
-    if (a.last_scan_at) bits.push('last round ' + a.last_scan_at.slice(0, 16).replace('T', ' ') + ' UTC');
+    // (the time of the last round is in the server status pill at the top:
+    // auto_last_scan_at is one owner's scan window, not "the last round")
     if (a.last_result) bits.push(a.last_result);
     if (a.running) bits.push('running now');
     if (autoEnabled && a.runs_here && a.cli_last_run) {
@@ -1382,6 +1397,43 @@
     if (caseNbr) requestWatchCase = caseNbr;
     if (!requestTimer) requestTimer = setInterval(refreshRequests, 5000);
     refreshRequests();
+  }
+
+  // ---- is the Beacon server working? ----
+  // The server writes a small status record to the share (a beat every
+  // minute, each round's start and end); /server_health turns it into one
+  // sentence. Asked once a minute: the record itself changes no faster.
+  const SERVER_HEALTH_MS = 60000;
+  const HEALTH_CLASS = { ok: 'good', warn: 'warn', down: 'bad' };
+
+  function toggleServerHealth() {
+    const lines = document.getElementById('server-health-lines');
+    lines.hidden = !lines.hidden;
+  }
+
+  function renderServerHealth(h) {
+    const box = document.getElementById('server-health');
+    const pill = document.getElementById('server-health-pill');
+    const lines = (h.lines || []).join('\n');
+    pill.className = 'pill dot ' + (HEALTH_CLASS[h.level] || 'warn')
+                     + (h.level === 'ok' && h.busy ? ' live' : '');
+    pill.textContent = h.label || 'Beacon server status unknown';
+    pill.title = (lines ? lines + '\n' : '') + 'Click for details. Checked '
+                 + new Date().toLocaleTimeString();
+    document.getElementById('server-health-lines').textContent = lines;
+    box.hidden = false;
+  }
+
+  async function refreshServerHealth() {
+    try {
+      const resp = await fetch('/handsfree/server_health');
+      const h = await resp.json();
+      if (!resp.ok) throw new Error(h.error || ('HTTP ' + resp.status));
+      renderServerHealth(h);
+    } catch (e) {
+      renderServerHealth({ level: 'warn', lines: [String(e.message || e)],
+                           label: 'Beacon server status unknown: this PC cannot read it right now' });
+    }
   }
 
   let pollIntervalMs = 0;
@@ -2788,6 +2840,8 @@
   refreshStatus();
   loadAuto();
   watchRequests(null);      // requests already waiting on / running at the server
+  refreshServerHealth();
+  setInterval(refreshServerHealth, SERVER_HEALTH_MS);
 </script>
 </body>
 </html>

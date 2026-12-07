@@ -7,6 +7,7 @@ Examples:
     python -m services.handsfree.cli --sso-login
     python -m services.handsfree.cli --sso-check
     python -m services.handsfree.cli --sso-refresh
+    python -m services.handsfree.cli --status        (any PC: is the server working?)
 
 This starts the application services needed by the analysis pipeline, but it
 never starts Flask, Socket.IO, a browser, or the Handsfree UI. Each owner's
@@ -21,6 +22,7 @@ import argparse
 import os
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -89,6 +91,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--claim-server",
         action="store_true",
         help="Make THIS machine the one Beacon server (shared setting server_host), taking the role over from the machine that holds it; an in-app schedule that is ON on that machine is switched off. Stop Beacon on the old server first.",
+    )
+    targets.add_argument(
+        "--status",
+        action="store_true",
+        help="Is the Beacon server working? Reads the share only and works on any PC: the registered server, when it was last seen, what it is doing, its last round and the next one. Exit 0 = OK, 1 = needs a look or down.",
     )
     parser.add_argument(
         "--interval",
@@ -180,6 +187,24 @@ def _schedule_check() -> int:
         return EXIT_SCHEDULED_IN_APP
     print("[handsfree-cli] the Beacon page does not schedule the rounds on this machine")
     return 0
+
+
+def _status() -> int:
+    """--status: one verdict line and the facts behind it (server_health).
+    Reads the shared folder only - no services, no Chrome - so it answers in
+    a second on any PC, not only on the server."""
+    from . import server_health
+    from .queue import HandsfreeShareUnavailable
+    try:
+        rep = server_health.report(_store())
+    except (HandsfreeShareUnavailable, OSError) as e:
+        print(f"[handsfree-cli] server status unknown: {e}", file=sys.stderr)
+        return 1
+    mark = {"ok": "OK", "warn": "CHECK", "down": "DOWN"}.get(rep["level"], "CHECK")
+    print(f"[{mark}] {rep['label']}")
+    for line in rep["lines"]:
+        print(f"    {line}")
+    return 0 if rep["level"] == "ok" else 1
 
 
 def _claim_server() -> int:
@@ -373,13 +398,30 @@ def _load_list_views(args) -> list[str]:
     return views
 
 
+@contextmanager
+def _round_record():
+    """Report this CLI round in the server's status record on the share
+    (server_health), so every PC sees when the server last ran one."""
+    from . import server_health
+    try:
+        store = _store()
+    except Exception:
+        yield {}
+        return
+    with server_health.round_run(store, "cli", runner="cli") as outcome:
+        yield outcome
+
+
 def _run_owners(owners: list[str]) -> int:
     failures = []
-    for owner in owners:
-        print(f"[handsfree-cli] checking owner {owner!r}")
-        if _run_once(owner) != 0:
-            failures.append(owner)
-    _cleanup()
+    with _round_record() as outcome:
+        for owner in owners:
+            print(f"[handsfree-cli] checking owner {owner!r}")
+            if _run_once(owner) != 0:
+                failures.append(owner)
+        outcome["result"] = (f"failed: owner check(s) of {', '.join(failures)}" if failures
+                             else f"{len(owners)} owner(s) checked")
+        _cleanup()
     if failures:
         print("[handsfree-cli] failed owner check(s): " + ", ".join(failures))
         return 1
@@ -388,8 +430,11 @@ def _run_owners(owners: list[str]) -> int:
 
 def _run_list_views(views: list[str]) -> int:
     print("[handsfree-cli] checking list view(s) " + ", ".join(repr(v) for v in views))
-    rc = _run_once(list_views=views)
-    _cleanup()
+    with _round_record() as outcome:
+        rc = _run_once(list_views=views)
+        outcome["result"] = ("failed: list view scan" if rc else
+                             f"{len(views)} list view(s) checked")
+        _cleanup()
     return rc
 
 
@@ -406,6 +451,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _schedule_check()
     if args.claim_server:
         return _claim_server()
+    if args.status:
+        return _status()
     if args.interval <= 0:
         print("[handsfree-cli] --interval must be greater than zero", file=sys.stderr)
         return 2

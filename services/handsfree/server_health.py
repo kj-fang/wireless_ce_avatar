@@ -1,0 +1,304 @@
+"""
+Is the Beacon server working? One small file on the share answers it for
+every PC, without logging in to the server.
+
+    <shared Handsfree folder>/server_status.json     written by the server only
+
+    host, pid            the machine and process that wrote it
+    runner               "app"  the Beacon page's scheduler thread (it beats
+                                every minute while it is alive)
+                         "cli"  a round of services.handsfree.cli (no beat
+                                between rounds: the process may have exited)
+    seen_at              ISO local, the last write
+    busy, busy_since     what the server is doing right now ("round",
+                         "request 01012345") and since when; "" when idle
+    round_started_at / round_finished_at / round_result / round_trigger
+                         the last round
+
+A process that is alive is not a server that works: a round that hangs keeps
+its process (and its Task Scheduler instance) "running" for days. So the
+verdict (assess) never looks at processes. It asks: was the server seen a
+moment ago, is what it is doing younger than a round can take, and did the
+round that was due run. Pure - the page, the route and `cli --status` all
+show the same sentence.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+FILE_NAME = "server_status.json"
+
+BEAT_EVERY_S = 60                 # the scheduler thread's beat
+SEEN_STALE_S = 5 * 60             # an idle app server not seen for this long is down
+OVERDUE_GRACE_S = 10 * 60         # a due round may start this late (a request runs first)
+ROUND_STUCK_S = 3 * 3600          # no round takes longer
+REQUEST_STUCK_S = 75 * 60         # scheduler._REQUEST_RUN_TIMEOUT_S is one hour
+CLI_ROUND_MAX_AGE_S = 24 * 3600   # a CLI server that ran no round for a day
+
+_lock = threading.Lock()
+_last_beat = 0.0                  # time.monotonic() of this process's last write
+
+
+# --------------------------------------------------------------------------
+# the file
+# --------------------------------------------------------------------------
+def _path(store) -> Optional[Path]:
+    root = getattr(store, "root", None)
+    return Path(root) / FILE_NAME if isinstance(root, (str, os.PathLike)) else None
+
+
+def read(store) -> dict:
+    """The server's record, {} when there is none or it cannot be read (a
+    reader never fails: no record is itself an answer)."""
+    path = _path(store)
+    if path is None:
+        return {}
+    for _attempt in range(3):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            time.sleep(0.2)       # the server is replacing the file right now
+    return {}
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _write(store, changes: dict, runner: str) -> None:
+    """Merge `changes` into the record. Never raises: a share that is away
+    for a moment must not fail the round that reports itself."""
+    global _last_beat
+    path = _path(store)
+    if path is None:
+        return
+    try:
+        from .queue import _atomic_write
+        with _lock:
+            host = socket.gethostname()
+            record = read(store)
+            if str(record.get("host") or "").casefold() != host.casefold():
+                record = {}       # the role moved: the old server's rounds are not ours
+            record.update(changes)
+            record.update(host=host, pid=os.getpid(), runner=runner, seen_at=_now_iso())
+            _atomic_write(path, json.dumps(record, indent=2))
+            _last_beat = time.monotonic()
+    except Exception as e:
+        print(f"[handsfree.health] server status not written: {type(e).__name__}: {e}")
+
+
+def seen(store, runner: str = "app") -> None:
+    """The scheduler thread's beat, at most one write a minute."""
+    if time.monotonic() - _last_beat >= BEAT_EVERY_S or not _last_beat:
+        _write(store, {}, runner)
+
+
+@contextmanager
+def busy(store, what: str, runner: str = "app"):
+    """Mark the server busy with `what` (a single case request) for as long
+    as the block runs. A block that never ends is what "stuck" looks like."""
+    _write(store, {"busy": what, "busy_since": _now_iso()}, runner)
+    try:
+        yield
+    finally:
+        _write(store, {"busy": "", "busy_since": ""}, runner)
+
+
+@contextmanager
+def round_run(store, trigger: str, runner: str = "app"):
+    """Record one round: its start now, its end and result when the block
+    leaves. The block sets outcome["result"] (and outcome["count"] = False
+    for a round that never ran, e.g. another run held the lock)."""
+    started = _now_iso()
+    _write(store, {"busy": "round", "busy_since": started}, runner)
+    outcome: dict = {"result": "", "count": True}
+    try:
+        yield outcome
+    except BaseException as e:
+        outcome["result"] = outcome["result"] or f"failed: {type(e).__name__}: {e}"
+        raise
+    finally:
+        changes = {"busy": "", "busy_since": ""}
+        if outcome.get("count", True):
+            changes.update(round_started_at=started, round_finished_at=_now_iso(),
+                           round_result=str(outcome.get("result") or ""),
+                           round_trigger=trigger)
+        _write(store, changes, runner)
+
+
+# --------------------------------------------------------------------------
+# the verdict
+# --------------------------------------------------------------------------
+def _parse(value) -> Optional[datetime]:
+    """An ISO time as an aware datetime (a stamp without zone is local)."""
+    try:
+        dt = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.astimezone()
+
+
+def _when(dt: Optional[datetime], now: datetime) -> str:
+    """'08:19' today, 'Fri 12-04 14:36' any other day - in the reader's zone."""
+    if dt is None:
+        return "?"
+    local = dt.astimezone(now.tzinfo)
+    return f"{local:%H:%M}" if local.date() == now.date() else f"{local:%a %m-%d %H:%M}"
+
+
+def _span(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds} s"
+    if seconds < 90 * 60:
+        return f"{seconds // 60} min"
+    if seconds < 48 * 3600:
+        return f"{seconds / 3600:.1f} h"
+    return f"{seconds / 86400:.1f} d"
+
+
+def assess(cfg: dict, record: dict, now: Optional[datetime] = None) -> dict:
+    """The verdict for the shared config and the server's record.
+
+    level   "ok"    the server works
+            "warn"  it is up but something needs a look (schedule off, last
+                    round failed, a round is late, no record yet)
+            "down"  no rounds are happening: not seen, or stuck
+    label   one sentence, the same on the page and in the CLI
+    lines   the facts behind it
+    """
+    now = now or datetime.now().astimezone()
+    cfg, record = cfg or {}, record or {}
+    server = str(cfg.get("server_host") or "").strip()
+    enabled = bool(cfg.get("auto_check_enabled"))
+    next_run = _parse(cfg.get("auto_next_run_at")) if enabled else None
+    mine = bool(server) and str(record.get("host") or "").casefold() == server.casefold()
+    rec = record if mine else {}
+    runner = str(rec.get("runner") or "app")
+    seen_at = _parse(rec.get("seen_at"))
+    doing = str(rec.get("busy") or "")
+    doing_since = _parse(rec.get("busy_since"))
+    finished = _parse(rec.get("round_finished_at"))
+    result = str(rec.get("round_result") or "")
+
+    def age(dt: Optional[datetime]) -> float:
+        return (now - dt).total_seconds() if dt else float("inf")
+
+    late = age(next_run) if next_run else 0.0          # > 0: the due time has passed
+    last_round = (f"last round {_when(finished, now)}" + (f" ({result})" if result else "")
+                  if finished else "no round recorded yet")
+    next_round = f"next {_when(next_run, now)}" if next_run else ""
+
+    if not server:
+        level, label = "warn", "No Beacon server is registered"
+    elif not rec:
+        if enabled and late > OVERDUE_GRACE_S:
+            level = "down"
+            label = (f"Server {server}: the round due {_when(next_run, now)} has not run "
+                     f"({_span(late)} late)")
+        else:
+            level = "warn"
+            label = (f"Server {server}: no status record yet (not started since the update, "
+                     "or an older version)")
+    elif doing:
+        limit = ROUND_STUCK_S if doing == "round" else REQUEST_STUCK_S
+        what = "a round" if doing == "round" else doing
+        if age(doing_since) > limit:
+            level = "down"
+            label = (f"Server {server} looks stuck: {what} running since "
+                     f"{_when(doing_since, now)} ({_span(age(doing_since))})")
+        else:
+            level = "ok"
+            label = f"Server {server} OK: running {what} since {_when(doing_since, now)}"
+    elif runner == "cli":
+        if age(finished) > CLI_ROUND_MAX_AGE_S:
+            level, label = "down", f"Server {server}: no CLI round for {_span(age(finished))}"
+        elif result.startswith("failed"):
+            level, label = "warn", f"Server {server}: {last_round}"
+        else:
+            level, label = "ok", f"Server {server} OK: {last_round} (CLI rounds)"
+    elif age(seen_at) > SEEN_STALE_S:
+        level = "down"
+        label = (f"Server {server} is not running: last seen {_when(seen_at, now)} "
+                 f"({_span(age(seen_at))} ago)")
+    elif not enabled:
+        level = "warn"
+        label = f"Server {server} is up, automatic analysis is OFF ({last_round})"
+    elif str(cfg.get("auto_check_host") or "").casefold() != server.casefold():
+        level = "warn"
+        label = (f"Server {server} is up, but the schedule is ON for "
+                 f"{cfg.get('auto_check_host') or '?'}: press Start on the server")
+    elif late > OVERDUE_GRACE_S:
+        level = "warn"
+        label = (f"Server {server} is up, but the round due {_when(next_run, now)} "
+                 f"has not started ({_span(late)} late)")
+    elif result.startswith("failed"):
+        level = "warn"
+        label = f"Server {server}: {last_round}" + (f", {next_round}" if next_round else "")
+    else:
+        level = "ok"
+        label = f"Server {server} OK: {last_round}" + (f", {next_round}" if next_round else "")
+
+    lines = [f"server: {server or '(none registered)'}"]
+    if rec:
+        lines.append(f"last seen: {_when(seen_at, now)} ({_span(age(seen_at))} ago), "
+                     f"pid {rec.get('pid') or '?'}, {'CLI rounds' if runner == 'cli' else 'Beacon app'}")
+        lines.append("now: " + (f"{doing} since {_when(doing_since, now)} "
+                                f"({_span(age(doing_since))})" if doing else "idle"))
+        if finished:
+            started = _parse(rec.get("round_started_at"))
+            lines.append(f"last round: {_when(started, now)} - {_when(finished, now)} "
+                         f"({rec.get('round_trigger') or '?'}): {result or '?'}")
+        else:
+            lines.append("last round: none recorded yet")
+    elif record.get("host"):
+        lines.append(f"status record: written by {record.get('host')}, not by the registered server")
+    else:
+        lines.append("status record: none (the server has not written one)")
+    if enabled:
+        from .scheduler import MODES
+        lines.append(f"schedule: ON on {cfg.get('auto_check_host') or '?'}, "
+                     f"{MODES.get(cfg.get('auto_check_mode') or 'nightly', '')}, "
+                     f"next round {_when(next_run, now) if next_run else '?'}")
+    else:
+        lines.append("schedule: OFF (the Beacon page does not schedule rounds)")
+
+    return {"level": level, "label": label, "lines": lines, "server_host": server,
+            "seen_at": rec.get("seen_at") or "", "busy": doing,
+            "busy_since": rec.get("busy_since") or "",
+            "round_started_at": rec.get("round_started_at") or "",
+            "round_finished_at": rec.get("round_finished_at") or "",
+            "round_result": result, "enabled": enabled,
+            "next_run_at": str(cfg.get("auto_next_run_at") or "") if enabled else "",
+            "checked_at": now.isoformat(timespec="seconds")}
+
+
+def report(store, now: Optional[datetime] = None) -> dict:
+    """assess() for this store, plus the case requests waiting for the server."""
+    now = now or datetime.now().astimezone()
+    out = assess(store.load_config(), read(store), now)
+    try:
+        waiting = store.pending_requests()
+    except Exception:
+        waiting = []
+    out["requests_waiting"] = len(waiting)
+    if waiting:
+        oldest = min((_parse(r.get("requested_at")) for r in waiting
+                      if _parse(r.get("requested_at"))), default=None)
+        out["lines"].append(f"case requests waiting: {len(waiting)}"
+                            + (f" (oldest since {_when(oldest, now)})" if oldest else ""))
+    else:
+        out["lines"].append("case requests waiting: 0")
+    return out

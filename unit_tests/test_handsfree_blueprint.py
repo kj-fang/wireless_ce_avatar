@@ -68,6 +68,8 @@ class TestHandsfreeBlueprintStructure(BaseTestCase):
             "/handsfree/login", "/handsfree/requests", "/handsfree/latest_driver/refresh",
             "/handsfree/email/run_case", "/handsfree/email/check_now",
             "/handsfree/case/<case_nbr>/reset", "/handsfree/chatbot_handoff",
+            # is the Beacon server working? (read by every PC)
+            "/handsfree/server_health",
         })
         self.assertTrue({"GET", "PUT", "POST"}.issubset(rules["/handsfree/queue/<draft_id>"]))
         self.assertNotIn("GET", rules["/handsfree/queue/<draft_id>/approve"])
@@ -611,6 +613,45 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         # Assert
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json(), {"running": False, "events": []})
+
+    @patch("services.handsfree.server_health.report")
+    @patch(f"{ROUTES}._store")
+    def test_server_health_returns_the_verdict(self, mock_store, mock_report, mock_orch):
+        """server_health answers with the verdict read from the share.
+
+        Input: GET /handsfree/server_health with server_health.report mocked.
+        Expected: 200 with that report, built from the route's store; no run
+        is started and nothing is saved (the route only reads).
+        """
+        # Arrange
+        mock_report.return_value = {"level": "down", "label": "Server box is not running",
+                                    "lines": ["server: box"], "requests_waiting": 2}
+
+        # Act
+        resp = self.client.get("/handsfree/server_health")
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), mock_report.return_value)
+        mock_report.assert_called_once_with(mock_store.return_value)
+        mock_store.return_value.save_config.assert_not_called()
+        mock_orch.assert_not_called()
+
+    def test_server_health_without_the_share_is_503(self, mock_orch):
+        """server_health says so when this PC cannot read the share.
+
+        Input: GET /handsfree/server_health with the store not patched (the
+        BaseTestCase guard makes the shared folder unreachable).
+        Expected: 503 {ok: False, error}: the page then shows "status unknown"
+        instead of a verdict it cannot know.
+        """
+        # Act
+        resp = self.client.get("/handsfree/server_health")
+
+        # Assert
+        self.assertEqual(resp.status_code, 503)
+        self.assertFalse(resp.get_json()["ok"])
+        self.assertIn("unit tests never open", resp.get_json()["error"])
 
     def test_approve_passes_edited_plain(self, mock_orch):
         """approve forwards the edited draft text.

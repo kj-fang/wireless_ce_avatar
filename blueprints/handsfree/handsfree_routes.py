@@ -196,6 +196,15 @@ def status():
     return jsonify(orchestrator.get_run_state())
 
 
+@handsfree_bp.route("/server_health")
+def server_health():
+    """Is the Beacon server working? The verdict every PC shows at the top
+    of the page (services.handsfree.server_health): read from the share, so
+    it answers on a reviewer's PC without logging in to the server."""
+    from services.handsfree import server_health as health
+    return jsonify(health.report(_store()))
+
+
 # ---------- automatic analysis ----------
 # The round settings and the schedule live in the shared config, so every
 # PC sees them; only the SERVER role (app.py --handsfree-role server) may

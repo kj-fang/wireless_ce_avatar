@@ -64,6 +64,19 @@ On the page
     and Post backend under "My settings".
   - /handsfree/?view=client shows the page as a client PC sees it.
 
+Is the server working?
+  No need to log in to the server. The Beacon page on ANY PC shows it at
+  the top: green "Server <host> OK: last round 08:19 (0 case(s) run),
+  next 12:19", or red when the server was not seen for five minutes or a
+  round has been running for hours ("looks stuck"). Click it for the
+  facts. From a source checkout the same sentence:
+      python -m services.handsfree.cli --status      (exit 0 = OK)
+  The server writes server_status.json on the share for this (a beat
+  every minute, each round's start and end). Task Manager and Task
+  Scheduler cannot tell: a round that hangs keeps its process and its
+  task "running", and a task that starts the app shows "instance already
+  running" every hour while everything is fine.
+
 Moving the server to another machine
   The registration does not move by itself. On the new machine, from a
   source checkout, run once:

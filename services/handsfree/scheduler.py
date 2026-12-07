@@ -59,6 +59,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -678,22 +679,31 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
                 datetime.now().astimezone()).isoformat(timespec="seconds")
         store.save_config(updates)
         return {"ok": False, "error": target["error"]}
+    from . import server_health
+    # The round reports itself on the share (server_health): every PC then
+    # sees when the server's last round ran, and a round that never ends
+    # shows as stuck instead of as a process that is "running".
+    recorder = (server_health.round_run(store, trigger) if can_schedule_here(cfg)
+                else nullcontext({}))
     _running.set()
     try:
-        res = run_auto_scan(store, target["owner"],
-                            int(cfg.get("auto_check_max_cases") or 10),
-                            trigger=trigger, list_views=target["list_views"],
-                            owners=target["owners"], on_start=on_start)
-        # The Outlook folder is an ADDITIONAL source of the same round.
-        if res.get("ok") and cfg.get("email_watch_enabled"):
-            res["email"] = run_email_scan(store, trigger=trigger, **email_settings(cfg))
-        # Like the CLI after its owners round: retention housekeeping, but
-        # only for the schedule's own rounds (Run now leaves the queue alone).
-        if res.get("ok") and trigger == "scheduled":
-            res["cleanup"] = _cleanup_after_round(store)
+        with recorder as outcome:
+            res = run_auto_scan(store, target["owner"],
+                                int(cfg.get("auto_check_max_cases") or 10),
+                                trigger=trigger, list_views=target["list_views"],
+                                owners=target["owners"], on_start=on_start)
+            busy = not res.get("ok") and "already in progress" in str(res.get("error", ""))
+            # Another run held the lock: no round ran, so none is recorded.
+            outcome.update(result=_round_result(res), count=not busy)
+            # The Outlook folder is an ADDITIONAL source of the same round.
+            if res.get("ok") and cfg.get("email_watch_enabled"):
+                res["email"] = run_email_scan(store, trigger=trigger, **email_settings(cfg))
+            # Like the CLI after its owners round: retention housekeeping, but
+            # only for the schedule's own rounds (Run now leaves the queue alone).
+            if res.get("ok") and trigger == "scheduled":
+                res["cleanup"] = _cleanup_after_round(store)
     finally:
         _running.clear()
-    busy = not res.get("ok") and "already in progress" in str(res.get("error", ""))
     if cfg.get("auto_check_enabled") and not busy:
         # (when another run held the lock the due time stays, so the next
         # tick retries instead of skipping a whole cadence)
@@ -701,6 +711,16 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
             cfg.get("auto_check_mode") or "nightly",
             datetime.now().astimezone()).isoformat(timespec="seconds")})
     return res
+
+
+def _round_result(res: dict) -> str:
+    """One round's outcome in the words of auto_last_result, for the server's
+    status record: "<n> case(s) run[, <m> failed]" or "failed: <why>"."""
+    if not res.get("ok"):
+        return f"failed: {res.get('error') or 'unknown error'}"
+    cases = res.get("cases") or []
+    errors = sum(1 for c in cases if c.get("mode") == "error")
+    return f"{len(cases)} case(s) run" + (f", {errors} failed" if errors else "")
 
 
 def _cleanup_after_round(store) -> dict:
@@ -729,7 +749,7 @@ def run_requests() -> int:
     pending for the next tick."""
     if not can_schedule_here():
         return 0
-    from . import orchestrator
+    from . import orchestrator, server_health
     store = _store()
     ran = 0
     for req in store.pending_requests():
@@ -745,10 +765,13 @@ def run_requests() -> int:
             store.finish_request(case_nbr, ok=False, error=str(res.get("error") or "could not start"))
             continue
         deadline = time.time() + _REQUEST_RUN_TIMEOUT_S
-        state = orchestrator.get_run_state()
-        while state.get("status") == "running" and time.time() < deadline:
-            time.sleep(1)
+        # This thread serves nothing else until the case is done: say so on
+        # the share, or the missing beat would read as a server that is down.
+        with server_health.busy(store, f"request {case_nbr}"):
             state = orchestrator.get_run_state()
+            while state.get("status") == "running" and time.time() < deadline:
+                time.sleep(1)
+                state = orchestrator.get_run_state()
         details = (state.get("case_details") or {}).get(case_nbr) or {}
         draft_id = str(details.get("draft_id") or "")
         ok = state.get("status") == "done"
@@ -819,6 +842,16 @@ def _tick(now: Optional[datetime] = None) -> bool:
     return True
 
 
+def _beat() -> None:
+    """Tell the share that this server's scheduler thread is alive (at most
+    one small write a minute, server_health.seen). Only the server beats: a
+    client, a server that stepped down or one whose role was taken over
+    leaves the record to the machine that holds the role."""
+    if can_schedule_here():
+        from . import server_health
+        server_health.seen(_store())
+
+
 def _loop() -> None:
     while True:
         try:
@@ -826,6 +859,7 @@ def _loop() -> None:
             if not getattr(app_config, "avatarfiles_dir", None):
                 time.sleep(_TICK_S)      # app still booting (set_up not run yet)
                 continue
+            _beat()
             _tick()
         except Exception:
             print(f"[handsfree.scheduler] tick failed:\n{traceback.format_exc()}")

@@ -6830,6 +6830,255 @@ def smoke_client_view(tmp: Path) -> None:
             os.environ["INTELAVATAR_HANDSFREE_ROLE"] = saved_env
 
 
+def smoke_server_health(tmp: Path) -> None:
+    print("[S34] Is the Beacon server working? One status record on the share, one verdict for every PC")
+    import contextlib
+    import io
+    import json
+    import os
+    import socket
+    from datetime import datetime, timedelta
+    from configs.global_configs import app_config
+    from flask import Flask
+    from blueprints.handsfree import handsfree_routes as routes
+    from . import cli as cli_mod
+    from . import orchestrator as orch
+    from . import scheduler as sch
+    from . import server_health as health
+    from .queue import HandsfreeStore
+
+    here = socket.gethostname()
+    now = datetime(2026, 12, 7, 10, 45).astimezone()
+
+    def at(**ago) -> str:
+        return (now - timedelta(**ago)).isoformat(timespec="seconds")
+
+    def verdict(cfg, rec):
+        v = health.assess(cfg, rec, now)
+        return v["level"], v["label"]
+
+    on = {"server_host": "Prod-Box", "auto_check_enabled": True, "auto_check_host": "prod-box",
+          "auto_check_mode": "4h", "auto_next_run_at": at(hours=-1, minutes=-34)}
+    beat = {"host": "PROD-BOX", "pid": 4242, "runner": "app", "seen_at": at(seconds=20),
+            "busy": "", "busy_since": "", "round_started_at": at(hours=2, minutes=33),
+            "round_finished_at": at(hours=2, minutes=26), "round_result": "0 case(s) run",
+            "round_trigger": "scheduled"}
+
+    # --- a) the verdict, from the two files alone -----------------------------
+    ok = verdict(on, beat)
+    nobody = verdict({}, beat)
+    no_record = verdict(on, {})
+    no_record_late = verdict({**on, "auto_next_run_at": at(hours=3)}, {})
+    foreign = verdict(on, {**beat, "host": "old-box"})
+    check("S34.a verdict: a server seen a moment ago whose round ran and whose next one is ahead is OK, "
+          "with the last and the next round in the sentence; nobody registered, no record yet (older "
+          "version) and a record written by another machine need a look; no record and a round that is "
+          "hours overdue is DOWN",
+          ok == ("ok", "Server Prod-Box OK: last round 08:19 (0 case(s) run), next 12:19")
+          and nobody[0] == "warn" and "No Beacon server" in nobody[1]
+          and no_record[0] == "warn" and "no status record" in no_record[1]
+          and no_record_late[0] == "down" and "has not run" in no_record_late[1]
+          and foreign == no_record,
+          f"ok={ok} nobody={nobody} no_record={no_record} late={no_record_late} foreign={foreign}")
+
+    gone = verdict(on, {**beat, "seen_at": at(days=2, hours=20)})
+    round_now = verdict(on, {**beat, "seen_at": at(minutes=12), "busy": "round", "busy_since": at(minutes=12)})
+    round_stuck = verdict(on, {**beat, "seen_at": at(hours=68), "busy": "round", "busy_since": at(hours=68)})
+    req_now = verdict(on, {**beat, "seen_at": at(minutes=20), "busy": "request 01012345",
+                           "busy_since": at(minutes=20)})
+    req_stuck = verdict(on, {**beat, "seen_at": at(minutes=80), "busy": "request 01012345",
+                             "busy_since": at(minutes=80)})
+    check("S34.b verdict: a process that is alive is not a server that works - an idle server not seen "
+          "for days is DOWN, a round running for 12 minutes is OK (no beat is expected while it runs), "
+          "the same round after 68 hours is STUCK; a case request likewise (20 minutes OK, 80 stuck)",
+          gone[0] == "down" and "not running" in gone[1] and "2.8 d ago" in gone[1]
+          and round_now == ("ok", "Server Prod-Box OK: running a round since 10:33")
+          and round_stuck[0] == "down" and "looks stuck" in round_stuck[1] and "2.8 d" in round_stuck[1]
+          and req_now[0] == "ok" and "request 01012345" in req_now[1]
+          and req_stuck[0] == "down" and "looks stuck" in req_stuck[1],
+          f"gone={gone} round_now={round_now} round_stuck={round_stuck} req_now={req_now} "
+          f"req_stuck={req_stuck}")
+
+    off = verdict({**on, "auto_check_enabled": False}, beat)
+    elsewhere = verdict({**on, "auto_check_host": "old-box"}, beat)
+    late = verdict({**on, "auto_next_run_at": at(minutes=40)}, beat)
+    just_due = verdict({**on, "auto_next_run_at": at(minutes=3)}, beat)
+    failed = verdict(on, {**beat, "round_result": "failed: RuntimeError: IPS sign-in expired"})
+    cli_ok = verdict({"server_host": "Prod-Box"}, {**beat, "runner": "cli", "seen_at": at(hours=2, minutes=26),
+                                                  "round_result": "9 owner(s) checked"})
+    cli_old = verdict({"server_host": "Prod-Box"}, {**beat, "runner": "cli", "seen_at": at(hours=30),
+                                                   "round_finished_at": at(hours=30)})
+    check("S34.c verdict: up but needing a look - the schedule is OFF, it is ON for another machine, the "
+          "due round is 40 minutes late (3 minutes is not), the last round failed; a server that runs "
+          "CLI rounds has no beat between them and is OK until a day passes without a round",
+          off[0] == "warn" and "automatic analysis is OFF" in off[1]
+          and elsewhere[0] == "warn" and "old-box" in elsewhere[1]
+          and late[0] == "warn" and "has not started" in late[1] and "40 min late" in late[1]
+          and just_due[0] == "ok"
+          and failed[0] == "warn" and "IPS sign-in expired" in failed[1]
+          and cli_ok[0] == "ok" and "9 owner(s) checked" in cli_ok[1] and "CLI rounds" in cli_ok[1]
+          and cli_old[0] == "down" and "no CLI round" in cli_old[1],
+          f"off={off} elsewhere={elsewhere} late={late} just_due={just_due} failed={failed} "
+          f"cli_ok={cli_ok} cli_old={cli_old}")
+
+    # --- b) the record: who writes what ---------------------------------------
+    store = HandsfreeStore(tmp / "handsfree_s34")
+    file = store.root / health.FILE_NAME
+    health._last_beat = 0.0
+    health.seen(store)
+    first = health.read(store)
+    stamp = file.stat().st_mtime_ns
+    health.seen(store)                       # inside the same minute: no second write
+    throttled = file.stat().st_mtime_ns == stamp
+    with health.busy(store, "request 01000034"):
+        during = health.read(store)
+    after_busy = health.read(store)
+    with health.round_run(store, "scheduled") as outcome:
+        in_round = health.read(store)
+        outcome["result"] = "2 case(s) run"
+    done = health.read(store)
+    try:
+        with health.round_run(store, "manual"):
+            raise RuntimeError("share went away")
+    except RuntimeError:
+        crashed = health.read(store)
+    with health.round_run(store, "manual") as outcome:
+        outcome.update(result="failed: a run is already in progress", count=False)
+    not_counted = health.read(store)
+    file.write_text(json.dumps({**done, "host": "old-box", "round_result": "theirs"}), encoding="utf-8")
+    health._last_beat = 0.0
+    health.seen(store)
+    moved = health.read(store)
+    file.write_text("{not json", encoding="utf-8")
+    unreadable = health.read(store)
+    no_root = health.read(object())
+    health._write(object(), {"busy": "x"}, "app")     # a store without a folder: nothing, no error
+    check("S34.d record: the beat writes host, pid and seen_at, at most once a minute; busy() marks a "
+          "request and clears it; a round records its start, end, result and trigger and clears busy - "
+          "also when it raises (failed: ...); a round that never ran (another run held the lock) "
+          "leaves the last round's record alone; a record left by another machine is not continued; "
+          "an unreadable record reads as none",
+          first.get("host") == here and first.get("pid") == os.getpid() and bool(first.get("seen_at"))
+          and first.get("runner") == "app" and throttled
+          and during.get("busy") == "request 01000034" and bool(during.get("busy_since"))
+          and after_busy.get("busy") == ""
+          and in_round.get("busy") == "round"
+          and done.get("busy") == "" and done.get("round_result") == "2 case(s) run"
+          and done.get("round_trigger") == "scheduled"
+          and bool(done.get("round_started_at")) and bool(done.get("round_finished_at"))
+          and crashed.get("round_result") == "failed: RuntimeError: share went away"
+          and crashed.get("busy") == "" and crashed.get("round_trigger") == "manual"
+          and not_counted.get("round_result") == crashed.get("round_result")
+          and moved.get("host") == here and "round_result" not in moved
+          and unreadable == {} and no_root == {},
+          f"first={first} throttled={throttled} during={during.get('busy')!r} done={done} "
+          f"crashed={crashed.get('round_result')!r} not_counted={not_counted.get('round_result')!r} "
+          f"moved={moved} unreadable={unreadable}")
+
+    # --- c) the scheduler and the CLI report themselves; the route and --status read it
+    saved_cfg = (getattr(app_config, "handsfree_role", "client"),
+                 getattr(app_config, "handsfree_started_as", ""))
+    saved_env = os.environ.pop("INTELAVATAR_HANDSFREE_ROLE", None)
+    saved_stores = (sch._store, orch._store, cli_mod._store, routes._store)
+    saved_scan, saved_once, saved_cleanup = orch.run_auto_scan, cli_mod._run_once, cli_mod._cleanup
+    try:
+        ss = HandsfreeStore(tmp / "handsfree_s34c")
+        sch._store = orch._store = cli_mod._store = routes._store = lambda: ss
+        sfile = ss.root / health.FILE_NAME
+        ss.save_config({"server_host": here, "owner_name": "Ann", "auto_source": "owner",
+                        "auto_check_enabled": False})
+        seen_inside: list = []
+
+        def fake_scan(store_, owner, max_cases, **kw):
+            seen_inside.append(health.read(ss).get("busy"))
+            return {"ok": True, "cases": [{"case_nbr": "01000001", "mode": "full"},
+                                          {"case_nbr": "01000002", "mode": "error"}]}
+        orch.run_auto_scan = fake_scan
+
+        app_config.handsfree_role, app_config.handsfree_started_as = "client", ""
+        health._last_beat = 0.0
+        sch._beat()
+        sch.run_once(trigger="manual")
+        client_wrote = sfile.exists()
+
+        app_config.handsfree_role = "server"
+        sch._beat()
+        beat_rec = health.read(ss)
+        sch.run_once(trigger="manual")
+        ran = health.read(ss)
+        orch.run_auto_scan = lambda *a, **k: {"ok": False, "error": "a run is already in progress"}
+        sch.run_once(trigger="manual")
+        busy_skip = health.read(ss)
+        orch.run_auto_scan = lambda *a, **k: {"ok": False, "error": "IPS sign-in expired"}
+        sch.run_once(trigger="scheduled")
+        failed_round = health.read(ss)
+        check("S34.e scheduler: only the server beats and records - a client's tick and round write "
+              "nothing; the server's round is marked busy while it runs and recorded with its result "
+              "(cases run, how many failed); a round another run kept from starting is not recorded; "
+              "a failed round is recorded as failed",
+              not client_wrote and beat_rec.get("host") == here and seen_inside == [None, "round"]
+              and ran.get("round_result") == "2 case(s) run, 1 failed" and ran.get("busy") == ""
+              and ran.get("round_trigger") == "manual"
+              and busy_skip.get("round_result") == "2 case(s) run, 1 failed"
+              and failed_round.get("round_result") == "failed: IPS sign-in expired"
+              and failed_round.get("round_trigger") == "scheduled",
+              f"client_wrote={client_wrote} seen_inside={seen_inside} ran={ran} "
+              f"busy_skip={busy_skip.get('round_result')!r} failed={failed_round.get('round_result')!r}")
+
+        cli_mod._cleanup = lambda: None
+        cli_mod._run_once = lambda owner="", list_views=None: 0
+        rc_ok = cli_mod._run_owners(["Ann", "Bob"])
+        cli_good = health.read(ss)
+        cli_mod._run_once = lambda owner="", list_views=None: 1 if owner == "Bob" else 0
+        rc_bad = cli_mod._run_owners(["Ann", "Bob"])
+        cli_bad = health.read(ss)
+        check("S34.f CLI: an owners round of services.handsfree.cli records itself as a CLI round, with "
+              "the owners that failed when some did",
+              rc_ok == 0 and cli_good.get("runner") == "cli" and cli_good.get("round_trigger") == "cli"
+              and cli_good.get("round_result") == "2 owner(s) checked"
+              and rc_bad == 1 and cli_bad.get("round_result") == "failed: owner check(s) of Bob",
+              f"rc={rc_ok},{rc_bad} good={cli_good} bad={cli_bad.get('round_result')!r}")
+
+        # the route (any PC) and cli --status say the same sentence
+        app = Flask("handsfree_smoke_s34")
+        app.register_blueprint(routes.handsfree_bp)
+        client = app.test_client()
+        cli_mod._run_once = lambda owner="", list_views=None: 0
+        cli_mod._run_owners(["Ann"])
+        ss.request_case("01000077", requested_by="Ann")
+        app_config.handsfree_role = "client"
+        r = client.get("/handsfree/server_health")
+        body = r.get_json()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_status = cli_mod.main(["--status"])
+        printed = out.getvalue()
+        sfile.unlink()
+        ss.save_config({"auto_check_enabled": True, "auto_check_host": here,
+                        "auto_next_run_at": (datetime.now().astimezone()
+                                             - timedelta(hours=5)).isoformat(timespec="seconds")})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_down = cli_mod.main(["--status"])
+        check("S34.g route and CLI: GET /handsfree/server_health answers on a client with the verdict, "
+              "the facts and the case requests waiting; `cli --status` prints the same sentence and "
+              "exits 0 when the server is OK, 1 when it is not (no record and a round five hours "
+              "overdue: DOWN)",
+              r.status_code == 200 and body["level"] == "ok" and body["server_host"] == here
+              and body["requests_waiting"] == 1 and any("requests waiting: 1" in ln for ln in body["lines"])
+              and rc_status == 0 and f"[OK] {body['label']}" in printed
+              and rc_down == 1 and "[DOWN]" in out.getvalue() and "has not run" in out.getvalue(),
+              f"status={r.status_code} body={body} rc={rc_status},{rc_down} printed={printed!r} "
+              f"down={out.getvalue()!r}")
+    finally:
+        sch._store, orch._store, cli_mod._store, routes._store = saved_stores
+        orch.run_auto_scan, cli_mod._run_once, cli_mod._cleanup = saved_scan, saved_once, saved_cleanup
+        app_config.handsfree_role, app_config.handsfree_started_as = saved_cfg
+        if saved_env is not None:
+            os.environ["INTELAVATAR_HANDSFREE_ROLE"] = saved_env
+        health._last_beat = 0.0
+
+
 def run_smoke() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="handsfree_smoke_"))
     # Usage tracking (services.gather_service) writes every Beacon post to a
@@ -6873,6 +7122,7 @@ def run_smoke() -> int:
         smoke_session_renewal_identity(tmp)
         smoke_post_tracking(tmp)
         smoke_client_view(tmp)
+        smoke_server_health(tmp)
     finally:
         _settle_gather_writes()
         shutil.rmtree(tmp, ignore_errors=True)

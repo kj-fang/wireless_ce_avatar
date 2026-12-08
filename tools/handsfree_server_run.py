@@ -11,6 +11,10 @@ One scheduled Handsfree round on the server (run it from Task Scheduler).
    with nobody typing. If that fails too, a person must fix the sign-in.
 3. One scan of the owners' new cases / new customer comments (--once).
 
+A run that fails before its round starts (2 sign-in, 3 owners file) is also
+recorded in the server's status record on the share (cli --report-failure),
+so the other PCs do not go on reading the last round that worked as "OK".
+
 Each run writes <avatarfiles_dir>/logs/handsfree_server/<timestamp>.log and
 overwrites last_status.txt there (a skipped run, exit 4, writes
 last_skipped.txt instead: it ran no round and must not count as CLI
@@ -81,6 +85,19 @@ _NOT_THE_SERVER = (5, "SKIPPED - another machine is the registered Beacon server
                       "--claim-server' to make this machine the server")
 
 
+def _shared_failure(code: int, status: str) -> str:
+    """What the other PCs are told about a run that failed before its round
+    started, "" for a run with nothing to tell: one that ran its round (the
+    round records itself), and one that stepped aside on purpose (exit 4, 5).
+    The server's log is not theirs to read, so the text says what to do."""
+    if code == 2:
+        return ("Salesforce/esft sign-in did not complete on the server "
+                "(a person must run --sso-login there)")
+    if code == 3:
+        return status
+    return ""
+
+
 def _round(owners_file: Path, log) -> tuple[int, str]:
     # Ask FIRST, before any Chrome starts: the sign-in check below opens the
     # saved SSO Chrome profile, which the in-app scheduler of the Beacon page
@@ -122,6 +139,11 @@ def main(argv: list[str] | None = None) -> int:
             code, status = 3, f"owners file not found: {owners_file}"
         else:
             code, status = _round(owners_file, log)
+        shared = _shared_failure(code, status)
+        if shared:
+            # (it checks the role itself: nothing is written on a machine
+            # that is not the server, or whose rounds the Beacon page runs)
+            _cli(log, "--report-failure", shared)
         _note(log, f"finished: {status}")
 
     _record(log_dir, started, code, status, log_path)

@@ -128,6 +128,32 @@ class TestExcerptCountsDoNotDependOnLineOrder(unittest.TestCase):
         # In D3 from 10:00 to 10:06, in D0 for the last 4 of the 10 minutes.
         self.assertEqual((stats["d0_seconds_in_excerpt"], stats["d0_share_pct"]), (240.0, 40.0))
 
+    def test_without_a_d0_transition_the_time_in_d0_is_unknown(self):
+        """Wake messages between a D0 Exit and its Entry that the excerpt
+        does not reach: nothing in it says D0."""
+        stats = self._stats(["12/07/2026-10:01:00.000 Wakeup due to: RX_PACKET",
+                             "12/07/2026-10:03:00.000 Wakeup due to: RX_PACKET",
+                             "12/07/2026-10:05:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]"])
+        self.assertEqual(stats["span_s"], 240.0)
+        self.assertEqual((stats["d0_exits"], stats["d0_entries"]), (0, 0))
+        self.assertIsNone(stats["d0_seconds_in_excerpt"])
+        self.assertIsNone(stats["d0_share_pct"])
+        text = driver_log_stats.to_text(stats)
+        self.assertIn("Time in D0 inside the excerpt: unknown", text)
+        self.assertNotIn("100", text)
+        self.assertNotIn("None", text)
+
+    def test_one_transition_is_enough_to_know_the_state_on_both_sides(self):
+        woke = self._stats(["12/07/2026-10:00:00.000 Wakeup due to: RX_PACKET",
+                            "12/07/2026-10:06:00.000 OS issued D0 Entry",
+                            "12/07/2026-10:10:00.000 Wakeup due to: RX_PACKET"])
+        slept = self._stats(["12/07/2026-10:00:00.000 Wakeup due to: RX_PACKET",
+                             "12/07/2026-10:06:00.000 OS issued D0 Exit",
+                             "12/07/2026-10:10:00.000 Wakeup due to: RX_PACKET"])
+        self.assertEqual((woke["d0_seconds_in_excerpt"], woke["d0_share_pct"]), (240.0, 40.0))
+        self.assertEqual((slept["d0_seconds_in_excerpt"], slept["d0_share_pct"]), (360.0, 60.0))
+        self.assertIn("Time in D0 inside the excerpt: 240.0 s (40.0%).", driver_log_stats.to_text(woke))
+
     def test_the_counts_are_the_same_whatever_order_the_captures_were_written_in(self):
         self.assertEqual(self._stats(self.FIRST + self.SECOND), self._stats(self.SECOND + self.FIRST))
 

@@ -127,18 +127,24 @@ def compute(path: str) -> dict:
             d3.append((t - open_exit).total_seconds())
             open_exit = None
     span = (last - first).total_seconds()
-    # Time in D0 inside the excerpt: the device starts in D0 unless its first
-    # transition is a D0 Entry, and is in D3 between an Exit and the next Entry.
-    in_d0 = not events or events[0][1] == "exit"
-    d0_seconds, mark = 0.0, first
-    for t, kind in events:
-        if kind == "exit" and in_d0:
-            d0_seconds += (t - mark).total_seconds()
-            in_d0 = False
-        elif kind == "entry" and not in_d0:
-            mark, in_d0 = t, True
-    if in_d0:
-        d0_seconds += (last - mark).total_seconds()
+    # Time in D0 inside the excerpt. The first transition says which state the
+    # excerpt starts in (D0 before a D0 Exit, D3 before a D0 Entry); the device
+    # is in D3 between an Exit and the next Entry. An excerpt without any
+    # transition does not say: it can lie wholly between an Exit and its Entry
+    # (the driver logs wake messages there too), so the time in D0 is unknown
+    # (None) - not "all of it".
+    d0_seconds: Optional[float] = None
+    if events:
+        in_d0 = events[0][1] == "exit"
+        d0_seconds, mark = 0.0, first
+        for t, kind in events:
+            if kind == "exit" and in_d0:
+                d0_seconds += (t - mark).total_seconds()
+                in_d0 = False
+            elif kind == "entry" and not in_d0:
+                mark, in_d0 = t, True
+        if in_d0:
+            d0_seconds += (last - mark).total_seconds()
 
     ranked = sorted(commands.items(), key=lambda kv: -len(kv[1]))
     top = []
@@ -156,8 +162,8 @@ def compute(path: str) -> dict:
         "span_s": round(span, 1),
         "d0_exits": len(exits), "d0_entries": len(entries),
         "d3_stays": len(d3), "d3_seconds": _spread(d3), "d3_total_s": round(sum(d3), 1),
-        "d0_seconds_in_excerpt": round(d0_seconds, 1),
-        "d0_share_pct": round(100 * d0_seconds / span, 1) if span > 0 else None,
+        "d0_seconds_in_excerpt": round(d0_seconds, 1) if d0_seconds is not None else None,
+        "d0_share_pct": round(100 * d0_seconds / span, 1) if d0_seconds is not None and span > 0 else None,
         "suspend_flow_s": _spread(flows["SUSPEND"]), "resume_flow_s": _spread(flows["RESUME"]),
         "wake_reasons": dict(sorted(wakes.items(), key=lambda kv: -kv[1])),
         "os_commands_total": sum(len(v) for v in commands.values()),
@@ -179,8 +185,11 @@ def to_text(stats: dict) -> str:
         f"Excerpt {stats['from']} → {stats['to'][11:]} ({stats['span_s']} s).",
         f"D0 Exit (suspend) {stats['d0_exits']}, D0 Entry (resume) {stats['d0_entries']}; "
         f"paired D3 stays {stats['d3_stays']}: {spread(stats['d3_seconds'])}, total {stats['d3_total_s']} s.",
-        f"Time in D0 inside the excerpt: {stats['d0_seconds_in_excerpt']} s"
-        + (f" ({stats['d0_share_pct']}%)." if stats['d0_share_pct'] is not None else "."),
+        ("Time in D0 inside the excerpt: unknown - the excerpt has no D0 Exit / D0 Entry, so it "
+         "does not show whether the device was in D0 or in D3 (do not read it as time in D0)."
+         if stats["d0_seconds_in_excerpt"] is None else
+         f"Time in D0 inside the excerpt: {stats['d0_seconds_in_excerpt']} s"
+         + (f" ({stats['d0_share_pct']}%)." if stats['d0_share_pct'] is not None else ".")),
         f"Driver suspend flow: {spread(stats['suspend_flow_s'])}; resume flow: {spread(stats['resume_flow_s'])}.",
         "Wake reasons: " + (", ".join(f"{k} ×{v}" for k, v in stats["wake_reasons"].items()) or "none logged") + ".",
         f"OS commands received: {stats['os_commands_total']} ({stats['os_commands_distinct']} kinds). Most frequent:",

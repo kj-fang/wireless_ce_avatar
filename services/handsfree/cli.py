@@ -8,6 +8,8 @@ Examples:
     python -m services.handsfree.cli --sso-check
     python -m services.handsfree.cli --sso-refresh
     python -m services.handsfree.cli --status        (any PC: is the server working?)
+    python -m services.handsfree.cli --report-failure "sign-in failed"
+                                                     (the scheduled wrapper: a round that could not start)
 
 This starts the application services needed by the analysis pipeline, but it
 never starts Flask, Socket.IO, a browser, or the Handsfree UI. Each owner's
@@ -91,6 +93,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--claim-server",
         action="store_true",
         help="Make THIS machine the one Beacon server (shared setting server_host), taking the role over from the machine that holds it; an in-app schedule that is ON on that machine is switched off. Stop Beacon on the old server first.",
+    )
+    targets.add_argument(
+        "--report-failure",
+        metavar="REASON",
+        help="Record in the server's shared status record that a scheduled round could not start (its sign-in check failed, its owners file is gone), so every PC sees it instead of the round before it. Only on the registered Beacon server, and not while the Beacon page schedules the rounds there (exit 5 / 3, nothing written).",
     )
     targets.add_argument(
         "--status",
@@ -205,6 +212,57 @@ def _status() -> int:
     for line in rep["lines"]:
         print(f"    {line}")
     return 0 if rep["level"] == "ok" else 1
+
+
+def _round_not_started(store, reason: str) -> bool:
+    """Record a CLI round that could not start as the server's last round
+    ("failed: <reason>"). The caller has checked that the rounds here are this
+    CLI's. No activity is touched: the round never ran. True when the record
+    holds it."""
+    from . import server_health
+    result = "failed: " + " ".join(str(reason or "the round did not start").split())[:300]
+    try:
+        server_health.round_finished(store, "cli", result, runner="cli")
+        return server_health.read(store).get("round_result") == result
+    except Exception as e:
+        print(f"[handsfree-cli] failed round not recorded: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+
+
+def _report_failure(reason: str) -> int:
+    """--report-failure: a scheduled round that failed before it started (the
+    wrapper's sign-in check, an owners file that is gone) is recorded as the
+    server's last round. Without it only the server's own last_status.txt
+    knows, and every other PC keeps reading the last round that worked as
+    "Server OK" - for up to a day, while no round can run.
+
+    Reads and writes the share only. Nothing is written for a round that
+    stepped aside on purpose: on a machine that is not the registered server
+    (exit 5), or while the Beacon page schedules the rounds here (exit 3)."""
+    import socket
+    from .queue import HandsfreeShareUnavailable
+    from .scheduler import auto_scan_refusal, pinned_server, scheduled_in_app_here
+    try:
+        store = _store()
+        cfg = store.load_config()
+    except (HandsfreeShareUnavailable, OSError) as e:
+        print(f"[handsfree-cli] failed round not recorded: {e}", file=sys.stderr)
+        return 1
+    refusal = auto_scan_refusal(cfg)
+    if not refusal and pinned_server(cfg) != socket.gethostname().casefold():
+        refusal = "this machine is not the registered Beacon server"
+    if refusal:
+        print(f"[handsfree-cli] failed round not recorded: {refusal}", file=sys.stderr)
+        return EXIT_NOT_THE_SERVER
+    in_app = scheduled_in_app_here(cfg)
+    if in_app:
+        print(f"[handsfree-cli] failed round not recorded: {in_app}", file=sys.stderr)
+        return EXIT_SCHEDULED_IN_APP
+    if not _round_not_started(store, reason):
+        return 1
+    print("[handsfree-cli] recorded in the server's status for every PC: the round did not start "
+          f"({' '.join(str(reason).split())[:300]})")
+    return 0
 
 
 def _claim_server() -> int:
@@ -453,6 +511,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _claim_server()
     if args.status:
         return _status()
+    if args.report_failure is not None:
+        return _report_failure(args.report_failure)
     if args.interval <= 0:
         print("[handsfree-cli] --interval must be greater than zero", file=sys.stderr)
         return 2
@@ -478,6 +538,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                   else _load_owners(args))
     except ValueError as e:
         print(f"[handsfree-cli] {e}", file=sys.stderr)
+        if args.owners_file is not None:
+            # An owners file that is gone or empty: the scheduled round did
+            # not start, and the other PCs should not read the last one as OK.
+            _report_failure(str(e))
         return 2
 
     # The shared folder first (only the config is read here): a round that
@@ -509,7 +573,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             return EXIT_SCHEDULED_IN_APP
 
     print("[handsfree-cli] initializing analysis services (no web UI)")
-    _initialize_services()
+    try:
+        _initialize_services()
+    except Exception as e:
+        if args.case_number is None:      # (the role and the schedule were checked above)
+            _round_not_started(store, f"analysis services did not start: {type(e).__name__}: {e}")
+        raise
     updates = {}
     if args.owner is not None:
         updates["owner_name"] = owners[0]

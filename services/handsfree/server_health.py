@@ -44,8 +44,15 @@ ROUND_STUCK_S = 3 * 3600          # no round takes longer
 REQUEST_STUCK_S = 75 * 60         # scheduler._REQUEST_RUN_TIMEOUT_S is one hour
 CLI_ROUND_MAX_AGE_S = 24 * 3600   # a CLI server that ran no round for a day
 
+# Every client page reads the record once a minute, and Windows refuses to
+# replace a file while a reader has it open. On a slow link one read lasts
+# longer than the usual five tries (seen on the server, 2026-12-08: two
+# refused writes in ten minutes), so this file gets more patience.
+WRITE_RETRIES = 15                # x queue._SHARE_RETRY_DELAY_S (0.2 s): about 3 s
+
 _lock = threading.Lock()
 _last_beat = 0.0                  # time.monotonic() of this process's last write
+_owed: dict = {}                  # str(path) -> the changes a refused write still owes
 
 
 # --------------------------------------------------------------------------
@@ -77,31 +84,57 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _base(path: Path) -> dict:
+    """The record a write continues. No file, or one that is not JSON: {}.
+    A file that is there but cannot be read raises OSError: continuing from
+    {} would write the last round out of the record."""
+    last: Optional[Exception] = None
+    for _attempt in range(3):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, ValueError):
+            return {}
+        except OSError as e:
+            last = e
+            time.sleep(0.2)
+    raise OSError(f"{path.name} unreadable: {last}")
+
+
 def _write(store, changes: dict, runner: str) -> None:
     """Merge `changes` into the record. Never raises: a share that is away
-    for a moment must not fail the round that reports itself."""
+    for a moment must not fail the round that reports itself. A write that
+    does not get through still owes its changes: the next write carries them
+    (a lost "no longer busy" would show the server at work, then stuck)."""
     global _last_beat
     path = _path(store)
     if path is None:
         return
+    key = str(path)
     try:
         from .queue import _atomic_write
         with _lock:
+            _owed[key] = {**_owed.get(key, {}), **changes}
             host = socket.gethostname()
-            record = read(store)
+            record = _base(path)
             if str(record.get("host") or "").casefold() != host.casefold():
                 record = {}       # the role moved: the old server's rounds are not ours
-            record.update(changes)
+            record.update(_owed[key])
             record.update(host=host, pid=os.getpid(), runner=runner, seen_at=_now_iso())
-            _atomic_write(path, json.dumps(record, indent=2))
+            _atomic_write(path, json.dumps(record, indent=2), retries=WRITE_RETRIES)
+            _owed.pop(key, None)
             _last_beat = time.monotonic()
     except Exception as e:
-        print(f"[handsfree.health] server status not written: {type(e).__name__}: {e}")
+        kept = ", ".join(sorted(_owed.get(key) or {}))
+        print(f"[handsfree.health] server status not written: {type(e).__name__}: {e}"
+              + (f" (kept for the next write: {kept})" if kept else ""))
 
 
 def seen(store, runner: str = "app") -> None:
-    """The scheduler thread's beat, at most one write a minute."""
-    if time.monotonic() - _last_beat >= BEAT_EVERY_S or not _last_beat:
+    """The scheduler thread's beat, at most one write a minute - sooner when
+    an earlier write was refused and its changes are still owed."""
+    owed = bool(_owed.get(str(_path(store) or "")))
+    if owed or not _last_beat or time.monotonic() - _last_beat >= BEAT_EVERY_S:
         _write(store, {}, runner)
 
 

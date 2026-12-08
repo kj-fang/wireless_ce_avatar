@@ -128,19 +128,21 @@ _SHARE_RETRIES = 5          # a reader on another PC holds the file open for ~1 
 _SHARE_RETRY_DELAY_S = 0.2
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _atomic_write(path: Path, text: str, *, retries: int = 0) -> None:
     # Unique temp name: two machines replacing the same file must not share a temp.
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(text, encoding="utf-8")
     # Windows refuses to replace a file another process has open (a client's
     # page reading it over SMB: WinError 5/32). Such a reader is gone within
     # a second, so retry briefly; the temp file never stays behind.
-    for attempt in range(_SHARE_RETRIES):
+    # `retries`: more patience for a file many PCs read all the time.
+    tries = retries or _SHARE_RETRIES
+    for attempt in range(tries):
         try:
             os.replace(tmp, path)
             return
         except PermissionError:
-            if attempt == _SHARE_RETRIES - 1:
+            if attempt == tries - 1:
                 tmp.unlink(missing_ok=True)
                 raise
             time.sleep(_SHARE_RETRY_DELAY_S)

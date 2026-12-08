@@ -7095,6 +7095,84 @@ def smoke_server_health(tmp: Path) -> None:
           f"crashed={crashed.get('round_result')!r} not_counted={not_counted.get('round_result')!r} "
           f"moved={moved} unreadable={unreadable}")
 
+    # --- b2) a write Windows refuses (a client PC is reading the record) is owed, not lost
+    import threading as _thr
+    import time as _time
+    windows = os.name == "nt"         # only Windows refuses to replace an open file
+    with health.round_run(store, "scheduled") as outcome:
+        outcome["result"] = "3 case(s) run"
+    reader = open(file, "r", encoding="utf-8")
+    _thr.Timer(1.5, reader.close).start()        # a slow reader: longer than the usual five tries
+    t0 = _time.monotonic()
+    try:
+        health._write(store, {"busy": "request 01000035", "busy_since": "2026-12-08T10:41:04+08:00"}, "app")
+    finally:
+        waited = _time.monotonic() - t0
+        if not reader.closed:
+            reader.close()
+    patient = health.read(store)
+
+    saved_retries = health.WRITE_RETRIES
+    health.WRITE_RETRIES = 2
+    reader = open(file, "r", encoding="utf-8")   # a reader that outlasts every try
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            health._write(store, {"busy": "", "busy_since": ""}, "app")      # "no longer busy"
+        on_disk = json.loads(reader.read())
+        owed = dict(health._owed.get(str(file)) or {})
+    finally:
+        reader.close()
+        health.WRITE_RETRIES = saved_retries
+    health.seen(store)               # inside the same minute, but a change is owed: written now
+    settled = health.read(store)
+    stamp = file.stat().st_mtime_ns
+    health.seen(store)               # nothing owed any more: the minute applies again
+    quiet_again = file.stat().st_mtime_ns == stamp
+
+    try:
+        health._base(store.root)     # there, but it cannot be read as a file
+        base_raises = False
+    except OSError:
+        base_raises = True
+    base_missing = health._base(store.root / "no_such_status.json")
+    after_lock = {"busy": "request 01000036", "round_result": "3 case(s) run"}
+    locked_on_disk = "3 case(s) run"
+    if windows:
+        import msvcrt
+        size = file.stat().st_size
+        holder = open(file, "r+b")
+        msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, size)     # the record cannot be read
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                health._write(store, {"busy": "request 01000036", "busy_since": "x"}, "app")
+        finally:
+            holder.seek(0)
+            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, size)
+            holder.close()
+        locked_on_disk = health.read(store).get("round_result")
+        health.seen(store)
+        after_lock = health.read(store)
+    health._write(store, {"busy": "", "busy_since": ""}, "app")
+    check("S34.d2 record: a reader that holds the record for 1.5 s only delays the write; a write "
+          "refused to the end leaves the old record whole, says what it kept, and the next beat "
+          "(not a minute later) writes it - 'no longer busy' is never lost; a record that cannot "
+          "be read is not continued from nothing (the last round stays); no temp file stays behind",
+          patient.get("busy") == "request 01000035" and (not windows or waited > 0.9)
+          and (not windows or (on_disk.get("busy") == "request 01000035"
+                               and owed == {"busy": "", "busy_since": ""}
+                               and "kept for the next write: busy, busy_since" in said.getvalue()))
+          and settled.get("busy") == "" and settled.get("round_result") == "3 case(s) run"
+          and not health._owed.get(str(file)) and quiet_again
+          and base_raises and base_missing == {}
+          and locked_on_disk == "3 case(s) run"
+          and after_lock.get("busy") == "request 01000036"
+          and after_lock.get("round_result") == "3 case(s) run"
+          and not list(store.root.glob(".server_status.json.*.tmp")),
+          f"waited={waited:.1f}s patient={patient.get('busy')!r} owed={owed} said={said.getvalue()!r} "
+          f"settled={settled.get('busy')!r}/{settled.get('round_result')!r} quiet={quiet_again} "
+          f"base_raises={base_raises} locked_on_disk={locked_on_disk!r} after_lock={after_lock}")
+
     # --- c) the scheduler and the CLI report themselves; the route and --status read it
     saved_cfg = (getattr(app_config, "handsfree_role", "client"),
                  getattr(app_config, "handsfree_started_as", ""))

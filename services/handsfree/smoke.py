@@ -6845,8 +6845,11 @@ def smoke_client_view(tmp: Path) -> None:
               and sch.role() == "client" and st_other["role"] == "client"
               and st_other["started_as"] == "server" and st_other["server_host"] == "Prod-Box"
               and st_other["can_schedule"] is False
-              and sch.role_mismatch("server", "client", "http://x", "server") == ""
-              and sch.role_mismatch("server", "client", "http://x", "client") != ""
+              and sch.role_mismatch("server", "client", "http://x", "server", "Prod-Box") == ""
+              and "registered Beacon server now" in sch.role_mismatch(
+                  "server", "client", "http://x", "server", here.upper())
+              and "could not be read" in sch.role_mismatch("server", "client", "http://x", "server")
+              and sch.role_mismatch("server", "client", "http://x", "client", "Prod-Box") != ""
               and sch.role_mismatch("server", "client", "http://x") != ""
               and sch.role_mismatch("server", "server", "http://x") == ""
               and settled == "settled" and len(tries) == 3 and naps == [7, 7],
@@ -7301,6 +7304,8 @@ def smoke_server_health(tmp: Path) -> None:
         seen_inside: list = []
 
         def fake_scan(store_, owner, max_cases, **kw):
+            if kw.get("on_start"):
+                kw["on_start"]()                  # as the real scan does once it holds the run lock
             seen_inside.append(health.read(ss).get("busy"))
             return {"ok": True, "cases": [{"case_nbr": "01000001", "mode": "full"},
                                           {"case_nbr": "01000002", "mode": "error"}]}
@@ -7335,6 +7340,65 @@ def smoke_server_health(tmp: Path) -> None:
               and failed_round.get("round_trigger") == "scheduled",
               f"client_wrote={client_wrote} seen_inside={seen_inside} ran={ran} "
               f"busy_skip={busy_skip.get('round_result')!r} failed={failed_round.get('round_result')!r}")
+
+        # A tick that comes due while another run is at work must leave that
+        # run's activity alone: no new start time, and not cleared when it gives up.
+        health._write(ss, {"busy": "round", "busy_since": "2026-12-08T09:00:00+08:00"}, "app")
+        orch.run_auto_scan = lambda *a, **k: {"ok": False, "error": "a run is already in progress"}
+        sch.run_once(trigger="scheduled")
+        overlapped = health.read(ss)
+        health._write(ss, {"busy": "", "busy_since": ""}, "app")
+        # The owners file is gone: the round cannot start, and the record says so.
+        ss.save_config({"auto_source": "owners_file", "auto_owners_file": str(tmp / "s34_no_such_owners.txt")})
+        gone = sch.run_once(trigger="scheduled")
+        no_source = health.read(ss)
+        ss.save_config({"auto_source": "owner", "auto_owners_file": ""})
+        # The Outlook folder is part of the round, and of its result.
+        ss.save_config({"email_watch_enabled": True})
+        orig_email = orch.run_email_scan
+        orch.run_auto_scan = lambda *a, **k: {"ok": True, "cases": [{"case_nbr": "01000001", "mode": "full"}]}
+        mail_results = []
+        for mail in ({"ok": False, "error": "Outlook is not running"},
+                     {"ok": True, "cases": [{"case_nbr": "01000003", "mode": "error"}]},
+                     {"ok": True, "cases": []},
+                     {"ok": False, "error": "a run is already in progress"}):
+            orch.run_email_scan = lambda *a, _mail=mail, **k: _mail
+            sch.run_once(trigger="manual")
+            mail_results.append(health.read(ss).get("round_result"))
+        orch.run_email_scan = orig_email
+        ss.save_config({"email_watch_enabled": False})
+        # A new process finds a round the one before it never finished.
+        sfile.write_text(json.dumps({**health.read(ss), "pid": 1, "busy": "round",
+                                     "busy_since": "2026-12-05T10:00:00+08:00"}), encoding="utf-8")
+        health._written.discard(str(sfile))
+        health._last_beat = 0.0
+        sch._beat()
+        restarted = health.read(ss)
+        health._write(ss, {"busy": "request 01000036", "busy_since": "2026-12-08T10:00:00+08:00"}, "app")
+        health._last_beat = 0.0
+        sch._beat()
+        still_mine = health.read(ss)
+        health._write(ss, {"busy": "", "busy_since": ""}, "app")
+        check("S34.e2 scheduler: a round that finds another run at work leaves its activity and start "
+              "time alone; a round that cannot start (owners file gone) is recorded as failed; the "
+              "Outlook part is in the round's result (failed, cases failed, nothing new, kept out by "
+              "another run) and a failure there needs a look; a restarted process drops the activity "
+              "of the one before it, keeps the last round, and never drops its own",
+              overlapped.get("busy") == "round" and overlapped.get("busy_since") == "2026-12-08T09:00:00+08:00"
+              and overlapped.get("round_result") == failed_round.get("round_result")
+              and gone.get("ok") is False and str(no_source.get("round_result")).startswith("failed: ")
+              and no_source.get("round_trigger") == "scheduled" and no_source.get("busy") == ""
+              and mail_results == ["1 case(s) run; Outlook failed: Outlook is not running",
+                                   "1 case(s) run; Outlook: 1 case(s) run, 1 failed",
+                                   "1 case(s) run", "1 case(s) run"]
+              and [health.round_failed(r) for r in mail_results] == [True, True, False, False]
+              and restarted.get("busy") == "" and restarted.get("pid") == os.getpid()
+              and restarted.get("round_result") == "1 case(s) run"
+              and still_mine.get("busy") == "request 01000036",
+              f"overlapped={overlapped.get('busy')!r}/{overlapped.get('busy_since')!r} gone={gone} "
+              f"no_source={no_source.get('round_result')!r} mail={mail_results} "
+              f"restarted={restarted.get('busy')!r}/{restarted.get('round_result')!r} "
+              f"still_mine={still_mine.get('busy')!r}")
 
         cli_mod._cleanup = lambda: None
         cli_mod._run_once = lambda owner="", list_views=None: 0

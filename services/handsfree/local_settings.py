@@ -30,7 +30,9 @@ LOCAL_KEYS = ("dry_run", "post_backend")
 POST_BACKENDS = ("rest", "ui", "auto")
 FILE_NAME = "handsfree_local.json"
 
-_LOCK = threading.Lock()
+# Re-entrant: save() holds it over its read (load) and its write, so two
+# partial saves cannot each merge into the values the other is about to replace.
+_LOCK = threading.RLock()
 
 
 def uses_local(shared: Optional[dict] = None) -> bool:
@@ -100,12 +102,14 @@ def load(shared: dict) -> dict:
 def save(shared: dict, updates: dict) -> dict:
     """Store this PC's values for the keys in `updates` (others kept)."""
     p = path()
-    current = {k: v for k, v in load(shared).items() if k in LOCAL_KEYS}
-    merged = _clean({**current, **{k: v for k, v in (updates or {}).items() if k in LOCAL_KEYS}},
-                    current)
-    if p is None:
-        raise OSError("this PC has no local folder to keep its Beacon settings in")
     with _LOCK:
+        # Read, merge and write as one step: a save of dry_run and a save of
+        # post_backend at the same moment must each see the other's value.
+        current = {k: v for k, v in load(shared).items() if k in LOCAL_KEYS}
+        merged = _clean({**current, **{k: v for k, v in (updates or {}).items() if k in LOCAL_KEYS}},
+                        current)
+        if p is None:
+            raise OSError("this PC has no local folder to keep its Beacon settings in")
         _write(p, merged)
     return merged
 

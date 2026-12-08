@@ -59,7 +59,6 @@ import sys
 import threading
 import time
 import traceback
-from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -167,7 +166,7 @@ def running_role(instance_url: str, timeout: float = 5.0) -> str:
 
 
 def role_mismatch(wanted: str, running: str, instance_url: str = "",
-                  running_started_as: str = "") -> str:
+                  running_started_as: str = "", registered_server: str = "") -> str:
     """Why the Avatar that is already running cannot stand in for the one
     being started, or "" when it can. The role is fixed per process, and
     only a SERVER serves the clients' case requests and runs the scheduled
@@ -175,15 +174,28 @@ def role_mismatch(wanted: str, running: str, instance_url: str = "",
     build) is running must not just open that instance's page and exit:
     nothing would be served. A client start is content with any instance.
     So is a server start when the running instance was itself started as the
-    server and stepped down because another machine is the registered server
-    (running_started_as == "server"): starting it again changes nothing."""
+    server and stepped down (running_started_as == "server") AND another
+    machine still is the registered server (registered_server, as that
+    instance reads it from the shared config): starting it again changes
+    nothing. Once this PC is the registered server (--claim-server), or when
+    the registration cannot be told, the instance that stepped down is a
+    client like any other: it must be stopped, or nothing would be served."""
     if str(wanted or "").lower() != "server" or str(running or "").lower() == "server":
         return ""
+    where = f" at {instance_url}" if instance_url else ""
     if str(running_started_as or "").lower() == "server":
-        return ""
+        holder = str(registered_server or "").strip()
+        if holder and holder.casefold() != _this_host():
+            return ""
+        why = ("this PC is the registered Beacon server now" if holder else
+               "which machine is the registered Beacon server could not be read")
+        return (f"Avatar is already running{where}. It was started as the Beacon server and "
+                f"stepped down to a client, and {why} - but the role is fixed per process, so "
+                "it still serves no case requests and runs no rounds. The Beacon SERVER was "
+                "not started: stop that Avatar first (its tray icon > Exit, or close its "
+                "console window), then start the Beacon Server again.")
     what = (f"as the Beacon {str(running).upper()}" if running
             else "without the Beacon server role (an older build, or still starting)")
-    where = f" at {instance_url}" if instance_url else ""
     return (f"Avatar is already running{where} {what}, so the Beacon SERVER was not started: "
             "case requests and scheduled rounds would stay unserved. The role is fixed per "
             "process - stop that Avatar first (its tray icon > Exit, or close its console "
@@ -714,23 +726,38 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
                 cfg.get("auto_check_mode") or "nightly",
                 datetime.now().astimezone()).isoformat(timespec="seconds")
         store.save_config(updates)
+        if can_schedule_here(cfg):
+            # A round that could not even start is the server's last round all
+            # the same: with only the beat and an older good round on the
+            # share, every PC would go on reading "Server OK".
+            from . import server_health
+            server_health.round_finished(store, trigger, f"failed: {target['error']}")
         return {"ok": False, "error": target["error"]}
     from . import server_health
     # The round reports itself on the share (server_health): every PC then
     # sees when the server's last round ran, and a round that never ends
-    # shows as stuck instead of as a process that is "running".
-    recorder = (server_health.round_run(store, trigger) if can_schedule_here(cfg)
-                else nullcontext({}))
+    # shows as stuck instead of as a process that is "running". It reports
+    # itself as running only once it holds the run lock (run_auto_scan calls
+    # on_start then): a round that finds another run in its way must not
+    # write over that run's activity, nor clear it when it gives up.
+    records = can_schedule_here(cfg)
+    began: dict = {}
+
+    def started() -> None:
+        if records:
+            began["at"] = server_health.round_started(store, trigger)
+        if on_start is not None:
+            on_start()
+
     _running.set()
+    busy = False
     try:
-        with recorder as outcome:
+        try:
             res = run_auto_scan(store, target["owner"],
                                 int(cfg.get("auto_check_max_cases") or 10),
                                 trigger=trigger, list_views=target["list_views"],
-                                owners=target["owners"], on_start=on_start)
+                                owners=target["owners"], on_start=started)
             busy = not res.get("ok") and "already in progress" in str(res.get("error", ""))
-            # Another run held the lock: no round ran, so none is recorded.
-            outcome.update(result=_round_result(res), count=not busy)
             # The Outlook folder is an ADDITIONAL source of the same round.
             if res.get("ok") and cfg.get("email_watch_enabled"):
                 res["email"] = run_email_scan(store, trigger=trigger, **email_settings(cfg))
@@ -738,6 +765,15 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
             # only for the schedule's own rounds (Run now leaves the queue alone).
             if res.get("ok") and trigger == "scheduled":
                 res["cleanup"] = _cleanup_after_round(store)
+        except BaseException as e:
+            if records and began:
+                server_health.round_finished(store, trigger, f"failed: {type(e).__name__}: {e}",
+                                             began["at"])
+            raise
+        # Another run held the lock: no round ran, so none is recorded. The
+        # result is taken at the end, with the Outlook part in it.
+        if records and not busy:
+            server_health.round_finished(store, trigger, _round_result(res), began.get("at") or "")
     finally:
         _running.clear()
     if cfg.get("auto_check_enabled") and not busy:
@@ -751,13 +787,29 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
 
 def _round_result(res: dict) -> str:
     """One round's outcome in the words of auto_last_result, for the server's
-    status record: "<n> case(s) run[, <m> failed]" or "failed: <why>".
-    server_health.round_failed reads both as a round that needs a look."""
+    status record: "<n> case(s) run[, <m> failed]" or "failed: <why>", and
+    after it the Outlook folder's part when the round had one and it did
+    something: "; Outlook: <n> case(s) run[, <m> failed]" or "; Outlook
+    failed: <why>". server_health.round_failed reads the failures in it as a
+    round that needs a look."""
     if not res.get("ok"):
         return f"failed: {res.get('error') or 'unknown error'}"
-    cases = res.get("cases") or []
-    errors = sum(1 for c in cases if c.get("mode") == "error")
-    return f"{len(cases)} case(s) run" + (f", {errors} failed" if errors else "")
+
+    def ran(cases: list) -> str:
+        errors = sum(1 for c in cases if c.get("mode") == "error")
+        return f"{len(cases)} case(s) run" + (f", {errors} failed" if errors else "")
+
+    text = ran(res.get("cases") or [])
+    email = res.get("email")
+    if isinstance(email, dict):
+        if not email.get("ok"):
+            # (a run that slipped in between the two parts is not a failure:
+            # the folder is read again next round)
+            if "already in progress" not in str(email.get("error") or ""):
+                text += f"; Outlook failed: {email.get('error') or 'unknown error'}"
+        elif email.get("cases"):
+            text += "; Outlook: " + ran(email["cases"])
+    return text
 
 
 def _cleanup_after_round(store) -> dict:

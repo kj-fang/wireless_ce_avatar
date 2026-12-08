@@ -54,6 +54,7 @@ WRITE_RETRIES = 15                # x queue._SHARE_RETRY_DELAY_S (0.2 s): about 
 _lock = threading.Lock()
 _last_beat = 0.0                  # time.monotonic() of this process's last write
 _owed: dict = {}                  # str(path) -> the changes a refused write still owes
+_written: set = set()             # str(path) of the records this process has written
 
 
 # --------------------------------------------------------------------------
@@ -120,10 +121,17 @@ def _write(store, changes: dict, runner: str) -> None:
             record = _base(path)
             if str(record.get("host") or "").casefold() != host.casefold():
                 record = {}       # the role moved: the old server's rounds are not ours
+            elif key not in _written:
+                # This process's first write. What the record says is running
+                # was a process before this one (Beacon stopped mid-round):
+                # nothing of it runs any more, and kept, it would read as a
+                # round that is stuck. The finished rounds stay.
+                record.update(busy="", busy_since="")
             record.update(_owed[key])
             record.update(host=host, pid=os.getpid(), runner=runner, seen_at=_now_iso())
             _atomic_write(path, json.dumps(record, indent=2), retries=WRITE_RETRIES)
             _owed.pop(key, None)
+            _written.add(key)
             _last_beat = time.monotonic()
     except Exception as e:
         kept = ", ".join(sorted(_owed.get(key) or {}))
@@ -150,13 +158,38 @@ def busy(store, what: str, runner: str = "app"):
         _write(store, {"busy": "", "busy_since": ""}, runner)
 
 
-@contextmanager
-def round_run(store, trigger: str, runner: str = "app"):
-    """Record one round: its start now, its end and result when the block
-    leaves. The block sets outcome["result"] (and outcome["count"] = False
-    for a round that never ran, e.g. another run held the lock)."""
+def round_started(store, trigger: str, runner: str = "app") -> str:
+    """Mark a round as running, from now. Call it once the round really runs
+    (it holds the run lock): a round that is only about to try would write
+    over the activity of the run that is in its way. Returns the start time
+    for round_finished."""
     started = _now_iso()
     _write(store, {"busy": "round", "busy_since": started}, runner)
+    return started
+
+
+def round_finished(store, trigger: str, result: str, started: str = "", runner: str = "app") -> None:
+    """Record a round's end and result. `started` is what round_started
+    returned: only then was the activity this round's, and is cleared.
+    Without it (a round that failed before it could start: no owners file,
+    no list view) the round is recorded and a running activity is left to
+    the run that owns it."""
+    now = _now_iso()
+    changes = {"round_started_at": started or now, "round_finished_at": now,
+               "round_result": str(result or ""), "round_trigger": trigger}
+    if started:
+        changes.update(busy="", busy_since="")
+    _write(store, changes, runner)
+
+
+@contextmanager
+def round_run(store, trigger: str, runner: str = "app"):
+    """Record one round that starts now: its end and result when the block
+    leaves. The block sets outcome["result"] (and outcome["count"] = False
+    for a round that never ran). For a caller that knows it runs alone (the
+    CLI); the scheduler uses round_started / round_finished around the run
+    lock."""
+    started = round_started(store, trigger, runner)
     outcome: dict = {"result": "", "count": True}
     try:
         yield outcome
@@ -164,26 +197,26 @@ def round_run(store, trigger: str, runner: str = "app"):
         outcome["result"] = outcome["result"] or f"failed: {type(e).__name__}: {e}"
         raise
     finally:
-        changes = {"busy": "", "busy_since": ""}
         if outcome.get("count", True):
-            changes.update(round_started_at=started, round_finished_at=_now_iso(),
-                           round_result=str(outcome.get("result") or ""),
-                           round_trigger=trigger)
-        _write(store, changes, runner)
+            round_finished(store, trigger, outcome.get("result") or "", started, runner)
+        else:
+            _write(store, {"busy": "", "busy_since": ""}, runner)
 
 
 # --------------------------------------------------------------------------
 # the verdict
 # --------------------------------------------------------------------------
-_CASES_FAILED = re.compile(r"\bcase\(s\) run, [1-9]\d* failed\b")
+_CASES_FAILED = re.compile(r"\bcase\(s\) run, [1-9]\d* failed\b|; Outlook failed\b")
 
 
 def round_failed(result) -> bool:
     """A round that needs a look, from its recorded result: it did not run
-    ("failed: <why>"), or it ran and cases in it failed ("3 case(s) run,
-    1 failed"). A case fails when it could not be read or the AI did not
-    answer - the server's trouble, not the case's - so a round where that
-    happened is not "Server OK", however many cases it went through."""
+    ("failed: <why>"), it ran and cases in it failed ("3 case(s) run,
+    1 failed", from IPS or from the Outlook folder), or its Outlook part did
+    not run ("...; Outlook failed: <why>"). A case fails when it could not
+    be read or the AI did not answer - the server's trouble, not the case's -
+    so a round where that happened is not "Server OK", however many cases it
+    went through."""
     result = str(result or "")
     return result.startswith("failed") or bool(_CASES_FAILED.search(result))
 

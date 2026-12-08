@@ -335,7 +335,7 @@ if __name__ == "__main__":
             from services.handsfree.scheduler import role_mismatch, running_info, stepped_down_message
             running = running_info(existing.get('url') or '')
             problem = role_mismatch('server', running['role'], existing.get('url') or '',
-                                    running['started_as'])
+                                    running['started_as'], running['server_host'])
             if not problem and running['role'] != 'server':
                 # It was started as the server too and stepped down: another
                 # machine is the registered server. Starting again changes nothing.

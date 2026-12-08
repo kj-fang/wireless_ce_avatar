@@ -39,7 +39,7 @@ class TestAnalyzeDescJson(unittest.TestCase):
         result = helper.analyze_desc("prompt.py", {})
 
         self.assertEqual(result["Summary"], "complete")
-        self.assertEqual(helper.client.chat.completions.create.call_args.kwargs["max_tokens"], 8000)
+        self.assertEqual(helper.client.chat.completions.create.call_args.kwargs["max_tokens"], 3000)
 
     @patch("services.llm_service.helpers.load_module")
     def test_invalid_json_retries_and_preserves_classification_and_usage(self, load_module):

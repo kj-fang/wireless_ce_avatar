@@ -726,7 +726,7 @@ class LLM_helper:
             
             raw_output = response.choices[0].message.content
             print("raw_output:", raw_output)
-            json_match = re.search(r'\{.*\}', raw_output, re.DOTALL)
+            json_match = re.search(r'\{.*\}|\{.*', raw_output, re.DOTALL)
             if json_match:
                 json_str = json_match.group(0)
                 try:

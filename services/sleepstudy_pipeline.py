@@ -1045,10 +1045,18 @@ def write_excerpt(segments: list[LogSegment], lo: datetime, hi: datetime, out_pa
     a dated log and never has to guess which day a clock belongs to. With
     `max_lines`, the copy stops at that many lines: "truncated" is then True
     and "last" is the time of the last line kept, how far the excerpt reaches.
+
+    The captures are written one after the other, so the time two of them
+    both cover is in the excerpt twice. "capture_starts" gives the line
+    number (from 0) at which each capture's lines start, for a reader that
+    has to tell a line both captures hold from one logged twice
+    (driver_log_stats.compute).
     """
     kept = 0
+    written = 0                       # lines in the file, wrapped ones included
     first = last = None
     sources = []
+    capture_starts = []
     truncated = False
     readers = {"wrt_wifilog": _iter_wifilog, "bt_hci": _iter_bt_hci, "bt_hci_dated": _iter_bt_dated}
     with open(out_path, "w", encoding="utf-8", newline="\n") as out:
@@ -1056,11 +1064,13 @@ def write_excerpt(segments: list[LogSegment], lo: datetime, hi: datetime, out_pa
             reader = readers.get(seg.kind, _iter_wifi_etl)
             in_window = False
             seg_kept = 0
+            seg_start = written
             for dt, msg in reader(seg):
                 if dt is None:
                     # A wrapped line belongs to whatever came before it.
                     if in_window and msg:
                         out.write(msg + "\n")
+                        written += 1
                     continue
                 # A log in another clock is cut and written on the report's,
                 # so the agent's timestamps match the Sleep Study's.
@@ -1074,15 +1084,18 @@ def write_excerpt(segments: list[LogSegment], lo: datetime, hi: datetime, out_pa
                     truncated = True
                     break
                 out.write(f"{dt.strftime('%m/%d/%Y-%H:%M:%S')}.{dt.microsecond // 1000:03d} {msg}\n")
+                written += 1
                 kept += 1
                 seg_kept += 1
                 first = first or dt
                 last = dt
             if seg_kept:
                 sources.append(seg.path)
+                capture_starts.append(seg_start)
             if truncated:
                 break
-    return {"lines": kept, "first": first, "last": last, "sources": sources, "truncated": truncated}
+    return {"lines": kept, "first": first, "last": last, "sources": sources, "truncated": truncated,
+            "capture_starts": capture_starts}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2454,7 +2467,7 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
             p.driver_log_sources = ex["sources"]
             if ex["lines"] and p.device == ssa.DEVICE_WIFI:
                 from services import driver_log_stats
-                p.log_stats = driver_log_stats.compute(p.excerpt_path)
+                p.log_stats = driver_log_stats.compute(p.excerpt_path, ex["capture_starts"])
             if ex["truncated"]:
                 p.covered_until, p.stop_reason = ex["last"], "line_budget"
                 yield {"type": "step", "content": (

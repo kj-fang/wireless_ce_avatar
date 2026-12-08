@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import re
 import statistics
+from bisect import bisect_right
 from datetime import datetime
 from typing import Optional
 
@@ -58,23 +59,33 @@ def _spread(values: list[float]) -> dict:
             "max": round(max(values), 3)}
 
 
-def _once(stamped: list) -> list:
-    """The excerpt's lines with what two captures both hold taken once.
+def _once(stamped: list, capture_starts: Optional[list] = None) -> list:
+    """The excerpt's (time, text) lines with what two captures both hold
+    taken once. `stamped` holds (line number in the file, time, text).
 
     An excerpt cut from captures that overlap is written capture by capture
     (sleepstudy_pipeline.write_excerpt): the minutes both cover are in it
-    twice, line for line, and every count over them would be double. A
-    capture's lines are in time order, so a time that goes back starts the
-    next capture; a line (same time, same text) that an earlier capture
-    already gave is the same event. A line one capture holds twice is two
-    events and stays two."""
+    twice, line for line, and every count over them would be double. A line
+    (same time, same text) that an earlier capture already gave is the same
+    event. A line one capture holds twice is two events and stays two.
+
+    `capture_starts` are the file's line numbers at which a capture starts,
+    as write_excerpt reports them. Without them (an excerpt from elsewhere) a
+    time that goes back is taken as the next capture: right unless the next
+    capture starts at the very time the one before it ends."""
+    starts = sorted(set(capture_starts)) if capture_starts is not None else None
     kept, given = [], {}
     in_capture: dict = {}
-    previous = None
-    for pair in stamped:
-        if previous is not None and pair[0] < previous:
+    capture = previous = None
+    for number, t, text in stamped:
+        if starts is not None:
+            now_in = bisect_right(starts, number)
+            if now_in != capture:
+                capture, in_capture = now_in, {}
+        elif previous is not None and t < previous:
             in_capture = {}
-        previous = pair[0]
+        previous = t
+        pair = (t, text)
         in_capture[pair] = in_capture.get(pair, 0) + 1
         if in_capture[pair] > given.get(pair, 0):
             given[pair] = in_capture[pair]
@@ -82,9 +93,10 @@ def _once(stamped: list) -> list:
     return kept
 
 
-def compute(path: str) -> dict:
+def compute(path: str, capture_starts: Optional[list] = None) -> dict:
     """The counts over the excerpt at `path`; {} when it holds none of the
-    messages above (e.g. a Bluetooth log)."""
+    messages above (e.g. a Bluetooth log). `capture_starts`: where each
+    capture's lines start in the file (write_excerpt's "capture_starts")."""
     first = last = None
     exits, entries, wakes = [], [], {}
     flows = {"SUSPEND": [], "RESUME": []}
@@ -98,7 +110,8 @@ def compute(path: str) -> dict:
     except OSError:
         return {}
     with fh:
-        stamped = [(t, line.rstrip("\r\n")) for t, line in ((_time(line), line) for line in fh)
+        stamped = [(number, t, line.rstrip("\r\n"))
+                   for number, (t, line) in enumerate((_time(line), line) for line in fh)
                    if t is not None]
     # An excerpt cut from captures that overlap is written capture by capture
     # (sleepstudy_pipeline.write_excerpt), so what they share is in it twice
@@ -106,7 +119,7 @@ def compute(path: str) -> dict:
     # below is over time - the span, the time in D0, a suspend with its
     # completion, the gaps between commands - so the lines are taken in time
     # order (a stable sort: one capture's lines keep theirs).
-    stamped = _once(stamped)
+    stamped = _once(stamped, capture_starts)
     stamped.sort(key=lambda pair: pair[0])
     known = False                     # one of the messages above was seen
     for t, line in stamped:

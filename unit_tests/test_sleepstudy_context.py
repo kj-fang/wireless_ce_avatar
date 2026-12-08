@@ -172,6 +172,52 @@ class TestExcerptCountsDoNotDependOnLineOrder(unittest.TestCase):
         self.assertEqual(stats, self._stats(first + second[len(shared):]))      # as if written once
         self.assertEqual(stats, self._stats(second + first))
 
+    def _stats_of_captures(self, *captures) -> tuple:
+        """The captures cut into one excerpt by the pipeline itself: the
+        counts, and where write_excerpt says each capture starts."""
+        from datetime import datetime
+        from services import sleepstudy_pipeline as sp
+        segments = []
+        for number, lines in enumerate(captures):
+            path = os.path.join(self.dir, f"capture{number}.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            stamp = lambda line: datetime.strptime(line[:23], "%m/%d/%Y-%H:%M:%S.%f")
+            stamped = [line for line in lines if line[:2].isdigit()]
+            segments.append(sp.LogSegment(path=path, device="wifi", kind="wifi_etl",
+                                          start=stamp(stamped[0]), end=stamp(stamped[-1])))
+        out = os.path.join(self.dir, "cut.log")
+        ex = sp.write_excerpt(segments, datetime(2026, 12, 7, 9, 0), datetime(2026, 12, 7, 11, 0), out)
+        return driver_log_stats.compute(out, ex["capture_starts"]), ex["capture_starts"]
+
+    def test_a_capture_that_starts_with_the_line_the_one_before_it_ends_with(self):
+        """The time does not go back at that boundary: only where the capture
+        starts in the file tells the shared line from one logged twice."""
+        entry = "12/07/2026-10:06:00.000 OS issued D0 Entry"
+        first = ["12/07/2026-10:00:00.000 OS issued D0 Exit",
+                 "  (a wrapped line of the exit)",
+                 entry]
+        second = [entry,
+                  "12/07/2026-10:08:00.000 Wakeup due to: RX_PACKET",
+                  "12/07/2026-10:12:00.000 OS issued D0 Exit"]
+        stats, starts = self._stats_of_captures(first, second)
+        self.assertEqual(starts, [0, 3])                       # the wrapped line is a line of the file
+        self.assertEqual((stats["d0_exits"], stats["d0_entries"], stats["d3_stays"]), (2, 1, 1))
+        self.assertEqual(stats["d0_seconds_in_excerpt"], 360.0)
+        # The same excerpt read without the boundaries cannot tell.
+        cut = os.path.join(self.dir, "cut.log")
+        self.assertEqual(driver_log_stats.compute(cut)["d0_entries"], 2)
+
+    def test_with_the_boundaries_one_captures_own_repeats_stay(self):
+        scan = "12/07/2026-10:07:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]"
+        wake = "12/07/2026-10:08:00.000 Wakeup due to: RX_PACKET"
+        # One capture: the command twice in the same millisecond, the capture ending on it twice more.
+        stats, starts = self._stats_of_captures([scan, scan, wake], [wake, scan, scan])
+        self.assertEqual(starts, [0, 3])
+        self.assertEqual((stats["os_commands_total"], stats["wake_reasons"]), (2, {"RX_PACKET": 1}))
+        alone, _ = self._stats_of_captures([scan, scan, wake, wake])
+        self.assertEqual((alone["os_commands_total"], alone["wake_reasons"]), (2, {"RX_PACKET": 2}))
+
     def test_a_line_one_capture_holds_twice_is_two_events(self):
         twice = ["12/07/2026-10:07:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]"] * 2
         after = ["12/07/2026-10:08:00.000 Wakeup due to: RX_PACKET"]

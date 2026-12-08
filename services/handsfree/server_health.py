@@ -171,11 +171,32 @@ def _drop_ended_activity(record: dict, first_write: bool) -> None:
         record["busy_pid"] = owner
 
 
+def _anothers_activity(record: dict, changes: dict) -> bool:
+    """Whether what `changes` say about this process's activity must stay
+    out of `record`, because the activity there is another process's (one
+    that runs: _drop_ended_activity has been through the record).
+
+    "No longer busy" is about this process's own activity, never about the
+    one a CLI round reported since. It matters most for a write that did not
+    get through: owed, it is carried by a later write - by then the record
+    can be at a round another process started in between, and that round
+    must not be shown as over. "Busy with X" replaces another process's
+    activity only when it began after it (the record holds one)."""
+    if not record.get("busy") or str(record.get("busy_pid")) == str(os.getpid()):
+        return False
+    if not changes.get("busy"):
+        return True
+    theirs, ours = _parse(record.get("busy_since")), _parse(changes.get("busy_since"))
+    return bool(theirs and ours and theirs > ours)
+
+
 def _write(store, changes: dict, runner: str) -> None:
     """Merge `changes` into the record. Never raises: a share that is away
     for a moment must not fail the round that reports itself. A write that
     does not get through still owes its changes: the next write carries them
-    (a lost "no longer busy" would show the server at work, then stuck).
+    (a lost "no longer busy" would show the server at work, then stuck) -
+    except what they say about an activity that is by then another
+    process's (_anothers_activity).
 
     Read, merge and write are one step under the record's lock file: the
     Beacon app (its beat, also with the schedule off) and a CLI round are two
@@ -199,8 +220,12 @@ def _write(store, changes: dict, runner: str) -> None:
                     record = {}       # the role moved: the old server's rounds are not ours
                 else:
                     _drop_ended_activity(record, first_write=key not in _written)
-                record.update(_owed[key])
-                if "busy" in _owed[key]:
+                mine = dict(_owed[key])
+                if "busy" in mine and _anothers_activity(record, mine):
+                    mine.pop("busy")
+                    mine.pop("busy_since", None)
+                record.update(mine)
+                if "busy" in mine:
                     if record.get("busy"):
                         record["busy_pid"] = os.getpid()
                     else:

@@ -8,7 +8,7 @@ from typing import Literal
 
 from .investigation_contracts import (
     CaseState, CustomerInput, EchoAdvice, EchoAnswer, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput,
-    InvestigationOutput, AgentDecision, LogAnalyzerInput, LogAnalyzerOutput, ModelCallUsage,
+    HypothesisProposal, Hypothesis, InvestigationOutput, AgentDecision, LogAnalyzerInput, LogAnalyzerOutput, ModelCallUsage,
     QuestionAnswerOutput, ReviewDraft,
 )
 
@@ -58,6 +58,19 @@ def _investigation_sections(state: CaseState) -> list[tuple[str, str]]:
         sections.append(("Retrieved source reports (not independently verified):", "\n".join(
             f"[{item.source_reference}] {item.raw_excerpt}" for item in reportable_evidence
         )))
+    if state.hypotheses:
+        sources = {item.evidence_id: item.source_reference for item in state.evidence_items}
+        lines = []
+        for item in state.hypotheses:
+            lines.append(f"- {item.description} [{item.status}, confidence {item.confidence}]")
+            if item.supporting_evidence:
+                lines.append("    supported by: " + ", ".join(sources[eid] for eid in item.supporting_evidence))
+            if item.contradicting_evidence:
+                lines.append("    contradicted by: " + ", ".join(sources[eid] for eid in item.contradicting_evidence))
+            if item.missing_evidence:
+                lines.append("    still missing: " + "; ".join(item.missing_evidence))
+        sections.append(("Possible causes (hypotheses from Echo, checked only against case evidence; "
+                         "not a root-cause diagnosis):", "\n".join(lines)))
     if state.log_findings:
         observations = [
             f"[{finding.evidence_id} line {observation.source_location.line_start or 'unknown'}] "
@@ -269,6 +282,11 @@ def _fingerprint(request: EvidenceRequest, source_snapshot: str | None) -> str:
         "related_hypothesis_ids": sorted(set(request.related_hypothesis_ids)),
         "source_snapshot": source_snapshot,
     }
+    # Only when set, so requests without them keep the fingerprint they always had.
+    for key in ("log_time_hint", "log_capture_id"):
+        value = getattr(request, key)
+        if value:
+            normalized[key] = " ".join(value.casefold().split())
     payload = json.dumps(normalized, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -491,6 +509,67 @@ def finish_investigation(state: CaseState, result: InvestigationOutput) -> CaseS
                    missing_information=[*state.missing_information, *result.missing_information])
 
 
+def _hypothesis_status(support: list[str], contradict: list[str], evidence: dict) -> tuple[str, str]:
+    """Status and confidence follow from the evidence held, never from what Echo claims. Only direct,
+    source-backed evidence can support or reject; log-agent interpretations are context only."""
+    direct_support = any(evidence[item].relevance == "DIRECT" for item in support)
+    direct_contra = any(evidence[item].relevance == "DIRECT" for item in contradict)
+    if support and contradict:
+        return "UNRESOLVED", "LOW"
+    if direct_support:
+        return "SUPPORTED", "MEDIUM"
+    if direct_contra:
+        return "REJECTED", "MEDIUM"
+    return "ACTIVE", "LOW" if support or contradict else "UNKNOWN"
+
+
+def _apply_hypotheses(state: CaseState, proposals: list[HypothesisProposal]) -> CaseState:
+    """Add or update hypotheses from Echo. A proposal citing evidence the case does not hold, or the same
+    evidence as both support and contradiction, is rejected: an unsupported claim is not recorded."""
+    evidence = {item.evidence_id: item for item in state.evidence_items}
+    now = datetime.now(timezone.utc)
+    hypotheses = list(state.hypotheses)
+    by_text = {" ".join(item.description.casefold().split()): index for index, item in enumerate(hypotheses)}
+    accepted = dropped = 0
+    for proposal in proposals:
+        cited = [*proposal.supporting_evidence, *proposal.contradicting_evidence]
+        if (not set(cited).issubset(evidence)
+                or set(proposal.supporting_evidence) & set(proposal.contradicting_evidence)):
+            dropped += 1
+            continue
+        key = " ".join(proposal.description.casefold().split())
+        index = by_text.get(key)
+        old = hypotheses[index] if index is not None else None
+        support = list(dict.fromkeys([*(old.supporting_evidence if old else []), *proposal.supporting_evidence]))
+        contra = list(dict.fromkeys([*(old.contradicting_evidence if old else []), *proposal.contradicting_evidence]))
+        missing = list(dict.fromkeys([*(old.missing_evidence if old else []), *proposal.missing_evidence]))
+        status, confidence = _hypothesis_status(support, contra, evidence)
+        item = Hypothesis(
+            hypothesis_id=old.hypothesis_id if old else f"hypothesis-{uuid.uuid4().hex}",
+            description=old.description if old else proposal.description, status=status, confidence=confidence,
+            supporting_evidence=support, contradicting_evidence=contra, missing_evidence=missing,
+            created_by="INVESTIGATION", created_at=old.created_at if old else now, updated_at=now,
+        )
+        if old:
+            hypotheses[index] = item
+        else:
+            by_text[key] = len(hypotheses)
+            hypotheses.append(item)
+        accepted += 1
+    audit = AgentDecision(
+        decision_id=f"hypotheses-{uuid.uuid4().hex}", agent="ORCHESTRATOR",
+        input_reference=f"{state.case_id}@{state.revision}", decision="HYPOTHESES_REVIEWED",
+        reason=f"{accepted} hypothesis proposal(s) recorded; {dropped} rejected for unresolved or "
+               "contradictory evidence references",
+        output_reference=state.case_id, timestamp=now, state_revision=state.revision,
+    )
+    return CaseState.model_validate(state.model_copy(deep=True, update={
+        "hypotheses": hypotheses,
+        "rejected_hypotheses": [item.hypothesis_id for item in hypotheses if item.status == "REJECTED"],
+        "agent_decisions": [*state.agent_decisions, audit],
+    }))
+
+
 def apply_investigation_plan(state: CaseState, result: InvestigationOutput, usage: ModelCallUsage) -> CaseState:
     result = InvestigationOutput.model_validate(result)
     usage = ModelCallUsage.model_validate(usage)
@@ -518,7 +597,10 @@ def apply_investigation_plan(state: CaseState, result: InvestigationOutput, usag
         "echo_response_refs": echo_refs,
         "echo_advice": advice,
     })
-    return CaseState.model_validate(updated)
+    updated = CaseState.model_validate(updated)
+    if result.hypothesis_proposals:
+        updated = _apply_hypotheses(updated, result.hypothesis_proposals)
+    return updated
 
 
 def begin_log_analysis(state: CaseState, text: str, *, source_reference: str,

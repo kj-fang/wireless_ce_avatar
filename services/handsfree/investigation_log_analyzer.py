@@ -189,6 +189,116 @@ def analyze_with_beacon_agent(text: str, handoff: LogAnalyzerInput, state: CaseS
     return LogAnalyzerOutput(**base, status=status, finding=finding, reason=reason), usage_calls
 
 
+def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state: CaseState, llm, *,
+                              request) -> tuple[LogAnalyzerOutput, list]:
+    """Analyze the case's real decoded log the way Handsfree does (its own agent, tools, steps, playbooks and
+    issue-time alignment), steered only by the Investigator's objective. `source` is a LogSource and
+    `capture` the decoded capture chosen for this request.
+
+    The result is the agent's unverified interpretation. The lines it cites are looked up in the full
+    decoded file and kept only when they match it exactly; anything else makes the result PARTIAL."""
+    from .investigation_logsource import read_lines
+
+    state = CaseState.model_validate(state)
+    handoff = LogAnalyzerInput.model_validate(handoff)
+    if (state.status != "ANALYZING_LOG" or state.case_id != handoff.case_id or state.run_id != handoff.run_id
+            or state.revision != handoff.state_revision or handoff.allowed_reference_ids != [handoff.evidence_id]
+            or handoff.time_range is not None):
+        raise ValueError("log handoff does not match the authorized case and scope")
+    facts = source.facts(capture)
+    evidence = next((item for item in state.evidence_items if item.evidence_id == handoff.evidence_id), None)
+    if (evidence is None or evidence.source_type != "LOG_FILE" or evidence.source_reference != handoff.source_reference
+            or evidence.content_hash != facts.sha256 or evidence.source_location != handoff.source_location):
+        raise ValueError("log input does not match the authorized evidence")
+
+    usage_calls: list = []
+
+    def create(**kwargs):
+        started = datetime.now(timezone.utc)
+        start = time.monotonic()
+        response = None
+        status = "SUCCEEDED"
+        try:
+            response = llm.client.chat.completions.create(**kwargs)
+            return response
+        except Exception:
+            status = "FAILED"
+            raise
+        finally:
+            usage_calls.append(_classification_usage(
+                state, str(kwargs.get("model") or llm.model), started,
+                max(0, int((time.monotonic() - start) * 1000)), status,
+                getattr(response, "usage", None), role="LOG_ANALYZER",
+            ))
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    objective = handoff.analysis_objective
+    hints = [item for item in request.search_hints if item][:10]
+    if hints:
+        objective += ". Look for: " + "; ".join(hints)
+    try:
+        result = source.run_analysis(capture, objective, client=client, time_hint=request.log_time_hint or "")
+    except Exception:
+        result = None
+
+    base = dict(schema_version="1", case_id=state.case_id, run_id=state.run_id,
+                handoff_id=f"formal-agent-{uuid.uuid4().hex}", state_revision=state.revision,
+                role="LOG_ANALYZER", usage_call_ids=[item.call_id for item in usage_calls])
+    if not isinstance(result, dict) or result.get("type") not in {"report", "partial_report", "text"}:
+        return LogAnalyzerOutput(**base, status="ERROR",
+                                 reason="The Beacon Log Agent failed or returned an unsupported result."), usage_calls
+    data = result.get("data")
+    if isinstance(data, dict):
+        report = str(data.get("markdown_summary") or data.get("root_cause_summary") or "").strip()
+    else:
+        report = data.strip() if isinstance(data, str) else ""
+    if not report:
+        return LogAnalyzerOutput(**base, status="ERROR",
+                                 reason="The Beacon Log Agent returned no analysis report."), usage_calls
+    rows = result.get("key_log_rows") or []
+    invalid_rows = False
+    if not isinstance(rows, list):
+        rows, invalid_rows = [], True
+    wanted = {row.get("lineNumber") for row in rows[:50] if isinstance(row, dict)
+              and type(row.get("lineNumber")) is int and 1 <= row["lineNumber"] <= facts.lines}
+    actual = read_lines(capture.log_path, wanted)
+    observations = []
+    for row in rows[:50]:
+        if not isinstance(row, dict):
+            invalid_rows = True
+            continue
+        number, raw = row.get("lineNumber"), row.get("text")
+        if (type(number) is not int or number not in actual or not isinstance(raw, str)
+                or raw.rstrip("\r\n") != actual[number]):
+            invalid_rows = True
+            continue
+        observations.append(LogObservation(text=raw.rstrip("\r\n"),
+                                           source_location=SourceLocation(line_start=number, line_end=number)))
+    dropped = max(0, min(len(rows), 50) - len(observations))
+    finding = LogFinding(
+        finding_id=f"formal-agent-finding-{uuid.uuid4().hex}", evidence_id=handoff.evidence_id,
+        analysis_objective=handoff.analysis_objective, observations=observations,
+        interpretations=[report[:16000]],
+        unknowns=[
+            "Agent-generated analysis is unverified and requires human technical review; it is not a confirmed root cause.",
+            f"The analysis ran on capture {capture.capture_id}; other captures of the archive were not read.",
+            *([f"{dropped} line(s) the agent cited did not match the decoded file and were left out."]
+              if dropped else []),
+            "Verified source lines do not prove that every agent interpretation follows from the log.",
+        ],
+        source_locations=[item.source_location for item in observations],
+    )
+    # A cited line that does not match the file is dropped and reported above; the result is only partial
+    # when nothing could be verified at all, the agent itself stopped early, or a model call failed.
+    partial = (result.get("type") == "partial_report" or len(report) > 16000
+               or not observations or not usage_calls
+               or any(item.status != "SUCCEEDED" for item in usage_calls))
+    status = "PARTIAL" if partial else "COMPLETE"
+    reason = ("The Beacon Log Agent returned incomplete output or insufficient verified log lines."
+              if partial else "")
+    return LogAnalyzerOutput(**base, status=status, finding=finding, reason=reason), usage_calls
+
+
 def analyze_wifi_log_text(text: str, handoff: LogAnalyzerInput) -> LogAnalyzerOutput:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("a non-empty parsed Wi-Fi log excerpt is required")

@@ -194,28 +194,17 @@
     showRole('ORCHESTRATOR');
   }
   nodes.forEach(node => node.addEventListener('click', () => showRole(node.dataset.role)));
-  $('case-form').addEventListener('submit', async event => {
-    event.preventDefault(); if (running) return;
-    const payload = {
-      comment: $('comment').value.trim(),
-      history: $('history').value.split(/\r?\n\s*\r?\n/).map(value => value.trim()).filter(Boolean),
-      description: $('description').value,
-      log_text: $('log-excerpt').value,
-      log_domain: $('log-domain').value,
-      resume: $('continue-case').checked,
-    };
-    if (!payload.comment) return;
-    if (payload.history.length > 20 || payload.history.some(value => value.length > 4000)) {
-      $('error').hidden = false;
-      $('error').textContent = 'Use up to 20 history comments, each at most 4,000 characters.';
-      return;
-    }
+
+  // Shared by the Run form and the Replay form: both post a JSON payload to an ndjson stream of the
+  // same {type: progress|result|error} shape and drive the same robot visualization.
+  async function streamRun(url, payload, controlsSelector) {
+    if (running) return;
     running = true; reset();
-    document.querySelectorAll('#case-form button, #case-form textarea, #case-form select').forEach(element => { element.disabled = true; });
+    document.querySelectorAll(controlsSelector).forEach(element => { element.disabled = true; });
     $('run-state').className = 'run-state running'; $('run-state').textContent = 'Connecting';
     let receivedResult = false;
     try {
-      const response = await fetch('/run', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Demo-Token': token}, body: JSON.stringify(payload)});
+      const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Demo-Token': token}, body: JSON.stringify(payload)});
       if (!response.ok) { const error = await response.json(); throw new Error(error.error || 'Unable to start run'); }
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = '';
       while (true) {
@@ -244,8 +233,34 @@
       nodes.forEach(node => node.classList.remove('running'));
       edges.forEach(path => path.classList.remove('active'));
       $('run-state').classList.remove('running');
-      document.querySelectorAll('#case-form button, #case-form textarea, #case-form select').forEach(element => { element.disabled = false; });
+      document.querySelectorAll(controlsSelector).forEach(element => { element.disabled = false; });
     }
+  }
+
+  $('case-form').addEventListener('submit', event => {
+    event.preventDefault(); if (running) return;
+    const payload = {
+      comment: $('comment').value.trim(),
+      history: $('history').value.split(/\r?\n\s*\r?\n/).map(value => value.trim()).filter(Boolean),
+      description: $('description').value,
+      log_text: $('log-excerpt').value,
+      log_domain: $('log-domain').value,
+      resume: $('continue-case').checked,
+    };
+    if (!payload.comment) return;
+    if (payload.history.length > 20 || payload.history.some(value => value.length > 4000)) {
+      $('error').hidden = false;
+      $('error').textContent = 'Use up to 20 history comments, each at most 4,000 characters.';
+      return;
+    }
+    streamRun('/run', payload, '#case-form button, #case-form textarea, #case-form select');
+  });
+
+  $('replay-form').addEventListener('submit', event => {
+    event.preventDefault(); if (running) return;
+    const caseNbr = $('replay-case-nbr').value.trim();
+    if (!caseNbr) return;
+    streamRun('/replay', {case_nbr: caseNbr}, '#replay-form button, #replay-form input');
   });
   window.addEventListener('beforeunload', event => { if (running) { event.preventDefault(); event.returnValue = ''; } });
   new ResizeObserver(drawArrows).observe(stage);

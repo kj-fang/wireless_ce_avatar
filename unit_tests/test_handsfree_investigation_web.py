@@ -1,8 +1,10 @@
 import json
+import os
 import re
 import unittest
 from html.parser import HTMLParser
 from threading import Event
+from unittest.mock import patch
 
 from services.handsfree.investigation_web import create_app
 
@@ -75,6 +77,94 @@ class TestInvestigationWeb(unittest.TestCase):
         response.get_data()
         self.assertEqual(self.calls, [("Wi-Fi disconnects", [], "", "parsed log")])
         self.assertEqual(self.log_domains, ["bt"])
+
+    def test_continue_flag_is_forwarded_and_keeps_the_case_between_runs(self):
+        seen = []
+
+        def runner(comment, root, **kwargs):
+            from services.handsfree.investigation_store import InvestigationStore
+            seen.append((comment, kwargs.get("resume", False), root))
+            marker = root / "kept.txt"
+            seen.append(marker.exists())
+            marker.write_text("x", encoding="utf-8")
+            return {"reviewer_draft": "ok", "state": {"status": "WAITING_CUSTOMER", "usage_calls": []}}
+
+        app = create_app(llm_factory=lambda: object(), runner=runner)
+        client = app.test_client()
+        token = re.search(r'name="demo-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
+        for body in ({"comment": "first"}, {"comment": "second", "resume": True}):
+            client.post("/run", json=body, headers={"X-Demo-Token": token}).get_data()
+        self.assertEqual((seen[0][:2], seen[2][:2]), (("first", False), ("second", True)))
+        self.assertEqual(seen[0][2], seen[2][2])                      # the same case folder
+        self.assertEqual((seen[1], seen[3]), (False, True))           # still there for the next run
+        self.assertEqual(client.post("/run", json={"comment": "x", "resume": "yes"},
+                                     headers={"X-Demo-Token": token}).status_code, 400)
+
+    def test_resume_refusal_message_reaches_the_page(self):
+        def runner(comment, root, **kwargs):
+            raise ValueError("There is no earlier case to continue; run a case first")
+        app = create_app(llm_factory=lambda: object(), runner=runner)
+        client = app.test_client()
+        token = re.search(r'name="demo-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
+        output = client.post("/run", json={"comment": "x", "resume": True},
+                             headers={"X-Demo-Token": token}).get_data(as_text=True)
+        self.assertIn("no earlier case to continue", output)
+
+    def test_replay_plays_back_a_saved_parallel_case(self):
+        import tempfile
+        from services.handsfree.investigation_parallel import save_replay
+        from services.handsfree.investigation_store import InvestigationStore
+        from unit_tests.test_handsfree_investigation_store import make_state
+        with tempfile.TemporaryDirectory() as root, \
+                patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}), \
+                patch("services.handsfree.investigation_web.REPLAY_STEP_DELAY_S", 0):
+            InvestigationStore(root).save(make_state("01090001"), expected_revision=None)
+            save_replay(root, "01090001", [
+                {"role": "ORCHESTRATOR", "phase": "started", "message": "Classifying"},
+                {"role": "ORCHESTRATOR", "phase": "completed", "message": "Question"},
+            ], {"reviewer_draft": "Replayed answer", "state": {"status": "COMPLETED", "usage_calls": []}})
+            response = self.client.post("/replay", json={"case_nbr": "01090001"},
+                                        headers={"X-Demo-Token": self.token})
+            self.assertEqual(response.status_code, 200)
+            events = [json.loads(line) for line in response.get_data(as_text=True).splitlines()]
+        self.assertEqual(events[-1]["type"], "end")
+        self.assertTrue(any(event.get("role") == "ORCHESTRATOR" and event.get("phase") == "started"
+                            for event in events))
+        result = next(event["result"] for event in events if event["type"] == "result")
+        self.assertEqual(result["reviewer_draft"], "Replayed answer")
+
+    def test_replay_without_a_saved_sidecar_falls_back_to_the_stored_state(self):
+        import tempfile
+        from services.handsfree.investigation_store import InvestigationStore
+        from unit_tests.test_handsfree_investigation_store import make_state
+        with tempfile.TemporaryDirectory() as root, \
+                patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}), \
+                patch("services.handsfree.investigation_web.REPLAY_STEP_DELAY_S", 0):
+            InvestigationStore(root).save(make_state("01090001"), expected_revision=None)
+            response = self.client.post("/replay", json={"case_nbr": "01090001"},
+                                        headers={"X-Demo-Token": self.token})
+            events = [json.loads(line) for line in response.get_data(as_text=True).splitlines()]
+        result = next(event["result"] for event in events if event["type"] == "result")
+        self.assertEqual(result["state"]["case_id"], "01090001")
+        self.assertIn("No step log was saved", result["reviewer_draft"])
+
+    def test_replay_of_an_unknown_case_is_a_clean_404(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):
+            response = self.client.post("/replay", json={"case_nbr": "NOSUCHCASE"},
+                                        headers={"X-Demo-Token": self.token})
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("No saved investigation state", response.get_json()["error"])
+
+    def test_replay_rejects_a_malformed_case_number_without_touching_the_filesystem(self):
+        response = self.client.post("/replay", json={"case_nbr": "../etc/passwd"},
+                                    headers={"X-Demo-Token": self.token})
+        self.assertEqual(response.status_code, 400)
+
+    def test_replay_still_enforces_origin_and_token(self):
+        self.assertEqual(self.client.post("/replay", json={"case_nbr": "01090001"}).status_code, 403)
+        headers = {"X-Demo-Token": self.token, "Origin": "https://other.invalid"}
+        self.assertEqual(self.client.post("/replay", json={"case_nbr": "01090001"}, headers=headers).status_code, 403)
 
     def test_rejects_cross_origin_missing_token_and_bad_input(self):
         self.assertEqual(self.client.post("/run", json={"comment": "Hello"}).status_code, 403)

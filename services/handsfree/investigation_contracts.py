@@ -89,6 +89,18 @@ class EvidenceRequest(ContractModel):
     created_by: NonEmptyString
     request_fingerprint: NonEmptyString | None = None
     source_snapshot: NonEmptyString | None = None
+    # LOG requests only. The Investigator may steer the analysis of the case's log: a time clue in the
+    # log's own clock, and a different capture of the SAME archive (with the reason it gives for it).
+    log_time_hint: NonEmptyString | None = Field(default=None, max_length=200)
+    log_capture_id: NonEmptyString | None = Field(default=None, max_length=300)
+    log_capture_reason: NonEmptyString | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_log_steering(self) -> EvidenceRequest:
+        steering = (self.log_time_hint, self.log_capture_id, self.log_capture_reason)
+        if any(steering) and self.source_types != ["LOG_FILE"]:
+            raise ValueError("a time clue or capture choice only applies to a log request")
+        return self
 
 
 class EvidenceItem(ContractModel):
@@ -501,6 +513,15 @@ class LogAnalyzerOutput(Handoff):
         return self
 
 
+class HypothesisProposal(ContractModel):
+    """A possible cause suggested by Echo. Status and confidence are never taken from Echo; the controller
+    derives them from the evidence the case actually holds."""
+    description: NonEmptyString = Field(max_length=300)
+    supporting_evidence: list[NonEmptyString] = Field(default_factory=list, max_length=10)
+    contradicting_evidence: list[NonEmptyString] = Field(default_factory=list, max_length=10)
+    missing_evidence: list[NonEmptyString] = Field(default_factory=list, max_length=10)
+
+
 class InvestigationOutput(Handoff):
     role: Literal["INVESTIGATION"]
     status: Literal["NEED_EVIDENCE", "CONCLUDED", "BLOCKED", "NEED_CUSTOMER_INPUT", "INCONCLUSIVE"]
@@ -509,6 +530,7 @@ class InvestigationOutput(Handoff):
     confirmed_facts: list[Statement] = Field(default_factory=list)
     inferences: list[Statement] = Field(default_factory=list)
     hypotheses: list[NonEmptyString] = Field(default_factory=list)
+    hypothesis_proposals: list[HypothesisProposal] = Field(default_factory=list, max_length=5)
     missing_information: list[NonEmptyString] = Field(default_factory=list)
     usage_call_ids: list[NonEmptyString] = Field(default_factory=list)
     next_step: NonEmptyString | None = None

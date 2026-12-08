@@ -50,6 +50,58 @@ def retrieve_log_candidate(state: CaseState, request: EvidenceRequest, *, case_i
     )
 
 
+def retrieve_log_file_candidate(state: CaseState, request: EvidenceRequest, *, case_id: str,
+                                source_reference: str, facts) -> EvidenceRetrievalOutput:
+    """A decoded log FILE as the case's log evidence. The record holds the file's identity (content hash,
+    size, line count) and a short head as the excerpt, never the whole log: the Log Analyzer reads the
+    file itself, and the lines it cites are checked against the file afterwards."""
+    state = CaseState.model_validate(state)
+    request = EvidenceRequest.model_validate(request)
+    if (state.status != "RETRIEVING" or case_id != state.case_id or request.status != "RUNNING"
+            or request.source_types != ["LOG_FILE"] or request.time_range is not None
+            or not any(item == request for item in state.evidence_requests)):
+        raise ValueError("log retrieval requires the current case-scoped request")
+    if not source_reference.strip() or facts.lines < 1:
+        raise ValueError("a case-scoped, non-empty log file is required")
+    evidence = EvidenceItem(
+        evidence_id=f"log-evidence-{uuid.uuid4().hex}", request_id=request.request_id,
+        source_type="LOG_FILE", source_reference=source_reference,
+        source_location={"line_start": 1, "line_end": facts.lines},
+        extracted_fact=(f"Decoded case log file ({facts.lines:,} lines, {facts.size:,} bytes); "
+                        "analysis pending."),
+        raw_excerpt=facts.head or "(the log has no readable text at its start)",
+        relevance="CONTEXT_ONLY", confidence="UNKNOWN", modality="LOG",
+        integrity_notes=("Decoded log file chosen by the Handsfree analysis; the excerpt is only the start "
+                         "of the file. The analyzer reads the whole file and its cited lines are verified "
+                         "against it."),
+        content_hash=facts.sha256, access_scope="case",
+    )
+    return EvidenceRetrievalOutput(
+        schema_version="1", case_id=state.case_id, run_id=state.run_id,
+        handoff_id=f"log-retrieval-{uuid.uuid4().hex}", state_revision=state.revision,
+        role="EVIDENCE_RETRIEVAL", status="FOUND", evidence_items=[evidence],
+        log_candidates=[LogCandidate(evidence_id=evidence.evidence_id, source_reference=source_reference,
+                                     source_location=evidence.source_location)],
+    )
+
+
+def no_log_available(state: CaseState, request: EvidenceRequest, *, case_id: str,
+                     reason: str) -> EvidenceRetrievalOutput:
+    """The requested log could not be provided. This is a NOT_FOUND, never a claim that the evidence does
+    not exist: the reason says what was tried and which other captures the archive holds."""
+    state = CaseState.model_validate(state)
+    request = EvidenceRequest.model_validate(request)
+    if (state.status != "RETRIEVING" or case_id != state.case_id or request.status != "RUNNING"
+            or request.source_types != ["LOG_FILE"]
+            or not any(item == request for item in state.evidence_requests)):
+        raise ValueError("log retrieval requires the current case-scoped request")
+    return EvidenceRetrievalOutput(
+        schema_version="1", case_id=state.case_id, run_id=state.run_id,
+        handoff_id=f"log-retrieval-{uuid.uuid4().hex}", state_revision=state.revision,
+        role="EVIDENCE_RETRIEVAL", status="NOT_FOUND", reason=reason.strip() or "No log was available.",
+    )
+
+
 class TextSource(ContractModel):
     case_id: NonEmptyString
     source_type: Literal["CUSTOMER_COMMENT", "OTHER"]

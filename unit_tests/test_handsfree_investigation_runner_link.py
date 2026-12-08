@@ -1,0 +1,182 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from services.handsfree import investigation_parallel
+from services.handsfree.investigation_logsource import LogCapture
+from services.handsfree.runner import CaseAnalysis, HandsfreeRunner
+
+
+class FakeAgent:
+    def __init__(self):
+        self.primed = {}
+        self.messages = []
+        self.current_log_path = ""
+
+    def prime_with_context(self, **kwargs):
+        self.primed = kwargs
+
+    def chat(self, message, max_steps=6, **kwargs):
+        self.messages.append((message, max_steps))
+        return {"type": "report", "data": {"markdown_summary": "summary"}, "key_log_rows": []}
+
+
+class TestDirectedAnalysis(unittest.TestCase):
+    """The investigation reuses Handsfree's own agent; only what it is asked to look at differs."""
+
+    def setUp(self):
+        self.runner = HandsfreeRunner()
+        self.agent = FakeAgent()
+        self.built = []
+        self.runner._build_agent = lambda domain="wifi", client=None: (self.built.append((domain, client)) or self.agent)
+
+    def test_the_agent_is_built_primed_and_asked_with_the_investigators_objective(self):
+        result = self.runner.analyze_log_directed(
+            log_path="x.log", domain="bt", objective="Find the disconnect cause", case_nbr="01090001",
+            subject="Drops", description="Wi-Fi drops", issue_type="Connectivity", attachment_time="10:00",
+            env_detail={"OS version": "Windows 11"}, client="COUNTING_CLIENT")
+        self.assertEqual(self.built, [("bt", "COUNTING_CLIENT")])
+        self.assertEqual(self.agent.current_log_path, "x.log")
+        self.assertEqual(self.agent.primed["case_nbr"], "01090001")
+        self.assertEqual((self.agent.primed["subject"], self.agent.primed["issue_type"],
+                          self.agent.primed["attachment_time"]), ("Drops", "Connectivity", "10:00"))
+        self.assertTrue(self.agent.primed["description"].startswith("Wi-Fi drops"))
+        self.assertEqual(self.agent.messages, [("Find the disconnect cause", 6)])      # Handsfree's own step limit
+        self.assertEqual(result["type"], "report")
+
+    def test_a_time_clue_is_added_to_the_message_like_the_analysis_does_for_an_issue_time(self):
+        self.runner.analyze_log_directed(log_path="x.log", domain="bt", objective="Find it", issue_time="10:02")
+        self.assertEqual(self.agent.messages[0][0], "Find it at around 10:02")
+
+    def test_a_broken_time_clue_never_stops_the_analysis(self):
+        self.runner.analyze_log_directed(log_path="missing.log", domain="wifi", objective="Find it",
+                                         issue_time="not a time at all")
+        self.assertEqual(len(self.agent.messages), 1)
+
+    def test_a_result_that_is_not_a_dict_becomes_an_error_result(self):
+        self.agent.chat = lambda message, max_steps=6, **kw: "plain text"
+        self.assertEqual(self.runner.analyze_log_directed(log_path="x.log", domain="bt", objective="o")["type"],
+                         "error")
+
+    def test_the_shared_agent_builder_still_defaults_to_the_shared_client(self):
+        import inspect
+        parameters = inspect.signature(HandsfreeRunner._build_agent).parameters
+        self.assertIsNone(parameters["client"].default)
+        self.assertEqual(parameters["domain"].default, "wifi")
+
+
+class TestSnapshotAndStart(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.runner = HandsfreeRunner()
+
+    def analysis(self, **changes):
+        analysis = CaseAnalysis(case_nbr="01090001")
+        analysis.description = "Wi-Fi drops"
+        analysis.clean_description = "Wi-Fi drops every few minutes"
+        analysis.subject = "Drops"
+        analysis.wifi_or_bt = "wifi"
+        analysis.issue_times = ["12/01/2026 10:02"]
+        analysis.log_path = str(self.root / "CAP_A" / "trace.etl.log")
+        analysis.etl_path = str(self.root / "CAP_A" / "trace.etl")
+        for key, value in changes.items():
+            setattr(analysis, key, value)
+        return analysis
+
+    def test_the_snapshot_is_plain_data_with_a_path_for_every_capture(self):
+        self.runner._inv = {"captures": {
+            "wifi": [str(self.root / "CAP_A" / "trace.etl"), str(self.root / "CAP_B" / "trace.etl")],
+            "ddd": [str(self.root / "CAP_C" / "ddd.etl")], "bt": [str(self.root / "BT_1" / "ibtpci-1.etl")]}}
+        case_ctx = SimpleNamespace(attachment_list=[["new.zip", "u", ["12/01/2026 10:00", "d"]]])
+        snapshot = self.runner._investigation_snapshot(self.analysis(), case_ctx)
+        rows = {row["folder"]: row for row in snapshot["captures"]}
+        self.assertEqual(sorted(rows), ["CAP_A", "CAP_B", "CAP_C"])               # the Wi-Fi domain: no BT captures
+        self.assertTrue(rows["CAP_B"]["etl_path"].endswith("trace.etl"))
+        self.assertEqual((rows["CAP_C"]["kind"], snapshot["domain"], snapshot["issue_times"]),
+                         ("ddd", "wifi", ["12/01/2026 10:02"]))
+        self.assertEqual(snapshot["clean_description"], "Wi-Fi drops every few minutes")
+        self.assertEqual(snapshot["attachment_list"][0][0], "new.zip")
+        bt = self.runner._investigation_snapshot(self.analysis(wifi_or_bt="bt"), case_ctx)
+        self.assertEqual([row["folder"] for row in bt["captures"]], ["BT_1"])
+
+    def test_a_snapshot_without_any_extracted_files_is_still_valid(self):
+        self.runner._inv = {}
+        snapshot = self.runner._investigation_snapshot(self.analysis(log_path="", etl_path=""),
+                                                       SimpleNamespace(attachment_list=None))
+        self.assertEqual((snapshot["captures"], snapshot["attachment_list"], snapshot["log_path"]), ([], [], ""))
+
+    def test_nothing_starts_unless_the_switch_is_on(self):
+        self.runner._inv = {"case_ctx": SimpleNamespace(comments=[], attachment_list=[])}
+        with patch.dict(os.environ, {}, clear=False), \
+                patch.object(investigation_parallel, "start_parallel") as start:
+            os.environ.pop(investigation_parallel.PARALLEL_ENV, None)
+            self.runner._start_investigation_parallel(self.analysis())
+        start.assert_not_called()
+
+    def test_with_the_switch_on_the_finished_analysis_is_handed_over_as_a_snapshot(self):
+        ctx = SimpleNamespace(comments=[["2026-12-01 08:00", "Customer", "Wi-Fi drops"]], attachment_list=[])
+        self.runner._inv = {"case_ctx": ctx, "trigger_update": "2026-12-01 08:00",
+                            "captures": {"wifi": [str(self.root / "CAP_A" / "trace.etl")], "ddd": [], "bt": []}}
+        with patch.dict(os.environ, {investigation_parallel.PARALLEL_ENV: "1"}), \
+                patch.object(investigation_parallel, "start_parallel") as start:
+            self.runner._start_investigation_parallel(self.analysis())
+        kwargs = start.call_args.kwargs
+        self.assertEqual(start.call_args.args[:3], ("01090001", ctx.comments, "Wi-Fi drops"))
+        self.assertEqual(kwargs["trigger_update"], "2026-12-01 08:00")
+        self.assertEqual(kwargs["log_snapshot"]["etl_path"], str(self.root / "CAP_A" / "trace.etl"))
+        self.assertIsInstance(kwargs["log_runner"], HandsfreeRunner)
+        self.assertIsNot(kwargs["log_runner"], self.runner)                       # never shares the run's own state
+
+    def test_it_never_raises_and_does_nothing_without_a_fetched_case(self):
+        with patch.dict(os.environ, {investigation_parallel.PARALLEL_ENV: "1"}), \
+                patch.object(investigation_parallel, "start_parallel", side_effect=RuntimeError("boom")) as start:
+            self.runner._inv = {}
+            self.runner._start_investigation_parallel(self.analysis())          # no case: nothing to hand over
+            start.assert_not_called()
+            self.runner._inv = {"case_ctx": SimpleNamespace(comments=[], attachment_list=[])}
+            self.runner._start_investigation_parallel(self.analysis())          # a failing start is swallowed
+            start.assert_called_once()
+
+    def test_decoding_another_capture_reuses_an_existing_log_and_reports_a_failed_decode(self):
+        etl = self.root / "CAP_B" / "trace.etl"
+        etl.parent.mkdir()
+        etl.write_text("etl", encoding="utf-8")
+        capture = LogCapture("CAP_B", str(etl), kind="wifi")
+        decoded = []
+        self.runner._decode_etl = lambda path: decoded.append(path)
+        self.assertEqual(self.runner._decode_capture(capture), "")                 # the decoder produced nothing
+        self.assertEqual(decoded, [str(etl)])
+        (self.root / "CAP_B" / "trace.etl.log").write_text("log", encoding="utf-8")
+        self.assertEqual(self.runner._decode_capture(capture), str(etl) + ".log")  # already decoded: not run again
+        self.assertEqual(len(decoded), 1)
+
+    def test_a_bluetooth_capture_uses_the_bluetooth_decoder(self):
+        capture = LogCapture("BT_1", str(self.root / "BT_1" / "ibtpci-1.etl"), kind="bt")
+        self.runner._decode_bt = lambda path: "decoded.hci.txt"
+        with patch("services.etl_parser.bt_parser.find_ready_hci", return_value=""):
+            self.assertEqual(self.runner._decode_capture(capture), "decoded.hci.txt")
+
+
+class TestRunnerKeepsItsOwnBehavior(unittest.TestCase):
+    def test_analyze_case_starts_the_investigation_only_after_the_analysis_and_resets_per_run(self):
+        runner = HandsfreeRunner()
+        order = []
+        analysis = CaseAnalysis(case_nbr="01090001")
+        runner._analyze_case = lambda *a, **k: (order.append("analysis") or analysis)
+        runner._join_echo_advice = lambda a: order.append("echo")
+        runner._snap_analysis = lambda *a, **k: order.append("snap")
+        runner._start_investigation_parallel = lambda a: order.append("investigation")
+        runner._inv = {"stale": "value from an earlier run"}
+        self.assertIs(runner.analyze_case("01090001", trigger_update="ts"), analysis)
+        self.assertEqual(order, ["analysis", "echo", "snap", "investigation"])
+        self.assertNotIn("stale", runner._inv)
+        self.assertEqual(runner._inv["trigger_update"], "ts")
+
+
+if __name__ == "__main__":
+    unittest.main()

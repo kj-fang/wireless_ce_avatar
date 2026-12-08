@@ -849,6 +849,10 @@ class HandsfreeRunner:
         self.snapshot_cb = snapshot_cb
         self._prefetch: Optional[_Prefetch] = None
         self._echo_thread: Optional[threading.Thread] = None
+        # What the multi-agent investigation (investigation_parallel, off by default) needs once this
+        # run has finished: the fetched case, the trigger and the extracted capture lists. Read-only
+        # bookkeeping; nothing in the run itself depends on it.
+        self._inv: dict = {}
 
     def _snap(self, **fields) -> None:
         if self.snapshot_cb is None:
@@ -956,6 +960,7 @@ class HandsfreeRunner:
         DriverManager / download globals."""
         self._prefetch = None
         self._echo_thread = None
+        self._inv = {"trigger_update": trigger_update}
         try:
             analysis = self._analyze_case(case_nbr, max_steps=max_steps,
                                           max_incidents=max_incidents, case_ctx=case_ctx,
@@ -964,6 +969,9 @@ class HandsfreeRunner:
             best = analysis.best_incident
             self._snap_analysis(analysis, current_stage="", finished=True,
                                 confidence=best.confidence if best else None)
+            # Multi-agent comparison run (off unless AVATAR_INVESTIGATION_PARALLEL=1): started only now,
+            # when this analysis has chosen and decoded its log, so the investigation can reuse it.
+            self._start_investigation_parallel(analysis)
             return analysis
         finally:
             pf, self._prefetch = self._prefetch, None
@@ -1014,6 +1022,7 @@ class HandsfreeRunner:
             analysis.env_detail = dict(case_ctx.env_detail or {})
             from .case_reader import customer_visible_history
             analysis.customer_history = customer_visible_history(case_ctx.comments)
+        self._inv["case_ctx"] = case_ctx
         if case_ctx is None or not (analysis.subject or analysis.description):
             analysis.mode = "error"
             analysis.error = "case fetch failed — no subject/description"
@@ -1032,10 +1041,23 @@ class HandsfreeRunner:
         # original Beacon triage/log work. Debug/mixed continue below unchanged.
         from .case_reader import (classify_customer_request,
                                   request_classification_source)
+        # Test-only override (default off, never for a real case — see investigation_trigger.py): widens
+        # "customer" to any comment author, so a tester's own Intel-authored comment drives classification.
+        try:
+            from . import investigation_trigger
+            test_any_author = investigation_trigger.test_any_author_enabled(os.environ)
+        except Exception:
+            investigation_trigger = None
+            test_any_author = False
         with self._stage(analysis, "request_classification"):
+            if test_any_author:
+                self.progress("request_classification",
+                              "TEST MODE — classifying against any comment author, not only "
+                              "Customer/Partner; do not run this against a server that also serves "
+                              "real cases")
             request_source = request_classification_source(
                 analysis.description, case_ctx.comments,
-                trigger_update=trigger_update)
+                trigger_update=trigger_update, any_author=test_any_author)
             classification = classify_customer_request(app_config.llm_helper,
                                                         request_source)
             analysis.case_reader = {
@@ -1051,6 +1073,18 @@ class HandsfreeRunner:
                 f"timestamp={request_source.get('timestamp') or '(none)'} "
                 f"comment={request_source.get('text') or ''}")
 
+        # Multi-agent investigation shadow mode (off unless AVATAR_INVESTIGATION_SHADOW=1): report what
+        # the investigation trigger would pick; never changes the analysis and never raises.
+        try:
+            if investigation_trigger is None:
+                from . import investigation_trigger
+            if investigation_trigger.shadow_enabled(os.environ):
+                self.progress("investigation_shadow",
+                              investigation_trigger.shadow_note(
+                                  case_ctx.comments, trigger_update,
+                                  any_author=investigation_trigger.test_any_author_enabled(os.environ)))
+        except Exception:
+            pass
         # The question/debug branch is taken later, after the case-category
         # work (triage, images, case reader) — see "question gate" below — so
         # a question case carries the same category fields as a debug one.
@@ -1531,6 +1565,8 @@ class HandsfreeRunner:
             file_path, _name, already = downloaded[0]
             wifi_files, ddd_files, _evt, bt_files, _fw = process_single_zip(
                 file_path, case_ctx.case_download_dir, already)
+            self._inv["captures"] = {"wifi": list(wifi_files or []), "ddd": list(ddd_files or []),
+                                       "bt": list(bt_files or [])}
             analysis.archive_contents = {
                 "wifi_wpp": len(wifi_files or []), "ddd": len(ddd_files or []),
                 "event_logs": len(_evt or []), "bt": len(bt_files or []),
@@ -2572,9 +2608,11 @@ class HandsfreeRunner:
             emit_callback=lambda message: self.progress("decode_bt", message),
         )
 
-    def _build_agent(self, domain: str = "wifi"):
+    def _build_agent(self, domain: str = "wifi", client=None):
         """Fresh agent per case; borrows client/model/skills (and the ACE
-        runner, so learned playbooks apply) from the boot-time base agent."""
+        runner, so learned playbooks apply) from the boot-time base agent.
+        `client` replaces the model client (the investigation passes one that
+        counts every call's usage); None keeps the shared client."""
         from configs.global_configs import app_config
         from services.chatbot.engine.system import WifiLogAgentSystem
 
@@ -2585,13 +2623,120 @@ class HandsfreeRunner:
         if domain == "bt":
             from services.chatbot.engine.bluetooth import BtLogAgentSystem
             agent_cls = BtLogAgentSystem
-        agent = agent_cls(client=llm.client,
+        agent = agent_cls(client=client or llm.client,
                           model=getattr(llm, "model", "gpt-4.1"),
                           skills=skills)
         ace_runner = getattr(base, "ace_runner", None)
         if ace_runner is not None:
             agent.attach_ace(ace_runner)
         return agent
+
+    def analyze_log_directed(self, *, log_path: str, domain: str, objective: str, issue_time: str = "",
+                             case_nbr: str = "", subject: str = "", description: str = "",
+                             issue_type: str = "", attachment_time: str = "", env_detail=None,
+                             max_steps: int = MAX_AGENT_STEPS, client=None) -> dict:
+        """The same agent run as _run_agent, for one decoded log and one objective, without touching a
+        CaseAnalysis: the multi-agent investigation calls it with the Investigator's objective in place
+        of the case description as the user message. Returns the agent's result dict (type, data, ...).
+        The agent, its tools, skills, playbooks, steps and issue-time alignment are exactly the ones
+        _run_agent uses; only what it is asked to look at differs."""
+        agent = self._build_agent(domain, client=client)
+        agent.current_log_path = log_path
+        env_brief = _env_brief(env_detail or {})
+        agent.prime_with_context(
+            case_nbr=case_nbr, subject=subject,
+            description=description + (f"\n[Environment] {env_brief}" if env_brief else ""),
+            issue_type=issue_type, attachment_time=attachment_time,
+        )
+        log_first = log_last = None
+        customer_tz = ""
+        if domain == "wifi" and log_path:
+            try:
+                from utils.issue_time_utils import read_log_time_range
+                log_first, log_last = read_log_time_range(log_path)
+                customer_tz = self._customer_tz(log_path)
+            except Exception as e:
+                print(f"[handsfree.runner] log time range unavailable: {e}")
+        t = issue_time or ""
+        if t:
+            try:
+                from utils.issue_time_utils import (parse_issue_time_string, resolve_issue_time)
+                align = None
+                if log_first is not None and log_last is not None:
+                    align = self._align_issue_time(t, log_path, log_first, log_last)
+                if align and align["inside"]:
+                    agent.issue_time = align["log"]
+                    for attr, val in (("_issue_time_time_only", False),
+                                      ("issue_time_customer", align["customer"]),
+                                      ("issue_time_tz", customer_tz)):
+                        if hasattr(agent, attr):
+                            setattr(agent, attr, val)
+                else:
+                    dt, _time_only = parse_issue_time_string(t)
+                    if dt is not None:
+                        resolved, _src = resolve_issue_time(t, log_path)
+                        agent.issue_time = resolved or dt
+            except Exception as e:
+                print(f"[handsfree.runner] issue-time override failed ({t}): {e}")
+        message = f"{objective} at around {t}" if t else objective
+        result = agent.chat(message, max_steps=max_steps)
+        return result if isinstance(result, dict) else {"type": "error", "data": None}
+
+    def _start_investigation_parallel(self, analysis: "CaseAnalysis") -> None:
+        """Hand this finished analysis to the multi-agent comparison run. Does nothing unless
+        AVATAR_INVESTIGATION_PARALLEL is set; never raises and never changes `analysis`. The run works on
+        a plain snapshot, so what this runner or the orchestrator does to `analysis` afterwards cannot
+        reach it."""
+        try:
+            from . import investigation_parallel
+            if not investigation_parallel.parallel_enabled(os.environ):
+                return
+            case_ctx = (self._inv or {}).get("case_ctx")
+            if case_ctx is None:
+                return
+            from configs.global_configs import app_config
+            snapshot = self._investigation_snapshot(analysis, case_ctx)
+            worker = HandsfreeRunner(progress_cb=lambda stage, detail: self.progress(
+                "investigation_parallel", f"{stage}: {detail}"))
+            investigation_parallel.start_parallel(
+                analysis.case_nbr, case_ctx.comments, analysis.description, app_config.llm_helper,
+                environ=os.environ, trigger_update=(self._inv or {}).get("trigger_update", ""),
+                progress=lambda message: self.progress("investigation_parallel", message),
+                log_snapshot=snapshot, log_runner=worker)
+        except Exception as e:
+            print(f"[handsfree.runner] investigation run not started (ignored): {type(e).__name__}: {e}")
+
+    def _investigation_snapshot(self, analysis: "CaseAnalysis", case_ctx) -> dict:
+        """The facts about this analysis's log the investigation may reuse, as plain data."""
+        files = (self._inv or {}).get("captures") or {}
+        domain = analysis.wifi_or_bt or "wifi"
+        paths = list(files.get("bt") or []) if domain == "bt" else (
+            list(files.get("wifi") or []) + list(files.get("ddd") or []))
+        rows = _describe_captures(paths, analysis.issue_times[0] if analysis.issue_times else "")
+        by_folder: dict = {}
+        for path in paths:
+            by_folder.setdefault(os.path.basename(os.path.dirname(str(path))), str(path))
+        for row in rows:
+            row["etl_path"] = by_folder.get(row["folder"], "")
+        return {
+            "case_nbr": analysis.case_nbr, "domain": domain, "log_path": analysis.log_path or "",
+            "etl_path": analysis.etl_path or "", "issue_times": list(analysis.issue_times or []),
+            "clean_description": analysis.clean_description or "", "description": analysis.description or "",
+            "subject": analysis.subject or "", "issue_type": analysis.issue_type or "",
+            "attachment_time": analysis.attachment_time or "", "env_detail": dict(analysis.env_detail or {}),
+            "captures": rows, "attachment_list": list(getattr(case_ctx, "attachment_list", None) or []),
+        }
+
+    def _decode_capture(self, capture) -> str:
+        """Decode one more capture of the archive for the investigation (the same decoders the analysis
+        uses); returns the decoded log's path, or an empty string."""
+        if capture.kind == "bt":
+            from services.etl_parser.bt_parser import find_ready_hci
+            return find_ready_hci(capture.etl_path) or self._decode_bt(capture.etl_path) or ""
+        log_path = capture.etl_path + ".log"
+        if not os.path.exists(log_path):
+            self._decode_etl(capture.etl_path)
+        return log_path if os.path.exists(log_path) else ""
 
     def _run_agent(self, analysis: CaseAnalysis, *, max_steps: int) -> None:
         agent = self._build_agent(analysis.wifi_or_bt)

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
+import re
 import secrets
 import tempfile
 import threading
+import time
 import weakref
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -19,6 +22,9 @@ from .investigation_store import InvestigationStore
 
 class DemoDisconnected(Exception):
     pass
+
+
+REPLAY_STEP_DELAY_S = 0.6     # pace between replayed steps so the robots visibly "play", not flash
 
 
 def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
@@ -151,6 +157,54 @@ def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
                 disconnected.set()
 
         threading.Thread(target=worker, daemon=True, name="investigation-web-run").start()
+        return Response(stream_with_context(generate()), mimetype="application/x-ndjson",
+                        headers={"X-Accel-Buffering": "no"})
+
+    @app.post("/replay")
+    def replay():
+        """Play back a case Handsfree already ran in the background (AVATAR_INVESTIGATION_PARALLEL=1):
+        reads the saved step events and final state from disk and streams them in the same shape as
+        /run, so the robots show what already happened. Never runs a model and never changes anything."""
+        origin = request.headers.get("Origin")
+        if (origin and (origin == "null" or urlsplit(origin).netloc.casefold() != request.host.casefold())):
+            return jsonify(error="Cross-origin request refused"), 403
+        if not secrets.compare_digest(request.headers.get("X-Demo-Token", ""), token):
+            return jsonify(error="Reload this page before running"), 403
+        data = request.get_json(silent=True)
+        case_nbr = str((data or {}).get("case_nbr") or "").strip()
+        if not case_nbr or not re.fullmatch(r"[A-Za-z0-9]+", case_nbr):
+            return jsonify(error="Enter a case number (letters and digits only)"), 400
+        from . import investigation_parallel
+        inv_root = investigation_parallel.investigation_root(os.environ)
+        state = InvestigationStore(inv_root).load(case_nbr)
+        if state is None:
+            return jsonify(error=f"No saved investigation state for case {case_nbr}. Run it from Handsfree "
+                                 "first with AVATAR_INVESTIGATION_PARALLEL=1."), 404
+        events, result = investigation_parallel.load_replay(inv_root, case_nbr)
+        if result is None:
+            result = {
+                "mode": "PARALLEL_REPLAY", "selected_route": state.route, "final_route": state.route,
+                "events": [state.status], "state": state.model_dump(mode="json"),
+                "reviewer_draft": (state.review_draft.body if state.review_draft else
+                                   "No step log was saved for this run; showing the saved case state only."),
+                "review_required": bool(state.review_draft and state.review_draft.review_required),
+            }
+        if not events:
+            events = [{"role": "ORCHESTRATOR", "phase": "completed",
+                       "message": "No step-by-step log was saved for this run; showing the final state only.",
+                       "state": state.status, "round": state.current_round}]
+
+        def generate():
+            newline = "\n"
+            yield json.dumps({"type": "progress", "role": "SYSTEM", "phase": "started",
+                              "message": f"Replaying the saved run for case {case_nbr}"},
+                             ensure_ascii=False) + newline
+            for event in events:
+                yield json.dumps({"type": "progress", **event}, ensure_ascii=False) + newline
+                time.sleep(REPLAY_STEP_DELAY_S)
+            yield json.dumps({"type": "result", "result": result}, ensure_ascii=False) + newline
+            yield json.dumps({"type": "end"}) + newline
+
         return Response(stream_with_context(generate()), mimetype="application/x-ndjson",
                         headers={"X-Accel-Buffering": "no"})
 

@@ -133,6 +133,21 @@ class TestEchoInvestigation(unittest.TestCase):
         self.assertNotIn('"source_reference": "history/0"', prompts[0])
         self.assertIn('"source_reference": "history/10"', prompts[0])
 
+    def test_earlier_comments_of_a_resumed_case_are_given_to_echo_as_context(self):
+        from services.handsfree.investigation_contracts import CustomerInput
+        from services.handsfree.investigation_controller import resume_with_comment
+        waiting = self.state.model_copy(update={"status": "WAITING_CUSTOMER"})
+        resumed = route_case(resume_with_comment(
+            waiting, CustomerInput(comment_id="COMMENT-02", source_reference="c2", text="Here is the log"),
+            run_id="RUN-02", source_snapshot="snap-2"), "DEBUG_REQUIRED")
+        prompts = []
+        response = json.dumps({"status": "INCONCLUSIVE", "reason": "Limited", "next_step": "Review"})
+        plan_next_step(resumed, ask=lambda prompt: prompts.append(prompt) or response)
+        self.assertIn('"earlier_customer_comments": ["Please investigate"]', prompts[0])
+        self.assertIn('"customer_comment": "Here is the log"', prompts[0])
+        plan_next_step(self.state, ask=lambda prompt: prompts.append(prompt) or response)
+        self.assertIn('"earlier_customer_comments": []', prompts[1])
+
     def test_controller_commits_request_and_usage_in_one_revision(self):
         response = json.dumps({"status": "NEED_EVIDENCE", "reason": "Check the channel",
                                "requested_fact": "Channel", "search_hints": ["channel"],

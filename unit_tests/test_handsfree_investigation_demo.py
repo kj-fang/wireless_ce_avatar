@@ -10,11 +10,17 @@ from services.handsfree.investigation_store import InvestigationStore
 from unit_tests.test_handsfree_investigation_question import fake_llm as classifier_llm
 
 
+REWRITE_TEXT = "**Answer**\n- Customer-safe rewrite of the Echo result"
+
+
 def fake_llm(output):
     llm = classifier_llm(output)
     classifier = llm.client.chat.completions.create
 
     def create(**kwargs):
+        if kwargs["messages"][-1]["content"].startswith("Rewrite "):
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content=REWRITE_TEXT))], usage=None)
         prompt = kwargs["messages"][0]["content"]
         if "\nCANDIDATES:\n" not in prompt:
             return classifier(**kwargs)
@@ -50,7 +56,9 @@ class TestInvestigationDemo(unittest.TestCase):
             self.assertEqual(stored.review_draft.technical_review_status, "PENDING")
             self.assertEqual(stored.agent_decisions[-1].decision, "DRAFT_READY_FOR_REVIEW")
             self.assertEqual(stored.agent_decisions[-1].agent, "ORCHESTRATOR")
-            self.assertEqual(len(stored.usage_calls), 2)
+            self.assertEqual(len(stored.usage_calls), 3)
+            self.assertEqual(stored.usage_calls[-1].role, "REPLY_WRITER")
+            self.assertEqual(stored.agent_decisions[-1].usage_call_ids, [stored.usage_calls[-1].call_id])
 
     def test_investigation_returns_to_orchestrator_with_partial_results(self):
         llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Failure"}))
@@ -66,7 +74,7 @@ class TestInvestigationDemo(unittest.TestCase):
         self.assertIn("Collect the failure log", result["reviewer_draft"])
         self.assertIn("Failure log", result["reviewer_draft"])
         self.assertEqual(result["state"]["review_draft"]["technical_review_status"], "PENDING")
-        self.assertEqual(len(result["state"]["usage_calls"]), 2)
+        self.assertEqual(len(result["state"]["usage_calls"]), 3)
 
     def test_debug_run_analyzes_local_wifi_log_then_returns_findings_to_echo(self):
         from services.handsfree.investigation_log_analyzer import analyze_with_beacon_agent
@@ -106,13 +114,13 @@ class TestInvestigationDemo(unittest.TestCase):
         self.assertIn("Unverified disconnect interpretation", result["reviewer_draft"])
         self.assertIn("Unverified disconnect interpretation", prompts[1])
         self.assertEqual([item["role"] for item in result["state"]["usage_calls"]],
-                 ["ORCHESTRATOR", "INVESTIGATION", "LOG_ANALYZER", "INVESTIGATION"])
+                 ["ORCHESTRATOR", "INVESTIGATION", "LOG_ANALYZER", "INVESTIGATION", "REPLY_WRITER"])
         log_events = [event for event in updates if event["role"] == "LOG_ANALYZER"]
         self.assertEqual([event["phase"] for event in log_events], ["started", "completed"])
         self.assertEqual(len(log_events[-1]["usage_calls"]), 1)
         starts = [event["role"] for event in updates if event["phase"] == "started"]
         self.assertEqual(starts, ["ORCHESTRATOR", "INVESTIGATION", "EVIDENCE_RETRIEVAL",
-                      "LOG_ANALYZER", "INVESTIGATION", "ORCHESTRATOR"])
+                      "LOG_ANALYZER", "INVESTIGATION", "ORCHESTRATOR", "ORCHESTRATOR"])
         self.assertEqual(log_events[0]["message"], "Inspect Wi-Fi disconnect markers")
 
     def test_question_route_does_not_dispatch_attached_log(self):
@@ -207,7 +215,8 @@ class TestInvestigationDemo(unittest.TestCase):
             self.assertEqual(result["state"]["status"], "COMPLETED")
             self.assertIn("Echo documentation answer", result["reviewer_draft"])
             self.assertIn("Document 1", result["reviewer_draft"])
-            self.assertEqual([usage["role"] for usage in result["state"]["usage_calls"]], ["ORCHESTRATOR", "QUESTION_ANSWER"])
+            self.assertEqual([usage["role"] for usage in result["state"]["usage_calls"]],
+                             ["ORCHESTRATOR", "QUESTION_ANSWER", "REPLY_WRITER"])
             self.assertTrue(result["review_required"])
 
     def test_progress_events_surround_actual_question_work(self):
@@ -223,8 +232,11 @@ class TestInvestigationDemo(unittest.TestCase):
         self.assertEqual([(item["role"], item["phase"]) for item in updates], [
             ("ORCHESTRATOR", "started"), ("ORCHESTRATOR", "completed"),
             ("QUESTION_ANSWER", "started"), ("QUESTION_ANSWER", "completed"),
-            ("ORCHESTRATOR", "started"), ("ORCHESTRATOR", "completed"),
+            ("ORCHESTRATOR", "started"), ("ORCHESTRATOR", "completed"),  # writing the customer-safe reply
+            ("ORCHESTRATOR", "started"), ("ORCHESTRATOR", "completed"),  # assembling the draft
         ])
+        self.assertEqual(updates[5]["step"], "REPLY_READY")
+        self.assertEqual(updates[5]["usage"]["role"], "REPLY_WRITER")
         self.assertEqual(updates[3]["answer"], "Echo answer")
         self.assertEqual(updates[-1]["step"], "DRAFT_READY")
         self.assertEqual(updates[-1]["technical_review_status"], "PENDING")
@@ -234,6 +246,7 @@ class TestInvestigationDemo(unittest.TestCase):
         outputs = iter([
             '{"route":"QUESTION","reason":"Documentation question"}',
             '{"status":"ANSWERED","reason":"Echo provided an answer"}',
+            "Answer:\n1. UHB support depends on the platform BIOS.",
         ])
         llm = fake_llm("")
         llm.client.chat.completions.create = lambda **kwargs: SimpleNamespace(
@@ -247,7 +260,7 @@ class TestInvestigationDemo(unittest.TestCase):
             self.assertEqual(result["state"]["echo_answers"][0]["answer"], original)
             self.assertIn(original, result["reviewer_draft"])
             self.assertEqual([usage["role"] for usage in result["state"]["usage_calls"]],
-                             ["ORCHESTRATOR", "QUESTION_ANSWER", "QUESTION_FORMATTER"])
+                             ["ORCHESTRATOR", "QUESTION_ANSWER", "QUESTION_FORMATTER", "REPLY_WRITER"])
 
     def test_manual_debug_route_runs_echo_plan_and_text_retrieval(self):
         llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Failure"}))
@@ -347,6 +360,9 @@ class TestInvestigationDemo(unittest.TestCase):
             self.assertEqual(result["state"]["current_round"], 3)
             self.assertEqual(len(result["state"]["evidence_requests"]), 3)
             self.assertEqual(result["state"]["stop_reason"], "Investigation round limit reached")
+            # Out of rounds: the customer is asked for the standard information, with no extra model call.
+            self.assertIn("To continue, please provide:", result["reviewer_draft"])
+            self.assertFalse(any(call["role"] == "REPLY_WRITER" for call in result["state"]["usage_calls"]))
 
     def test_literal_no_match_is_not_claimed_as_absent_evidence(self):
         llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Failure"}))
@@ -388,6 +404,47 @@ class TestInvestigationDemo(unittest.TestCase):
             self.assertIn('"last_search_produced_no_new_evidence": true', prompts[2])
             self.assertIn("Request the failure log", result["reviewer_draft"])
 
+    def test_a_new_customer_comment_continues_the_waiting_case(self):
+        llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Failure"}))
+        ask_for_log = json.dumps({"status": "NEED_CUSTOMER_INPUT", "reason": "No log supplied",
+                                  "missing_information": ["Failure log"], "next_step": "Request the failure log"})
+        search = json.dumps({"status": "NEED_EVIDENCE", "reason": "Look in the new comment",
+                             "requested_fact": "Failure channel", "search_hints": ["channel"],
+                             "next_step": "Check the new comment"})
+        prompts = []
+        with tempfile.TemporaryDirectory() as root:
+            first = run_manual_question("Wi-Fi disconnects", Path(root), llm=llm,
+                                        ask_investigation=lambda prompt: ask_for_log)
+            self.assertEqual(first["state"]["status"], "WAITING_CUSTOMER")
+            replies = iter([search, ask_for_log])
+            seen = []
+            second = run_manual_question("It fails on channel 100", Path(root), llm=llm, resume=True,
+                                         progress=seen.append,
+                                         ask_investigation=lambda prompt: prompts.append(prompt) or next(replies))
+            state = second["state"]
+            self.assertEqual((state["run_id"], state["input_revision"]), ("MANUAL-RUN-2", 1))
+            self.assertEqual([item["text"] for item in state["previous_inputs"]], ["Wi-Fi disconnects"])
+            self.assertEqual(state["customer_input"]["text"], "It fails on channel 100")
+            self.assertEqual(second["events"][0], "WAITING_CUSTOMER")
+            resumed = [event for event in seen if event.get("step") == "RESUMED"]
+            self.assertEqual(len(resumed), 1)
+            self.assertIn("MANUAL-RUN-2", resumed[0]["message"])
+            self.assertIn("1 earlier comment(s)", resumed[0]["message"])
+            self.assertIn('"earlier_customer_comments": ["Wi-Fi disconnects"]', prompts[0])
+            self.assertEqual([item["source_reference"] for item in state["evidence_items"]], ["manual/comment"])
+            self.assertEqual(InvestigationStore(Path(root)).load("MANUAL001").run_id, "MANUAL-RUN-2")
+            self.assertTrue(any(item["decision"] == "RUN_RESUMED" for item in state["agent_decisions"]))
+
+    def test_resume_without_an_earlier_case_or_with_the_wrong_status_is_refused(self):
+        llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Failure"}))
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(ValueError):
+                run_manual_question("More details", Path(root), llm=llm, resume=True)
+            blocked = run_manual_question("Wi-Fi disconnects", Path(root), llm=fake_llm("invalid"))
+            self.assertNotIn(blocked["state"]["status"], {"WAITING_CUSTOMER", "COMPLETED"})
+            with self.assertRaises(ValueError):
+                run_manual_question("More details", Path(root), llm=llm, resume=True)
+
     def test_manual_question_echo_can_fall_back_to_debug(self):
         llm = fake_llm(json.dumps({"route": "QUESTION", "reason": "Question"}))
         answer = json.dumps({"status": "DEBUG_REQUIRED", "reason": "Case specific"})
@@ -416,7 +473,11 @@ class TestInvestigationDemo(unittest.TestCase):
             self.assertEqual(result["selected_route"], "QUESTION")
             self.assertEqual(result["state"]["status"], "BLOCKED")
             self.assertEqual(result["state"]["usage_calls"][-1]["status"], "FAILED")
-            self.assertNotIn("Echo answer:", result["reviewer_draft"])
+            # Like handsfree: no rewrite for an unanswered question, a manual-review notice instead.
+            self.assertIn("Manual review is required.", result["reviewer_draft"])
+            self.assertIn("Raw Echo answer:\n(no answer returned)", result["reviewer_draft"])
+            self.assertEqual([usage["role"] for usage in result["state"]["usage_calls"]],
+                             ["ORCHESTRATOR", "QUESTION_ANSWER"])
 
     def test_manual_clarification_does_not_call_echo(self):
         llm = fake_llm(json.dumps({"route": "NEED_CLARIFICATION", "reason": "Unclear"}))
@@ -424,7 +485,10 @@ class TestInvestigationDemo(unittest.TestCase):
             result = run_manual_question("Help", Path(root), llm=llm,
                                          ask_question=lambda prompt: self.fail("must not call Echo"))
             self.assertEqual(result["state"]["status"], "WAITING_CUSTOMER")
-            self.assertIn("clarify", result["reviewer_draft"])
+            # The classifier's reason is kept and the customer request is written from it.
+            self.assertEqual(result["state"]["stop_reason"], "Unclear")
+            self.assertIn("Customer-safe rewrite of the Echo result", result["reviewer_draft"])
+            self.assertIn("  - Unclear", result["reviewer_draft"])
 
 
 if __name__ == "__main__":

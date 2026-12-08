@@ -265,11 +265,15 @@ def _timestamp_key(raw: Any) -> str:
 
 
 def request_classification_source(description: str, comments: Any,
-                                  trigger_update: str = "") -> dict:
-    """Exact auto-scan comment when synced; otherwise latest customer update."""
+                                  trigger_update: str = "", any_author: bool = False) -> dict:
+    """Exact auto-scan comment when synced; otherwise latest customer update.
+
+    `any_author` is a test-only override (default False): it widens "customer" to any comment author, so
+    a tester's own Intel-authored comment on a test case can drive classification. It must never be set
+    true for a real case — an Intel note would then be classified and acted on as if the customer wrote it."""
     rows = _normalize_comments(comments)
     customer_rows = [row for row in rows
-                     if row["author"].strip().lower().startswith(_CUSTOMER_AUTHOR_PREFIXES)]
+                     if any_author or row["author"].strip().lower().startswith(_CUSTOMER_AUTHOR_PREFIXES)]
     trigger_key = _timestamp_key(trigger_update)
     matched = next((row for row in reversed(customer_rows)
                     if trigger_key and _timestamp_key(row["ts"]) == trigger_key), None)
@@ -406,7 +410,7 @@ def read_case_history(llm, *, subject: str, description: str,
         if d.get("subcategories")) or "      (none)"
     normalized_description = (description or "").strip()[:_MAX_DESC_CHARS] or "(empty)"
     classification_source = request_classification_source(
-        description, comments, trigger_update=trigger_update)
+        description, comments, trigger_update=trigger_update, any_author=any_author)
     classification = (dict(request_classification)
                       if request_classification is not None
                       else classify_customer_request(llm, classification_source))

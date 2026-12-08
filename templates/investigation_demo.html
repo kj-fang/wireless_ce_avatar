@@ -29,6 +29,14 @@
         <div class="form-footer"><span>Case text is sent to the configured Claude and Echo services.</span><button class="run-button" id="run-button" type="submit"><span aria-hidden="true">&#9654;</span> Run</button></div>
       </form>
     </section>
+    <section class="replay-section" aria-label="Replay a case run by Handsfree">
+      <form id="replay-form">
+        <div class="section-heading"><h2>…or replay a case Handsfree already ran</h2></div>
+        <label class="latest">Case number<input type="text" id="replay-case-nbr" placeholder="e.g. 01009610"></label>
+        <span class="field-note">Needs AVATAR_INVESTIGATION_PARALLEL=1 on the Handsfree server; reads its saved result only, runs no model.</span>
+        <div class="form-footer"><button class="run-button" id="replay-button" type="submit"><span aria-hidden="true">&#9654;</span> Replay</button></div>
+      </form>
+    </section>
     <section class="flow-section" aria-label="Agent workflow">
       <div class="section-heading"><h2>Agent workflow</h2><div class="legend"><span><i class="ready-dot"></i>Ready</span><span><i class="working-dot"></i>Working</span><span><i class="done-dot"></i>Complete</span></div></div>
       <div class="flow-layout">

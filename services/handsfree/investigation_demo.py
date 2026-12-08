@@ -19,10 +19,15 @@ from .investigation_controller import (
     finish_investigation, request_evidence, resume_with_comment, route_case,
 )
 from .investigation_echo import plan_next_step
-from .investigation_log_analyzer import MAX_WIFI_LOG_CHARS, analyze_with_beacon_agent, load_beacon_skills
+from .investigation_log_analyzer import (
+    MAX_WIFI_LOG_CHARS, analyze_with_beacon_agent, analyze_with_formal_agent, load_beacon_skills,
+)
 from .investigation_question import answer_question, classify_input
 from .investigation_reply import reply_kind, write_customer_reply
-from .investigation_retrieval import TextSource, evaluate_text_batches, retrieve_log_candidate, retrieve_text_evidence
+from .investigation_retrieval import (
+    TextSource, evaluate_text_batches, no_log_available, retrieve_log_candidate, retrieve_log_file_candidate,
+    retrieve_text_evidence,
+)
 from .investigation_store import InvestigationStore
 
 
@@ -155,10 +160,15 @@ def run_echo_sample(root: Path, *, ask: Callable[[str], str] | None = None) -> d
 def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask_investigation=None,
                         history: list[str] | None = None, description: str = "",
                         log_text: str = "", log_domain: str = "wifi", resume: bool = False,
+                        case_id: str = "MANUAL001", trigger: CustomerInput | None = None,
+                        source_snapshot: str | None = None, log_source=None,
                         progress: Callable[[dict], None] | None = None) -> dict:
     """Run one manual case. With resume=True the comment is a new customer comment on the case a
     previous call left in `root` (waiting for the customer or completed): a new audited run that keeps
-    the earlier evidence and sees the earlier comments."""
+    the earlier evidence and sees the earlier comments. `case_id`, `trigger` (the exact customer comment) and
+    `source_snapshot` let the parallel runner use real case identity instead of the demo defaults.
+    `log_source` (a LogSource) is the case's real decoded log: the Investigator's log requests are then
+    served from it and analyzed by Handsfree's own agent, instead of from a pasted `log_text`."""
     comment = comment.strip()
     if not comment:
         raise ValueError("question must not be empty")
@@ -175,15 +185,16 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         raise ValueError("log domain must be wifi or bt")
     store = InvestigationStore(root)
     if resume:
-        state = store.load("MANUAL001")
+        state = store.load(case_id)
         if state is None:
             raise ValueError("There is no earlier case to continue; run a case first")
     else:
         now = datetime.now(timezone.utc)
         state = CaseState.model_validate({
-            "case_id": "MANUAL001", "run_id": "MANUAL-RUN",
-            "customer_input": {"comment_id": "MANUAL-COMMENT", "source_reference": "manual/comment", "text": comment},
-            "created_at": now, "updated_at": now, "source_snapshot": "manual-snapshot",
+            "case_id": case_id, "run_id": "MANUAL-RUN",
+            "customer_input": (trigger.model_dump() if trigger is not None else
+                               {"comment_id": "MANUAL-COMMENT", "source_reference": "manual/comment", "text": comment}),
+            "created_at": now, "updated_at": now, "source_snapshot": source_snapshot or "manual-snapshot",
         })
         store.save(state, expected_revision=None)
     events = [state.status]
@@ -198,8 +209,9 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         number = len(state.previous_inputs) + 2
         earlier = [item.text for item in [*state.previous_inputs, state.customer_input]]
         state = persist(resume_with_comment(
-            state, CustomerInput(comment_id=f"MANUAL-COMMENT-{number}", source_reference="manual/comment", text=comment),
-            run_id=f"MANUAL-RUN-{number}", source_snapshot=f"manual-snapshot-{number}"))
+            state, trigger or CustomerInput(comment_id=f"MANUAL-COMMENT-{number}",
+                                            source_reference="manual/comment", text=comment),
+            run_id=f"MANUAL-RUN-{number}", source_snapshot=source_snapshot or f"manual-snapshot-{number}"))
     sources = [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
                           source_reference=f"manual/earlier/{index}", text=text)
                for index, text in enumerate(earlier, 1)]
@@ -215,7 +227,10 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         available_types.append("OTHER")
     source_counts = {source_type: sum(source.source_type == source_type for source in sources)
                      for source_type in available_types}
-    if log_text.strip():
+    if log_source is not None:
+        available_types.append("LOG_FILE")
+        source_counts["LOG_FILE"] = 1
+    elif log_text.strip():
         available_types.append("LOG_FILE")
         source_counts["LOG_FILE"] = 1
 
@@ -230,6 +245,59 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                f"{len(earlier)} earlier comment(s), {len(state.evidence_items)} evidence item(s) and "
                f"{len(state.agent_decisions)} earlier decision(s) kept; round count restarts at 0",
                step="RESUMED", model_usage="NO_MODEL_CALL")
+    def file_log_step(request) -> None:
+        """One Investigator log request, served from the case's real decoded log."""
+        nonlocal state
+        asked = request.log_capture_id or ""
+        if asked:
+            report("EVIDENCE_RETRIEVAL", "started",
+                   f"The Investigator asks for capture {asked}: {request.log_capture_reason}",
+                   step="CAPTURE_SWITCH")
+        capture, why = log_source.prepare(request.log_capture_id)
+        if capture is None:
+            reason = (f"{why} Other captures in this archive: "
+                      f"{log_source.other_captures_text(exclude=asked or log_source.current_id)}. "
+                      "This does not show that the evidence is absent from the case.")
+            state = persist(apply_retrieval(state, request.request_id, no_log_available(
+                state, request, case_id=state.case_id, reason=reason)))
+            report("EVIDENCE_RETRIEVAL", "completed", reason, search_status="NOT_FOUND",
+                   model_usage="NO_MODEL_CALL")
+            return
+        facts = log_source.facts(capture)
+        retrieval = retrieve_log_file_candidate(
+            state, request, case_id=state.case_id,
+            source_reference=f"{capture.capture_id} (analysis {state.current_round})", facts=facts)
+        state = persist(apply_retrieval(state, request.request_id, retrieval))
+        candidate = retrieval.log_candidates[0]
+        report("EVIDENCE_RETRIEVAL", "completed",
+               f"Found the case log: capture {capture.capture_id} ({facts.lines:,} lines)",
+               model_usage="NO_MODEL_CALL", evidence_id=candidate.evidence_id,
+               source_reference=candidate.source_reference)
+        handoff = log_analysis_handoff(state, candidate.evidence_id)
+        report("LOG_ANALYZER", "started", handoff.analysis_objective,
+               source_reference=handoff.source_reference, evidence_id=handoff.evidence_id)
+        try:
+            log_output, log_usage = analyze_with_formal_agent(
+                log_source, capture, handoff, state, llm, request=request)
+        except Exception:
+            log_usage = []
+            log_output = LogAnalyzerOutput(
+                schema_version="1", case_id=state.case_id, run_id=state.run_id,
+                handoff_id="log-agent-error", state_revision=state.revision,
+                role="LOG_ANALYZER", status="ERROR",
+                reason="The Beacon Log Agent could not process this log.",
+            )
+        state = persist(apply_log_analysis(state, log_output, usage_calls=log_usage))
+        finding = log_output.finding
+        report("LOG_ANALYZER", "completed" if log_output.status == "COMPLETE" else "failed",
+               log_output.reason or "Beacon Log Agent analysis completed; human review required",
+               source_reference=handoff.source_reference, evidence_id=handoff.evidence_id,
+               observations=[item.model_dump(mode="json") for item in finding.observations] if finding else [],
+               interpretations=finding.interpretations if finding else [],
+               unknowns=finding.unknowns if finding else [],
+               usage_calls=[item.model_dump(mode="json") for item in log_usage],
+               model_usage=None if log_usage else "NO_MODEL_CALL")
+
     report("ORCHESTRATOR", "started", "Classifying the latest customer comment")
     classification = classify_input(state, llm)
     decision = classification.decision
@@ -255,13 +323,17 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
     while state.status == "INVESTIGATING":
         report("INVESTIGATION", "started", "Asking Echo to select the next investigation action")
         plan = plan_next_step(state, ask=ask_investigation, available_source_types=tuple(available_types),
-                              available_source_counts=source_counts)
+                              available_source_counts=source_counts,
+                              log_inventory=log_source.inventory() if log_source is not None else None)
         state = persist(apply_investigation_plan(state, plan.output, plan.usage))
         report("INVESTIGATION", "failed" if plan.output.status == "BLOCKED" else "completed",
                plan.output.reason, next_step=plan.output.next_step, usage=plan.usage.model_dump(mode="json"))
         if state.status == "RETRIEVING":
             request = state.evidence_requests[-1]
             report("EVIDENCE_RETRIEVAL", "started", request.requested_fact, search_hints=request.search_hints)
+            if request.source_types == ["LOG_FILE"] and log_source is not None:
+                file_log_step(request)
+                continue
             if request.source_types == ["LOG_FILE"]:
                 retrieval = retrieve_log_candidate(
                     state, request, case_id=state.case_id,

@@ -729,32 +729,7 @@ class LLM_helper:
             json_match = re.search(r'\{.*\}|\{.*', raw_output, re.DOTALL)
             if json_match:
                 json_str = json_match.group(0)
-                try:
-                    result = json.loads(json_str)
-                except json.JSONDecodeError:
-                    try:
-                        response = self.client.chat.completions.create(
-                            model=self.model,
-                            messages=[
-                                {"role": "system", "content": system_content},
-                                {"role": "user", "content": user_content},
-                                {"role": "assistant", "content": raw_output},
-                                {"role": "user", "content": "The response is invalid JSON. Return the corrected complete JSON object only, preserving the original information."},
-                            ],
-                            max_tokens=3000,
-                        )
-                    except Exception as retry_error:
-                        print(f"Failed to correct invalid JSON: {retry_error}")
-                        return (raw_output, operation_usage) if return_usage else raw_output
-                    self.accumulate_usage(operation_usage, getattr(response, "usage", None))
-                    corrected_output = response.choices[0].message.content
-                    corrected_match = re.search(r'\{.*\}', corrected_output or "", re.DOTALL)
-                    try:
-                        result = json.loads(corrected_match.group(0)) if corrected_match else None
-                    except json.JSONDecodeError:
-                        result = None
-                    if not isinstance(result, dict):
-                        return (raw_output, operation_usage) if return_usage else raw_output
+                result = json.loads(json_str)
                 if classification_result:
                     result["Classification"] = classification_result
                 else:

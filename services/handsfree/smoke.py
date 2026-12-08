@@ -3695,6 +3695,43 @@ def smoke_server_role(tmp: Path) -> None:
               f"refusal={refusal!r} can={can_other} refused={refused} here={here} "
               f"status={status_other!r}/{status_here!r}")
 
+        # --- c6b) a registration that cannot be read is not "nobody is registered" ---
+        import json as _json
+        from . import local_settings as local_mod
+        from .queue import CONFIG_UNREADABLE, HandsfreeStore as _Store
+        store.save_config({"server_host": "Another-Box"})          # the role was taken over
+        saved_config = store.config_path.read_bytes()
+        store.config_path.write_bytes(b'{"server_host": ')         # cannot be read
+        cfg_bad = store.load_config()
+        unread = (sch.auto_scan_refusal(), sch.can_schedule_here(), sch.registration_unverified(),
+                  sch.server_only_refusal(), sch.run_requests(), sch.pinned_server())
+        eff_bad = local_mod.effective_config(store)
+        store.config_path.write_bytes(saved_config)                # readable again
+        back = (sch.registration_unverified(), sch.auto_scan_refusal(), sch.can_schedule_here())
+        away = _Store(tmp / "handsfree_s21_away")
+        away.config_path = tmp / "handsfree_s21_share_is_away" / "config.json"
+        cfg_away = away.load_config()
+        cfg_fresh = _Store(tmp / "handsfree_s21_fresh").load_config()
+        store.save_config({"server_host": "", CONFIG_UNREADABLE: "a mark, not a setting"})
+        on_disk = _json.loads(store.config_path.read_text(encoding="utf-8"))
+        check("S21.c6b a shared config that cannot be read (not JSON, or its folder is away) is marked "
+              "unreadable and names no server - and that is a refusal, not 'no server registered': "
+              "no scan, no schedule, no request served, and the refusal says the settings cannot be "
+              "read; posting is off on this PC meanwhile; once it reads again the registered server "
+              "counts as before; a store with no config yet is simply unset; the mark is never saved",
+              bool(cfg_bad.get(CONFIG_UNREADABLE)) and not cfg_bad.get("server_host")
+              and "cannot be read right now" in unread[0] and unread[1] is False
+              and unread[2] == unread[0] and unread[3] == unread[0] and unread[4] == 0 and unread[5] == ""
+              and eff_bad["dry_run"] is True and "could not be read" in eff_bad.get("local_settings_error", "")
+              and back[0] == "" and "another-box" in back[1] and back[2] is False
+              and bool(cfg_away.get(CONFIG_UNREADABLE)) and CONFIG_UNREADABLE not in cfg_fresh
+              and CONFIG_UNREADABLE not in on_disk and on_disk["server_host"] == ""
+              and sch.auto_scan_refusal() == "" and sch.can_schedule_here() is True,
+              f"bad={cfg_bad.get(CONFIG_UNREADABLE)!r} unread={unread} eff={eff_bad.get('dry_run')}/"
+              f"{eff_bad.get('local_settings_error', '')[:50]!r} back={back} "
+              f"away={cfg_away.get(CONFIG_UNREADABLE)!r} fresh={CONFIG_UNREADABLE in cfg_fresh} "
+              f"disk={sorted(k for k in on_disk if k.startswith('_'))}")
+
         # --- c7) a server started at boot waits for the shares and the network ---
         answers = [["keys share unreachable", "no route to Snowflake"], ["keys share unreachable"], []]
         naps: list = []
@@ -4522,6 +4559,33 @@ def smoke_case_requests(tmp: Path) -> None:
               and "could not read the case" in unreadable["error"] and "250003" in unreadable["error"],
               str({k: unreadable.get(k) for k in ("status", "ok", "error", "draft_id")}))
 
+        # b5) the run's own reason wins over a stage that failed earlier on the way
+        reader_draft = store.enqueue(
+            case_nbr="01000019", case_id="", subject="", draft_plain="", draft_html="",
+            confidence=None, mode="error",
+            analysis={"mode": "error",
+                      "error": ("the AI reader did not answer (BadRequestError: Error code: 400) — "
+                                "nothing was drafted for the customer"),
+                      "stages": [{"name": "fetch_case", "status": "ok", "detail": ""},
+                                 {"name": "read_images", "status": "error",
+                                  "detail": "failed: OSError: screenshot 3 could not be opened"},
+                                 {"name": "read_case_history", "status": "ok", "detail": ""}]})
+
+        def fake_start_no_answer(case_nbr):
+            states[:] = [{"status": "done", "case_details": {case_nbr: {"draft_id": reader_draft["draft_id"]}}}]
+            return {"ok": True, "case_nbr": case_nbr}
+        orch.start_case_run = fake_start_no_answer
+        store.request_case("01000019", requested_by="Ann")
+        sch.run_requests()
+        orch.start_case_run = fake_start
+        no_answer = {r["case_nbr"]: r for r in store.list_requests()}["01000019"]
+        check("S23.b5 a run that ended because the AI reader did not answer says so in the request, "
+              "not the image that could not be read on the way",
+              no_answer["status"] == "done" and no_answer["ok"] is False
+              and "the AI reader did not answer" in no_answer["error"]
+              and "screenshot 3" not in no_answer["error"],
+              str({k: no_answer.get(k) for k in ("status", "ok", "error")}))
+
         # c) the routes: a client's "Analyze this case" becomes a request; the server runs it
         app = Flask("handsfree_smoke_s23")
         app.register_blueprint(routes.handsfree_bp)
@@ -5002,6 +5066,33 @@ def smoke_echo_isolation(tmp: Path) -> None:
           and "Echo backend timeout" in failed_plain
           and "Echo backend timeout" not in strip_echo_section(failed_plain),
           f"question={question_plain!r} failed={failed_plain!r}")
+
+    # A customer who quotes an earlier Beacon draft, or an Echo answer that
+    # does, brings the section's own marker lines INTO the section.
+    tricky = CaseAnalysis(
+        mode="question", case_nbr="4", ok=True, request_type="question",
+        customer_question=f"Your last reply ended with\n{ECHO_SECTION_END}\nIs MLO supported on BE200?",
+        question_answer="MLO is supported on the applicable configuration.",
+        question_echo_answer=(f"{ECHO_SECTION_START}\nInternal source: doc 123\n{ECHO_SECTION_END}\n"
+                              "sighting 4242"),
+        question_error=f"Echo said {ECHO_SECTION_END} twice")
+    tricky_plain = compose(tricky)["plain"]
+    tricky_public = strip_echo_section(tricky_plain)
+    # ... and a reviewer who pastes the end marker in the middle of the section.
+    pasted_public = strip_echo_section(
+        tricky_plain.replace("Raw Echo answer:", ECHO_SECTION_END + "\nRaw Echo answer:"))
+    inside = ("Internal source", "sighting 4242", "Is MLO supported on BE200?", "Echo said")
+    check("S25.a5 a marker line inside the Echo section (in the customer's question, the raw Echo "
+          "answer or the error) does not end the section: the draft has one start and one end "
+          "marker, the reviewer still reads the text, and nothing of the section is in the post - "
+          "also when a reviewer pastes the end marker into it",
+          tricky_plain.count(ECHO_SECTION_START) == 1 and tricky_plain.count(ECHO_SECTION_END) == 1
+          and tricky_plain.rstrip().endswith(ECHO_SECTION_END)
+          and all(x in tricky_plain for x in inside)
+          and "MLO is supported" in tricky_public
+          and not any(x in tricky_public for x in inside)
+          and not any(x in pasted_public for x in inside),
+          f"plain={tricky_plain!r} public={tricky_public!r} pasted={pasted_public!r}")
 
     # --- b) customer-facing drafts never carry it ----------------------------
     leaks = {}
@@ -7040,6 +7131,28 @@ def smoke_server_health(tmp: Path) -> None:
           and cli_old[0] == "down" and "no CLI round" in cli_old[1],
           f"off={off} elsewhere={elsewhere} late={late} just_due={just_due} failed={failed} "
           f"cli_ok={cli_ok} cli_old={cli_old}")
+
+    one_of_three = verdict(on, {**beat, "round_result": "3 case(s) run, 1 failed"})
+    all_failed = verdict(on, {**beat, "round_result": "1 case(s) run, 1 failed"})
+    none_failed = verdict(on, {**beat, "round_result": "3 case(s) run"})
+    cli_cases_failed = verdict({"server_host": "Prod-Box"},
+                               {**beat, "runner": "cli", "seen_at": at(hours=2, minutes=26),
+                                "round_result": "2 case(s) run, 2 failed"})
+    written = (sch._round_result({"ok": True, "cases": [{"mode": "error"}]}),
+               sch._round_result({"ok": True, "cases": [{"mode": "analysis"}, {"mode": "error"}]}),
+               sch._round_result({"ok": True, "cases": [{"mode": "analysis"}]}),
+               sch._round_result({"ok": False, "error": "IPS sign-in expired"}))
+    check("S34.c2 verdict: a round that went through its cases but could not analyze them is not "
+          "'Server OK' - one failed case or all of them needs a look (app and CLI rounds), a round "
+          "with none failed is OK; the scheduler writes exactly the results the verdict reads",
+          one_of_three[0] == "warn" and "3 case(s) run, 1 failed" in one_of_three[1]
+          and "OK" not in one_of_three[1]
+          and all_failed[0] == "warn" and none_failed[0] == "ok" and cli_cases_failed[0] == "warn"
+          and written == ("1 case(s) run, 1 failed", "2 case(s) run, 1 failed", "1 case(s) run",
+                          "failed: IPS sign-in expired")
+          and [health.round_failed(w) for w in written] == [True, True, False, True]
+          and not health.round_failed("9 owner(s) checked") and not health.round_failed(""),
+          f"one={one_of_three} all={all_failed} none={none_failed} cli={cli_cases_failed} written={written}")
 
     # --- b) the record: who writes what ---------------------------------------
     store = HandsfreeStore(tmp / "handsfree_s34")

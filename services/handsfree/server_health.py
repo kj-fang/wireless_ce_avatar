@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -174,6 +175,19 @@ def round_run(store, trigger: str, runner: str = "app"):
 # --------------------------------------------------------------------------
 # the verdict
 # --------------------------------------------------------------------------
+_CASES_FAILED = re.compile(r"\bcase\(s\) run, [1-9]\d* failed\b")
+
+
+def round_failed(result) -> bool:
+    """A round that needs a look, from its recorded result: it did not run
+    ("failed: <why>"), or it ran and cases in it failed ("3 case(s) run,
+    1 failed"). A case fails when it could not be read or the AI did not
+    answer - the server's trouble, not the case's - so a round where that
+    happened is not "Server OK", however many cases it went through."""
+    result = str(result or "")
+    return result.startswith("failed") or bool(_CASES_FAILED.search(result))
+
+
 def _parse(value) -> Optional[datetime]:
     """An ISO time as an aware datetime (a stamp without zone is local)."""
     try:
@@ -258,7 +272,7 @@ def assess(cfg: dict, record: dict, now: Optional[datetime] = None) -> dict:
     elif runner == "cli":
         if age(finished) > CLI_ROUND_MAX_AGE_S:
             level, label = "down", f"Server {server}: no CLI round for {_span(age(finished))}"
-        elif result.startswith("failed"):
+        elif round_failed(result):
             level, label = "warn", f"Server {server}: {last_round}"
         else:
             level, label = "ok", f"Server {server} OK: {last_round} (CLI rounds)"
@@ -277,7 +291,7 @@ def assess(cfg: dict, record: dict, now: Optional[datetime] = None) -> dict:
         level = "warn"
         label = (f"Server {server} is up, but the round due {_when(next_run, now)} "
                  f"has not started ({_span(late)} late)")
-    elif result.startswith("failed"):
+    elif round_failed(result):
         level = "warn"
         label = f"Server {server}: {last_round}" + (f", {next_round}" if next_round else "")
     else:

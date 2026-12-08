@@ -883,11 +883,13 @@ class LogScopeMixin:
             tiers = [tiers]
         cap = int(budget * 0.4)
         for pattern in tiers:
+            room = cap - used
+            if room <= 0:
+                break                   # the anchors' share is spent
             rx = re.compile(pattern)
             anchors = [i for i, l in enumerate(lines) if rx.search(l) and i not in chosen]
-            room = cap - used
-            if not anchors or room <= 0:
-                break
+            if not anchors:
+                continue                # nothing of this tier in the log: the next tier may match
             cost = sum(size[i] + (size[i + 1] if i + 1 < n else 0) for i in anchors)
             if cost > room:
                 keep = max(1, int(len(anchors) * room / cost))

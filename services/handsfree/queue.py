@@ -43,6 +43,12 @@ VALID_STATUSES = {"pending_review", "approved", "posted", "rejected", "post_fail
 
 _LOCK = threading.Lock()
 
+# HandsfreeStore.load_config puts the reason under this key when config.json
+# is there (or its folder is not reachable) but could not be read. The values
+# next to it are then the defaults, and say nothing about the real settings -
+# above all not who the Beacon server is. Never written to the file.
+CONFIG_UNREADABLE = "_unreadable"
+
 
 class HandsfreeShareUnavailable(RuntimeError):
     """The shared Handsfree folder cannot be reached or written."""
@@ -341,22 +347,50 @@ class HandsfreeStore:
 
     def load_config(self) -> dict:
         """Defaults overlaid with config.json, re-read only when the file's
-        mtime/size changed (a stat is far cheaper than a read on the share)."""
+        mtime/size changed (a stat is far cheaper than a read on the share).
+
+        No config.json in a store that is there: the defaults (nothing was
+        saved yet). A config that could not be read - the share is away, the
+        file is held or is not JSON: the defaults too, marked with
+        CONFIG_UNREADABLE and the reason, so a caller that decides something
+        on a setting (who the server is, dry run) can tell "not set" from
+        "not known"."""
         cfg = dict(self.DEFAULT_CONFIG)
+
+        def unreadable(what: str, e: Exception) -> dict:
+            print(f"[handsfree.queue] config {what} failed: {e}")
+            cfg[CONFIG_UNREADABLE] = f"{type(e).__name__}: {e}"
+            return cfg
+
         try:
             st = os.stat(self.config_path)
-        except FileNotFoundError:
-            return cfg
+        except FileNotFoundError as e:
+            # A share that is away raises this too (the network path was not
+            # found): only a store folder that answers has "no config yet".
+            if self.config_path.parent.is_dir():
+                return cfg
+            return unreadable("stat", e)
         except OSError as e:
-            print(f"[handsfree.queue] config stat failed: {e}")
-            return cfg
+            return unreadable("stat", e)
         key = (st.st_mtime_ns, st.st_size)
         if self._config_cache is None or self._config_cache[0] != key:
+            last: Optional[Exception] = None
+            for _attempt in range(3):
+                # Another PC replacing the file refuses a read for a moment.
+                try:
+                    text = self.config_path.read_text(encoding="utf-8")
+                    break
+                except OSError as e:
+                    last = e
+                    time.sleep(_SHARE_RETRY_DELAY_S)
+            else:
+                return unreadable("read", last)
             try:
-                data = json.loads(self.config_path.read_text(encoding="utf-8"))
-            except Exception as e:
-                print(f"[handsfree.queue] config read failed: {e}")
-                return cfg
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    raise ValueError("not a JSON object")
+            except ValueError as e:
+                return unreadable("read", e)
             self._config_cache = (key, data)
         cfg.update(copy.deepcopy(self._config_cache[1]))
         return cfg
@@ -379,6 +413,7 @@ class HandsfreeStore:
         """Write current + updates over the defaults. The caller holds _LOCK
         and the shared file lock and has read `current` inside them."""
         merged = {**copy.deepcopy(self.DEFAULT_CONFIG), **current, **updates}
+        merged.pop(CONFIG_UNREADABLE, None)      # load_config's mark, not a setting
         _atomic_write(self.config_path, json.dumps(merged, indent=2))
         # Prime the read cache with what was just written: two writes
         # inside one mtime tick with equal sizes would otherwise look

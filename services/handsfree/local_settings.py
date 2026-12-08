@@ -115,6 +115,17 @@ def effective_config(store, shared: Optional[dict] = None) -> dict:
     and post_backend replaced by this PC's own values unless this PC is the
     Beacon server. `settings_scope` says which it is ("pc" / "server")."""
     cfg = dict(shared if shared is not None else store.load_config())
+    from .queue import CONFIG_UNREADABLE
+    if cfg.get(CONFIG_UNREADABLE):
+        # The defaults stand in for the shared settings: nobody knows right
+        # now whether this PC is the server or what its dry run is. Nothing
+        # posts on a guess, and no local file is seeded from the defaults.
+        cfg["dry_run"] = True
+        cfg["settings_scope"] = "pc"
+        cfg["local_settings_error"] = (
+            f"the shared Beacon settings could not be read ({cfg[CONFIG_UNREADABLE]}) - "
+            "posting is off until they can be read again")
+        return cfg
     if not uses_local(cfg):
         cfg["settings_scope"] = "server"
         return cfg

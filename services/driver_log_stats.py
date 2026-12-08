@@ -74,42 +74,46 @@ def compute(path: str) -> dict:
     except OSError:
         return {}
     with fh:
-        for line in fh:
-            t = _time(line)
-            if t is None:
-                continue
-            first = first or t
-            last = t
-            if _D0_EXIT.search(line):
-                exits.append(t)
-            elif _D0_ENTRY.search(line):
-                entries.append(t)
-            m = _FLOW.search(line)
-            if m:
-                kind, step = m.groups()
-                if step == "STARTED":
-                    started[kind] = t
-                elif kind in started:
-                    flows[kind].append((t - started.pop(kind)).total_seconds())
-            m = _WAKE.search(line)
-            if m:
-                wakes[m.group(1)] = wakes.get(m.group(1), 0) + 1
-            m = _COMMAND.search(line)
-            if m:
-                name = f"{m.group(1)} [{m.group(2)}]"
-                commands.setdefault(name, []).append(t)
-            m = _COMPLETE.search(line)
-            if m and int(m.group(2), 16) != 0:
-                key = f"{m.group(1)} = {m.group(2)}"
-                failures[key] = failures.get(key, 0) + 1
-            m = _ROAM.search(line)
-            if m:
-                seen = roams.setdefault(m.group(1), [])
-                if not seen or (t - seen[-1]).total_seconds() > ROAM_DEDUP_S:
-                    seen.append(t)
-            m = _SCAN.search(line)
-            if m:
-                scans[m.group(1)] = scans.get(m.group(1), 0) + 1
+        stamped = [(t, line) for t, line in ((_time(line), line) for line in fh) if t is not None]
+    # An excerpt cut from captures that overlap is written capture by capture
+    # (sleepstudy_pipeline.write_excerpt), so its lines are not in time order
+    # across them. Every count below is over time - the span, the time in D0,
+    # a suspend with its completion, the gaps between commands - so the lines
+    # are taken in time order (a stable sort: one capture's lines keep theirs).
+    stamped.sort(key=lambda pair: pair[0])
+    for t, line in stamped:
+        first = first or t
+        last = t
+        if _D0_EXIT.search(line):
+            exits.append(t)
+        elif _D0_ENTRY.search(line):
+            entries.append(t)
+        m = _FLOW.search(line)
+        if m:
+            kind, step = m.groups()
+            if step == "STARTED":
+                started[kind] = t
+            elif kind in started:
+                flows[kind].append((t - started.pop(kind)).total_seconds())
+        m = _WAKE.search(line)
+        if m:
+            wakes[m.group(1)] = wakes.get(m.group(1), 0) + 1
+        m = _COMMAND.search(line)
+        if m:
+            name = f"{m.group(1)} [{m.group(2)}]"
+            commands.setdefault(name, []).append(t)
+        m = _COMPLETE.search(line)
+        if m and int(m.group(2), 16) != 0:
+            key = f"{m.group(1)} = {m.group(2)}"
+            failures[key] = failures.get(key, 0) + 1
+        m = _ROAM.search(line)
+        if m:
+            seen = roams.setdefault(m.group(1), [])
+            if not seen or (t - seen[-1]).total_seconds() > ROAM_DEDUP_S:
+                seen.append(t)
+        m = _SCAN.search(line)
+        if m:
+            scans[m.group(1)] = scans.get(m.group(1), 0) + 1
     if first is None or not (exits or entries or commands or wakes):
         return {}
 

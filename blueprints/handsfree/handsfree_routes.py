@@ -786,6 +786,10 @@ def config():
                "latest_driver_manual"}
     updates = {k: v for k, v in body.items() if k in allowed}
     shared = store.load_config()
+    unverified = scheduler.registration_unverified(shared)
+    if unverified:
+        # Whose settings these are (this PC's or the server's) is not known.
+        return jsonify({"ok": False, "error": "Not saved: " + unverified}), 503
     if local_settings.uses_local(shared):
         server_keys = sorted(k for k in updates if k not in local_settings.LOCAL_KEYS)
         if server_keys:

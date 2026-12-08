@@ -190,19 +190,48 @@ def role_mismatch(wanted: str, running: str, instance_url: str = "",
             "window), then start the Beacon Server again.")
 
 
+def _shared_config(cfg: Optional[dict] = None) -> dict:
+    """The shared config: the one handed in, or read now. One that could not
+    be read carries queue.CONFIG_UNREADABLE (the reason) next to the defaults."""
+    if cfg is not None:
+        return cfg
+    from .queue import CONFIG_UNREADABLE
+    try:
+        return _store().load_config()
+    except Exception as e:
+        return {CONFIG_UNREADABLE: f"{type(e).__name__}: {e}"}
+
+
+def registration_unverified(cfg: Optional[dict] = None) -> str:
+    """Why nobody can tell right now which machine is the Beacon server, or
+    "" when the shared config was read. The defaults that stand in for a
+    config that could not be read name no server, and that is not "no server
+    is registered": a server whose role was taken over would take it for
+    leave to go on. Every tick and every request reads the config again."""
+    from .queue import CONFIG_UNREADABLE
+    why = str(_shared_config(cfg).get(CONFIG_UNREADABLE) or "")
+    if not why:
+        return ""
+    return (f"the shared Beacon settings cannot be read right now ({why}), so which machine "
+            "is the Beacon server cannot be confirmed. Nothing that only the server does "
+            "runs on this PC until they can be read again.")
+
+
 def pinned_server(cfg: Optional[dict] = None) -> str:
-    """The shared config's server_host (casefolded), "" when unset."""
-    if cfg is None:
-        try:
-            cfg = _store().load_config()
-        except Exception:
-            return ""        # share unreachable: every tick and request reads it again
-    return str(cfg.get("server_host") or "").strip().casefold()
+    """The shared config's server_host (casefolded), "" when unset - and ""
+    for a config that could not be read: registration_unverified() tells the
+    two apart."""
+    return str(_shared_config(cfg).get("server_host") or "").strip().casefold()
 
 
 def auto_scan_refusal(cfg: Optional[dict] = None) -> str:
     """Why this machine may not run an automatic scan (Start/Stop, Run now,
-    round settings, a CLI round), or "" when it may."""
+    round settings, a CLI round), or "" when it may. A registration that
+    cannot be read is a refusal, not a leave."""
+    cfg = _shared_config(cfg)
+    unverified = registration_unverified(cfg)
+    if unverified:
+        return unverified
     pinned = pinned_server(cfg)
     if not pinned or pinned == _this_host():
         return ""
@@ -220,9 +249,13 @@ def server_only_refusal(cfg: Optional[dict] = None) -> str:
     """Why this PC may not do what only the Beacon server does (run a scan,
     change the shared settings), or "" when it is the server. Covers a
     client, a server start that stepped down, and a server whose role was
-    taken over while it runs."""
+    taken over while it runs - and a server that cannot read who the server
+    is right now."""
+    cfg = _shared_config(cfg)
     if can_schedule_here(cfg):
         return ""
+    if role() == "server" and registration_unverified(cfg):
+        return registration_unverified(cfg)
     return (f"only the Beacon server{_other_server(cfg)} does this. On this PC use "
             "'Analyze this case': the server analyzes the case and the draft shows in the "
             "review queue.")
@@ -231,8 +264,11 @@ def server_only_refusal(cfg: Optional[dict] = None) -> str:
 def server_setting_refusal(cfg: Optional[dict] = None) -> str:
     """Why this PC may not save a setting that belongs to the Beacon server,
     or "" when it is the server. The caller names the settings in front."""
+    cfg = _shared_config(cfg)
     if can_schedule_here(cfg):
         return ""
+    if role() == "server" and registration_unverified(cfg):
+        return "not saved: " + registration_unverified(cfg)
     return (f"set on the Beacon server{_other_server(cfg)}, not on this PC. Here you can "
             "change dry run and Post backend.")
 
@@ -715,7 +751,8 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
 
 def _round_result(res: dict) -> str:
     """One round's outcome in the words of auto_last_result, for the server's
-    status record: "<n> case(s) run[, <m> failed]" or "failed: <why>"."""
+    status record: "<n> case(s) run[, <m> failed]" or "failed: <why>".
+    server_health.round_failed reads both as a round that needs a look."""
     if not res.get("ok"):
         return f"failed: {res.get('error') or 'unknown error'}"
     cases = res.get("cases") or []
@@ -784,8 +821,15 @@ def run_requests() -> int:
             # The run finished, but the case itself could not be read (IPS/Snowflake
             # sign-in or network): the requester must not be told it was analyzed.
             analysis = rec.get("analysis") or {}
-            why = next((str(s.get("detail")) for s in reversed(analysis.get("stages") or [])
-                        if s.get("detail")), "") or analysis.get("error") or "case fetch failed"
+            # The run's own last word is the reason (the AI reader did not
+            # answer, ...): a stage that failed earlier on the way, an image
+            # that could not be read, is not why the case ended as an error.
+            # Only the fetch failure says nothing by itself ("no subject/
+            # description"): there the failed stage's detail is the reason.
+            why = str(analysis.get("error") or "")
+            if not why or why.startswith("case fetch failed"):
+                why = next((str(s.get("detail")) for s in reversed(analysis.get("stages") or [])
+                            if s.get("detail")), "") or why or "case fetch failed"
             ok, error = False, f"the server could not read the case: {why}"
         store.finish_request(case_nbr, ok=ok, error=error, draft_id=draft_id)
         print(f"[handsfree.scheduler] request {case_nbr} from {req.get('requested_by') or '?'}: "

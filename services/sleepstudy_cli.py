@@ -825,13 +825,18 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
     machine, system_card, machine_warnings = None, "", []
     if payload:
         identity = sc.system_identity(payload)
-        log_paths = [job["driver_log"]] + [src for p in points for src in p.get("driver_log_sources") or []]
-        if job["driver_log"] and os.path.isdir(job["driver_log"]):
-            # A capture folder handed in by its parent (WRT\<host>_<date>..., capture\<host>_...).
-            try:
-                log_paths += [os.path.join(job["driver_log"], n) for n in os.listdir(job["driver_log"])]
-            except OSError:
-                pass
+        # The captures the excerpts were cut from say which computers the
+        # analysis read. Only when their paths name none (or nothing was cut)
+        # does the folder that was handed in stand for them.
+        log_paths = [src for p in points for src in p.get("driver_log_sources") or []]
+        if not sc.capture_hosts(log_paths):
+            log_paths.append(job["driver_log"])
+            if job["driver_log"] and os.path.isdir(job["driver_log"]):
+                # A capture folder handed in by its parent (WRT\<host>_<date>..., capture\<host>_...).
+                try:
+                    log_paths += [os.path.join(job["driver_log"], n) for n in os.listdir(job["driver_log"])]
+                except OSError:
+                    pass
         check = sc.machine_check(identity, [x for x in log_paths if x])
         fmt = str((payload.get("ReportInformation") or {}).get("SourceFormat") or "html")
         machine = {**identity, "report_format": fmt, "machine_check": check}

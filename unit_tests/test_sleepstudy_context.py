@@ -1,0 +1,168 @@
+"""What the Sleep Study analysis tells the agent as fact has to be a fact.
+
+  - a battery drain needs a reading at both ends of the standby: a reading the
+    report lacks is "not measurable", never an empty battery;
+  - the HTML report keeps the two readings under the session's Metadata;
+  - a driver log that holds captures of another computer next to the report's
+    is not "from the report's computer";
+  - an excerpt cut from captures that overlap is not in time order, and the
+    counts over it (span, time in D0) must not depend on that;
+  - a skill's anchor lines are looked for tier by tier, and a tier with no
+    line in the log must not end the search.
+"""
+import os
+import shutil
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from services import driver_log_stats
+from services import sleepstudy_context as sc
+from services import sleepstudy_xml
+
+
+def _session(**fields) -> dict:
+    """One battery standby of an hour, in the shape both readers produce."""
+    return {"Duration": 3_600_000_000, "OnAc": False, **fields}
+
+
+class TestDrainNeedsBothReadings(unittest.TestCase):
+    def test_both_readings_give_the_drain(self):
+        drain = sc.standby_context(_session(EntryRemainingCapacity=50_000, ExitRemainingCapacity=49_400))["drain"]
+        self.assertEqual((drain["status"], drain["mwh"], drain["mw"]), ("ok", 600.0, 600.0))
+
+    def test_a_missing_exit_reading_is_not_an_empty_battery(self):
+        for missing in ({}, {"ExitRemainingCapacity": None}, {"ExitRemainingCapacity": ""}):
+            with self.subTest(missing=missing):
+                drain = sc.standby_context(_session(EntryRemainingCapacity=50_000, **missing))["drain"]
+                self.assertEqual(drain["status"], "unknown")
+                self.assertNotIn("mw", drain)
+                self.assertIn("no capacity at the end", drain["text"])
+
+    def test_a_missing_entry_reading_is_not_measurable_either(self):
+        drain = sc.standby_context(_session(ExitRemainingCapacity=49_400))["drain"]
+        self.assertEqual(drain["status"], "unknown")
+
+    def test_the_html_report_keeps_the_readings_in_the_metadata(self):
+        raw = _session(Metadata={"Values": [{"Key": "Battery.EntryRemainingCapacity", "Value": 32_190},
+                                            {"Key": "Battery.ExitRemainingCapacity", "Value": 32_115}]})
+        drain = sc.standby_context(raw)["drain"]
+        self.assertEqual((drain["status"], drain["mwh"]), ("ok", 75.0))
+
+    def test_a_reading_on_the_session_and_one_in_the_metadata_are_both_used(self):
+        raw = _session(EntryRemainingCapacity=40_000,
+                       Metadata={"Values": [{"Key": "Battery.ExitRemainingCapacity", "Value": "39500"}]})
+        self.assertEqual(sc.standby_context(raw)["drain"]["mwh"], 500.0)
+
+    def test_on_ac_and_a_relative_battery_say_so_without_readings(self):
+        self.assertEqual(sc.standby_context(_session(OnAc=True))["drain"]["status"], "on_ac")
+        relative = sc.standby_context(_session(EntryRemainingCapacity=80), {"relative": True})["drain"]
+        self.assertEqual(relative["status"], "relative")
+        self.assertIn("80 → no reading", relative["text"])
+
+
+class TestXmlKeepsAMissingReadingMissing(unittest.TestCase):
+    def _read(self, attrs: str) -> dict:
+        return sleepstudy_xml._session(ET.fromstring(
+            f'<ScenarioInstance Type="Sleep" Id="7" Duration="36000000000" Ac="0" {attrs}/>'))
+
+    def test_a_reading_the_report_lacks_is_none(self):
+        s = self._read('EntryRemainingCapacity="50000"')
+        self.assertEqual((s["EntryRemainingCapacity"], s["ExitRemainingCapacity"]), (50_000, None))
+
+    def test_a_reading_of_zero_is_kept_as_zero(self):
+        s = self._read('EntryRemainingCapacity="50000" ExitRemainingCapacity="0"')
+        self.assertEqual(s["ExitRemainingCapacity"], 0)
+
+    def test_the_session_without_an_exit_reading_has_no_drain(self):
+        s = self._read('EntryRemainingCapacity="50000"')
+        self.assertEqual(sc.standby_context(s)["drain"]["status"], "unknown")
+
+
+class TestMachineCheck(unittest.TestCase):
+    IDENTITY = {"computer": "LAB-PC01"}
+
+    def test_every_capture_from_the_reports_computer_is_a_match(self):
+        check = sc.machine_check(self.IDENTITY, [r"C:\case\lab-pc01_07-12-2026_10-00-00\WifiLog.log",
+                                                 r"C:\case\LAB-PC01_08-12-2026_09-00-00\WifiLog.log"])
+        self.assertEqual(check["status"], "match")
+
+    def test_a_capture_of_another_computer_among_them_is_not_a_match(self):
+        check = sc.machine_check(self.IDENTITY, [r"C:\case\LAB-PC01_07-12-2026_10-00-00\WifiLog.log",
+                                                 r"C:\case\OTHER-PC_07-12-2026_10-02-00\WifiLog.log"])
+        self.assertEqual((check["status"], check.get("mixed")), ("mismatch", True))
+        self.assertIn("more than one computer", check["message"])
+        self.assertIn("OTHER-PC", check["message"])
+        self.assertEqual(check["log_computers"], ["LAB-PC01", "OTHER-PC"])
+
+    def test_only_another_computer_is_a_plain_mismatch(self):
+        check = sc.machine_check(self.IDENTITY, [r"C:\case\OTHER-PC_07-12-2026_10-02-00\WifiLog.log"])
+        self.assertEqual((check["status"], check.get("mixed")), ("mismatch", None))
+
+    def test_no_computer_named_is_unknown(self):
+        self.assertEqual(sc.machine_check(self.IDENTITY, [r"C:\case\WifiLog.log"])["status"], "unknown")
+        self.assertEqual(sc.machine_check({}, [r"C:\case\LAB-PC01_07-12-2026_10-00-00"])["status"], "unknown")
+
+
+class TestExcerptCountsDoNotDependOnLineOrder(unittest.TestCase):
+    """10:00-10:10 from one capture, then 10:02-10:05 from one that overlaps it."""
+    FIRST = ["12/07/2026-10:00:00.000 OS issued D0 Exit",
+             "12/07/2026-10:06:00.000 OS issued D0 Entry",
+             "12/07/2026-10:10:00.000 Wakeup due to: RX_PACKET"]
+    SECOND = ["12/07/2026-10:02:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]",
+              "12/07/2026-10:05:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]"]
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ss_stats_")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def _stats(self, lines) -> dict:
+        path = os.path.join(self.dir, "excerpt.log")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        return driver_log_stats.compute(path)
+
+    def test_the_span_is_from_the_earliest_line_to_the_latest(self):
+        stats = self._stats(self.FIRST + self.SECOND)
+        self.assertEqual((stats["from"][11:], stats["to"][11:], stats["span_s"]), ("10:00:00", "10:10:00", 600.0))
+        # In D3 from 10:00 to 10:06, in D0 for the last 4 of the 10 minutes.
+        self.assertEqual((stats["d0_seconds_in_excerpt"], stats["d0_share_pct"]), (240.0, 40.0))
+
+    def test_the_counts_are_the_same_whatever_order_the_captures_were_written_in(self):
+        self.assertEqual(self._stats(self.FIRST + self.SECOND), self._stats(self.SECOND + self.FIRST))
+
+    def test_a_commands_interval_is_between_its_calls_in_time(self):
+        stats = self._stats(self.SECOND[::-1] + self.FIRST)
+        (scan,) = stats["top_os_commands"]
+        self.assertEqual((scan["first"], scan["last"], scan["median_interval_s"]), ("10:02:00", "10:05:00", 180.0))
+
+
+class TestAnchorTiers(unittest.TestCase):
+    def _sample(self, lines, tiers):
+        from services.chatbot.engine.log_scope import LogScopeMixin
+
+        class Scope(LogScopeMixin):
+            MAX_SKILL_FOCUS_CHARS = 2_000
+            MAX_SKILL_FOCUS_LINES = 40
+            SKILL_FOCUS_ANCHORS = tiers
+        return Scope()._spread_focus_lines(lines)
+
+    def test_a_tier_with_no_line_in_the_log_does_not_end_the_search(self):
+        lines = [f"12/07/2026-10:{i // 60:02d}:{i % 60:02d}.000 routine line {i:04d} " + "x" * 40
+                 for i in range(400)]
+        lines[203] = "12/07/2026-10:03:23.000 # ---- SUSPEND FLOW STARTED"
+        kept = self._sample(lines, [r"OS issued D0", r"SUSPEND FLOW"])
+        self.assertIn(lines[203], kept)
+        self.assertIn(lines[204], kept)        # an anchor comes with the line after it
+
+    def test_the_first_tier_still_goes_first(self):
+        lines = [f"12/07/2026-10:00:00.{i:03d} routine line {i:04d} " + "x" * 40 for i in range(400)]
+        lines[100] = "12/07/2026-10:00:00.100 OS issued D0 Exit"
+        lines[300] = "12/07/2026-10:00:00.300 # ---- SUSPEND FLOW STARTED"
+        kept = self._sample(lines, [r"OS issued D0", r"SUSPEND FLOW"])
+        self.assertIn(lines[100], kept)
+        self.assertIn(lines[300], kept)
+
+
+if __name__ == "__main__":
+    unittest.main()

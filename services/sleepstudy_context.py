@@ -99,7 +99,10 @@ def capture_hosts(paths) -> list:
 
 def machine_check(identity: dict, paths) -> dict:
     """match / mismatch / unknown, between the report's computer and the
-    computer named in the driver-log capture folders."""
+    computers named in the driver-log capture folders along `paths` (the
+    captures the analysis read, when the caller knows them). A match needs
+    every one of them to be the report's computer; with another computer
+    among them it is a mismatch, marked "mixed"."""
     computer = (identity or {}).get("computer") or ""
     hosts = capture_hosts(paths)
     if not computer or not hosts:
@@ -107,9 +110,17 @@ def machine_check(identity: dict, paths) -> dict:
                "the driver log's folder does not name the computer it was captured on")
         return {"status": "unknown", "report_computer": computer, "log_computers": hosts,
                 "message": f"Not checked: {why}."}
-    if any(h.lower() == computer.lower() for h in hosts):
+    others = [h for h in hosts if h.lower() != computer.lower()]
+    if not others:
         return {"status": "match", "report_computer": computer, "log_computers": hosts,
                 "message": f"The driver log comes from the report's computer ({computer})."}
+    if len(others) < len(hosts):
+        # Captures of the report's computer AND of another one: lines from both
+        # may sit in one excerpt, so the log is not certified as the report's.
+        return {"status": "mismatch", "mixed": True, "report_computer": computer, "log_computers": hosts,
+                "message": (f"The driver log holds captures from more than one computer: {computer} "
+                            f"(the report's) and {', '.join(others)}. Lines captured on "
+                            f"{', '.join(others)} do not describe this report's sessions.")}
     return {"status": "mismatch", "report_computer": computer, "log_computers": hosts,
             "message": (f"The Sleep Study report is from {computer}, but the driver log was captured on "
                         f"{', '.join(hosts)}. The two describe different machines: the driver log cannot "
@@ -117,6 +128,22 @@ def machine_check(identity: dict, paths) -> dict:
 
 
 # ── One standby ───────────────────────────────────────────────────────────────
+
+def _capacity(raw: dict, meta: dict, name: str) -> Optional[float]:
+    """One remaining-capacity reading of a session; None when the report does
+    not carry it. The XML and static reports keep it on the session, the HTML
+    report's sessions under Metadata (Battery.<name>, what
+    sleepstudy_analyzer.build_session_summary reads)."""
+    found = []
+    for value in (raw.get(name), meta.get(f"Battery.{name}")):
+        if value in (None, ""):
+            continue
+        try:
+            found.append(float(value))
+        except (TypeError, ValueError):
+            continue
+    return next((v for v in found if v > 0), found[0] if found else None)
+
 
 def _leaves(blockers: list, min_time: float) -> list:
     """The deepest blockers holding at least `min_time`: a parent is listed
@@ -148,16 +175,25 @@ def standby_context(raw: Optional[dict], battery: Optional[dict] = None) -> dict
 
     # Drain per hour.
     on_ac = bool(raw.get("OnAc"))
-    entry, exit_ = _num(raw.get("EntryRemainingCapacity")), _num(raw.get("ExitRemainingCapacity"))
+    entry = _capacity(raw, meta, "EntryRemainingCapacity")
+    exit_ = _capacity(raw, meta, "ExitRemainingCapacity")
+
+    def shown(value) -> str:
+        return "no reading" if value is None else f"{value:g}"
     bat = battery or {}
     if on_ac:
         ctx["drain"] = {"status": "on_ac", "text": "On AC (charging): no battery drain to measure."}
     elif bat.get("simulated") or bat.get("relative"):
         ctx["drain"] = {"status": "relative", "text": (
             "Not measurable: the report's battery is simulated or reports relative capacity "
-            f"({entry:g} → {exit_:g}), not mWh.")}
-    elif hours <= 0 or entry <= 0:
+            f"({shown(entry)} → {shown(exit_)}), not mWh.")}
+    elif hours <= 0 or entry is None or entry <= 0:
         ctx["drain"] = {"status": "unknown", "text": "Not measurable: the report gives no capacity for this session."}
+    elif exit_ is None:
+        # A drain needs both ends: a missing exit reading is not an empty battery.
+        ctx["drain"] = {"status": "unknown", "text": (
+            "Not measurable: the report gives no capacity at the end of this session "
+            f"(at entry: {entry:,.0f} mWh).")}
     else:
         used = entry - exit_
         ctx["drain"] = {"status": "ok", "mwh": round(used, 1), "mw": round(used / hours, 1),

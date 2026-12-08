@@ -59,6 +59,15 @@ def _num(value, kind=int, default=0):
         return default
 
 
+def _reading(value):
+    """A battery reading; None when the report does not carry it (0 would
+    read as an empty battery, and a drain worked out from it as a fact)."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def _reason(text) -> str:
     """'0x101 (Transition To Sleep)' -> 'Transition To Sleep'."""
     m = re.search(r"\(([^)]*)\)", text or "")
@@ -138,8 +147,8 @@ def _session(e) -> dict:
         "ExitReason": _reason(e.get("CsExitReason")),
         "Duration": duration_100ns // 10,
         "OnAc": e.get("Ac") == "1",
-        "EntryRemainingCapacity": _num(e.get("EntryRemainingCapacity")),
-        "ExitRemainingCapacity": _num(e.get("ExitRemainingCapacity")),
+        "EntryRemainingCapacity": _reading(e.get("EntryRemainingCapacity")),
+        "ExitRemainingCapacity": _reading(e.get("ExitRemainingCapacity")),
         "EntryFullChargeCapacity": _num(e.get("EntryFullCapacity")),
         "ExitFullChargeCapacity": _num(e.get("ExitFullCapacity")),
     }
@@ -203,8 +212,8 @@ def _os_state(e) -> dict:
         "ExitReason": e.get("ExitReason", ""),
         "Duration": duration_100ns // 10,
         "OnAc": e.get("Ac") == "1",
-        "EntryRemainingCapacity": _num(e.get("EntryRemainingCapacity")),
-        "ExitRemainingCapacity": _num(e.get("ExitRemainingCapacity")),
+        "EntryRemainingCapacity": _reading(e.get("EntryRemainingCapacity")),
+        "ExitRemainingCapacity": _reading(e.get("ExitRemainingCapacity")),
         "EntryFullChargeCapacity": _num(e.get("EntryFullCapacity")),
         "ExitFullChargeCapacity": _num(e.get("ExitFullCapacity")),
         "Metadata": {"FriendlyName": "Detailed Session Information",

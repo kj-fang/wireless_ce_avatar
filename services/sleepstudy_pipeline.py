@@ -1121,6 +1121,12 @@ class TimePoint:
     # (a report session the caller asked for although it is not one), or
     # "window" (a window of the caller's, with the session it falls in if any).
     selection: str = "report"
+    # Whether Sleep Study itself flagged this session for this device (a bad
+    # wireless session: it has a suspected cause to confirm or refute). Not
+    # the same as how the point was chosen: a caller's window can fall in a
+    # flagged session, and a session asked for by id can be one of the bad
+    # ones the page did not list. Read it with report_flagged().
+    report_flagged: bool = True
     # The caller's own findings for this standby (e.g. another team's ETW
     # analysis) and its name for the device (an ACPI path), for the agent.
     caller_evidence: list = field(default_factory=list)
@@ -1192,6 +1198,16 @@ class TimePoint:
         # driver log: it can confirm or refine the report's app/OS attribution.
         d["analyse_default"] = True
         return d
+
+
+def report_flagged(point) -> bool:
+    """Whether Sleep Study flagged the session of `point` (a TimePoint or its
+    dict) for the point's device. A dict from before the field existed is
+    judged the way it was then: by how the point was chosen."""
+    if isinstance(point, dict):
+        value = point.get("report_flagged")
+        return (point.get("selection") or "report") == "report" if value is None else bool(value)
+    return bool(point.report_flagged)
 
 
 def _fmt(dt: Optional[datetime]) -> str:
@@ -1855,13 +1871,14 @@ def _issue_description(point: TimePoint, threshold: float,
     if point.issue_times:
         asked += ("\nThe caller reported the issue at: "
                   + ", ".join(_fmt(t) for t in point.issue_times) + ".")
-    if point.selection == "forced":
+    flagged = report_flagged(point)
+    if point.selection == "forced" and not flagged:
         asked += ("\nThe caller asked for this session although it does not meet the bad-session "
                   "criteria above; judge from the driver log whether the device behaved normally.")
     elif point.selection == "window" and not point.blockers and point.sw_drip_pct is None:
         asked += ("\nNo Sleep Study session in the report covers this window, so the Sleep Study "
                   "values above are not available; rely on the caller's evidence and the log.")
-    if point.selection != "report":
+    if not flagged:
         asked += ("\nSleep Study did not flag this session, so there is no Sleep Study cause to confirm "
                   "or refute: write \"Sleep Study: not flagged\", not confirmed, partly or refuted.")
     if point.device_id:
@@ -2733,7 +2750,7 @@ def _session_covering(sessions: list, lo: datetime, hi: datetime, report_offset)
     return best
 
 
-def caller_point(payload: dict, request: dict, index: int) -> TimePoint:
+def caller_point(payload: dict, request: dict, index: int, flagged=None) -> TimePoint:
     """
     A time point the caller asks for that the bad-session selection does not
     give, for request["device"] ("wifi" / "bt"; Wi-Fi by default):
@@ -2742,6 +2759,9 @@ def caller_point(payload: dict, request: dict, index: int) -> TimePoint:
       window_start / window_end (timezone-aware), no session_id -- that window,
         with the report session it falls in when there is one ("window").
     The caller's window, question and evidence are applied by apply_override().
+    `flagged` holds the (session id, device) pairs the report flags as bad
+    wireless sessions: a point whose session is among them keeps Sleep
+    Study's suspected cause to judge (report_flagged), however it was asked for.
     Raises ValueError for a session the report does not have.
     """
     device = request.get("device") or ssa.DEVICE_WIFI
@@ -2770,7 +2790,8 @@ def caller_point(payload: dict, request: dict, index: int) -> TimePoint:
             blockers=[{"name": h["blocker"].get("Name", ""), "device": h["device"],
                        "active_time_pct": h["blocker"].get("ActiveTimePercent", 0)}
                       for h in ssa.red_top_blockers(raw)],
-            selection="forced" if sid else "window")
+            selection="forced" if sid else "window",
+            report_flagged=(str(raw.get("SessionId")), device) in (flagged or ()))
         p.utc_offset_minutes = session_utc_offset(raw, report_offset)
         p.sleep_summary = _sleep_summary(p, raw)
         p.wake_evidence = _wake_evidence(raw, device)
@@ -2789,6 +2810,7 @@ def caller_point(payload: dict, request: dict, index: int) -> TimePoint:
                   start=start, end=end,
                   duration=ssa.format_duration(int((end - start).total_seconds() * 1_000_000)),
                   sw_drip_pct=None, hw_drip_pct=None, blockers=[], selection="window",
+                  report_flagged=False,
                   window_start=start, window_end=end, covered_until=end)
     p.utc_offset_minutes = offset
     p.sleep_summary = "No Sleep Study session in the report covers this window."
@@ -2872,6 +2894,9 @@ def run_pipeline(
         if caller_points:
             payload = ssa.load_sleepstudy(html_path) if html_path else {}
             targets = {(str(p.session_id), p.device): p for p in points}
+            # Every bad wireless session of the report, not only the points
+            # picked from them: what Sleep Study flagged.
+            flagged = {(str(s.get("session_id")), s.get("device")) for s in collected["sessions"]}
             next_index = max([p.index for p in points] + [len(collected["sessions"])]) + 1
             for request in caller_points:
                 sid = str(request.get("session_id") or "")
@@ -2887,7 +2912,7 @@ def run_pipeline(
                     if again or not (request.get("device") or request.get("force")):
                         continue
                 try:
-                    p = caller_point(payload, request, next_index)
+                    p = caller_point(payload, request, next_index, flagged)
                 except ValueError as exc:
                     yield {"type": "step", "content": f"⚠️ {exc}"}
                     continue
@@ -3215,9 +3240,11 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         i = p["index"]
         cause_of[i] = dominant_cause(findings[i])[0]
         agree_of[i] = sleepstudy_agreement(findings[i]) or "unclear"
-        # A session the caller asked for (forced, issue time, window) was not
-        # flagged by Sleep Study: there is no Sleep Study cause to confirm or refute.
-        if p.get("selection", "report") != "report":
+        # A session Sleep Study did not flag (asked for by id, or a window of
+        # the caller's outside the bad sessions) has no Sleep Study cause to
+        # confirm or refute. One it did flag keeps its verdict, however the
+        # point was asked for.
+        if not report_flagged(p):
             agree_of[i] = NOT_FLAGGED
         factors_of[i] = contributing_factors(findings[i])
         full[i] = reports.get(i) or findings[i]
@@ -3259,7 +3286,7 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         agree_counts[agree_of[p["index"]]] = agree_counts.get(agree_of[p["index"]], 0) + 1
     hypotheses = {}
     for p in points:
-        key = NOT_FLAGGED if p.get("selection", "report") != "report" else _hypothesis(p.get("html_verdict"))
+        key = NOT_FLAGGED if not report_flagged(p) else _hypothesis(p.get("html_verdict"))
         hypotheses.setdefault(key, []).append(p)
     unflagged = len(hypotheses.get(NOT_FLAGGED, []))
 
@@ -3325,7 +3352,7 @@ def summarize_run(source: str, points: list[dict], findings: dict,
             lines.append(f"Sessions the caller asked for, not flagged by Sleep Study: {agree_counts[NOT_FLAGGED]}/"
                          f"{n_checked}. Sleep Study raised no cause for them: do not call it confirmed or refuted.")
         for p in points:
-            flagged = p.get("selection", "report") == "report"
+            flagged = report_flagged(p)
             line = (f"Session {p['session_id']} SW DRIPS {_pct(p['sw_drip_pct'])}; Sleep Study: "
                     + (f"{p.get('html_verdict', '')}; " if flagged else "not flagged (asked for by the caller); "))
             if p["index"] in findings:

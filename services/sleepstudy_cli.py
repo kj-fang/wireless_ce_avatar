@@ -583,8 +583,8 @@ def session_entry(p: dict) -> dict:
             "cause_category": cause,
             "summary": detail or sp._first_causal_sentence(text),
             "scenario": sp.verdict_scenario(text),
-            # "not flagged": the caller asked for this session; Sleep Study raised no cause for it.
-            "sleep_study_agreement": (sp.NOT_FLAGGED if (p.get("selection") or "report") != "report"
+            # "not flagged": Sleep Study raised no cause for this session (the caller asked for it).
+            "sleep_study_agreement": (sp.NOT_FLAGGED if not sp.report_flagged(p)
                                       else sp.sleepstudy_agreement(text) or "unclear"),
             "contributing_factors": sp.contributing_factors(text),
             "root_cause_summary": summary,
@@ -595,6 +595,8 @@ def session_entry(p: dict) -> dict:
         "device": p.get("device"),
         "device_id": p.get("device_id") or "",
         "selection": p.get("selection") or "report",
+        # Whether Sleep Study flagged the session, whichever way it was selected.
+        "report_flagged": sp.report_flagged(p),
         "caller_evidence": p.get("caller_evidence") or [],
         "status": status,
         "code": code,

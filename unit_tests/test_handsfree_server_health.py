@@ -103,7 +103,7 @@ class TestOneStepAcrossProcesses(_Record):
     def test_a_beat_does_not_put_back_the_round_a_cli_process_just_ended(self):
         """The app's beat has read the record (a CLI round is running) when
         the CLI process writes the round's end."""
-        self._put(busy="round", busy_since="2026-12-08T10:00:00+08:00")
+        self._put(busy="round", busy_since="2026-12-08T10:00:00+08:00", busy_pid=os.getpid())
         health._written.add(self.key)            # the app has been beating: not its first write
         marker = Path(self.dir) / "cli_is_writing"
         real_base = health._base
@@ -128,6 +128,130 @@ class TestOneStepAcrossProcesses(_Record):
         self.assertEqual((final.get("busy"), final.get("round_result")), ("", "2 case(s) run"))
         self.assertEqual(final.get("round_trigger"), "cli")
         self.assertFalse(self.lock.exists())
+
+
+class TestAnActivityBelongsToItsProcess(_Record):
+    """The Beacon app and a CLI round are two processes on one server. What
+    the record says is running is dropped only when the process that reported
+    it has ended - not because another process writes for the first time."""
+
+    def setUp(self):
+        super().setUp()
+        health._written.discard(self.key)        # a process that has not written yet
+
+    def _other_process(self) -> subprocess.Popen:
+        proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                stdin=subprocess.PIPE)
+
+        def end():
+            proc.kill()
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            proc.wait(10)
+
+        self.addCleanup(end)
+        return proc
+
+    def _activity(self) -> tuple:
+        rec = self._read()
+        return rec.get("busy"), rec.get("busy_since"), rec.get("busy_pid")
+
+    def test_the_app_starting_keeps_the_round_a_cli_process_is_running(self):
+        cli = self._other_process()
+        since = health._now_iso()
+        self._put(pid=cli.pid, busy="round", busy_since=since, busy_pid=cli.pid)
+        health._write(self.store, {}, "app")                  # the app's first beat
+        self.assertEqual(self._activity(), ("round", since, cli.pid))
+        self.assertEqual((self._read()["pid"], self._read()["runner"]), (os.getpid(), "app"))
+        health._write(self.store, {}, "app")                  # and the ones after it
+        self.assertEqual(self._activity(), ("round", since, cli.pid))
+        cli.communicate(b"")                                  # the CLI process is killed mid-round
+        health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("", "", None))
+        self.assertNotIn("busy_pid", self._read())
+
+    def test_a_record_from_before_busy_pid_belongs_to_its_last_writer(self):
+        cli = self._other_process()
+        since = health._now_iso()
+        self._put(pid=cli.pid, busy="round", busy_since=since)
+        health._written.add(self.key)
+        with patch.object(health, "_now_iso", return_value="2026-12-08T10:30:00+08:00"):
+            health._write(self.store, {"round_result": "kept"}, "cli")   # a write that is not a beat
+        self.assertEqual(self._activity(), ("round", since, None))
+        # The app's beat made itself the last writer: the activity is still the CLI's.
+        self._put(pid=cli.pid, busy="round", busy_since=since)
+        cli.communicate(b"")
+        health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("", "", None))
+
+    def test_a_pid_given_to_a_later_process_is_not_the_owner(self):
+        later = self._other_process()            # born today, the activity began days ago
+        self._put(pid=later.pid, busy="round", busy_since="2026-12-01T10:00:00+08:00", busy_pid=later.pid)
+        health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("", "", None))
+
+    def test_this_process_records_its_own_activity_and_keeps_it(self):
+        # Its own pid in a record it never wrote: a process before this one.
+        self._put(pid=os.getpid(), busy="round", busy_since="2026-12-05T10:00:00+08:00",
+                  busy_pid=os.getpid(), round_result="1 case(s) run")
+        health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("", "", None))
+        self.assertEqual(self._read()["round_result"], "1 case(s) run")
+        health._write(self.store, {"busy": "request 01000042", "busy_since": "x"}, "app")
+        self.assertEqual(self._activity(), ("request 01000042", "x", os.getpid()))
+        health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("request 01000042", "x", os.getpid()))
+        health._write(self.store, {"busy": "", "busy_since": ""}, "app")
+        self.assertNotIn("busy_pid", self._read())
+
+    def test_a_process_that_cannot_be_looked_at_keeps_its_activity(self):
+        import psutil
+        cli = self._other_process()
+        since = health._now_iso()
+        self._put(pid=cli.pid, busy="round", busy_since=since, busy_pid=cli.pid)
+        with patch.object(psutil, "Process", side_effect=psutil.AccessDenied(cli.pid)):
+            health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("round", since, cli.pid))
+
+
+class TestTheRoundsAreTheCliS(_Record):
+    """A server whose rounds the CLI runs (Task Scheduler), with the Beacon
+    app open and its own schedule off: the app's beat is the last write, the
+    round is still the CLI's."""
+
+    def _verdict(self, enabled=False) -> dict:
+        cfg = {"server_host": socket.gethostname(), "auto_check_enabled": enabled,
+               "auto_check_host": socket.gethostname()}
+        return health.assess(cfg, self._read())
+
+    def test_the_apps_beat_after_a_cli_round_leaves_the_round_the_clis(self):
+        with health.round_run(self.store, "cli", runner="cli") as outcome:
+            outcome["result"] = "9 owner(s) checked"
+        after_round = self._verdict()
+        health._write(self.store, {}, "app")                  # the app's next beat
+        rec = self._read()
+        self.assertEqual((rec["runner"], rec["round_runner"], rec["round_trigger"]), ("app", "cli", "cli"))
+        after_beat = self._verdict()
+        self.assertEqual((after_round["level"], after_beat["level"]), ("ok", "ok"))
+        self.assertEqual(after_beat["label"], after_round["label"])
+        self.assertIn("(CLI rounds)", after_beat["label"])
+        self.assertNotIn("OFF", after_beat["label"])
+
+    def test_a_failed_cli_round_still_needs_a_look_after_the_beat(self):
+        with health.round_run(self.store, "cli", runner="cli") as outcome:
+            outcome["result"] = "2 case(s) run, 2 failed"
+        health._write(self.store, {}, "app")
+        verdict = self._verdict()
+        self.assertEqual(verdict["level"], "warn")
+        self.assertIn("2 failed", verdict["label"])
+
+    def test_a_round_the_app_ran_with_its_schedule_off_is_still_off(self):
+        started = health.round_started(self.store, "manual")
+        health.round_finished(self.store, "manual", "1 case(s) run", started)
+        self.assertEqual(self._read()["round_runner"], "app")
+        verdict = self._verdict()
+        self.assertEqual(verdict["level"], "warn")
+        self.assertIn("automatic analysis is OFF", verdict["label"])
 
 
 if __name__ == "__main__":

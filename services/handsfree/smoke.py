@@ -7122,6 +7122,29 @@ def smoke_server_health(tmp: Path) -> None:
                                                   "round_result": "9 owner(s) checked"})
     cli_old = verdict({"server_host": "Prod-Box"}, {**beat, "runner": "cli", "seen_at": at(hours=30),
                                                    "round_finished_at": at(hours=30)})
+    # The Beacon app is open on a server whose rounds are the CLI's: its beat
+    # is the last write, the round is still the CLI's.
+    cli_round = {**beat, "round_runner": "cli", "round_trigger": "cli", "round_result": "9 owner(s) checked"}
+    cli_then_beat = verdict({"server_host": "Prod-Box"}, cli_round)
+    cli_then_beat_legacy = verdict({"server_host": "Prod-Box"},
+                                   {k: v for k, v in cli_round.items() if k != "round_runner"})
+    cli_then_beat_failed = verdict({"server_host": "Prod-Box"},
+                                   {**cli_round, "round_result": "2 case(s) run, 2 failed"})
+    cli_then_beat_old = verdict({"server_host": "Prod-Box"}, {**cli_round, "round_finished_at": at(hours=30)})
+    app_round_off = verdict({"server_host": "Prod-Box"}, {**beat, "round_runner": "app"})
+    cli_round_app_schedule = verdict(on, {**cli_round, "seen_at": at(days=2)})
+    check("S34.c3 verdict: the app's beat after a CLI round does not turn the round into 'automatic "
+          "analysis is OFF' - the round's own runner decides (also for a record from before the "
+          "field), a failed CLI round still needs a look and a day without one is DOWN; a round the "
+          "app ran with the schedule off stays OFF, and with the app's schedule ON it is the app "
+          "that has to be seen",
+          cli_then_beat == cli_ok and cli_then_beat_legacy == cli_ok
+          and cli_then_beat_failed[0] == "warn" and "2 failed" in cli_then_beat_failed[1]
+          and cli_then_beat_old[0] == "down" and "no CLI round" in cli_then_beat_old[1]
+          and app_round_off[0] == "warn" and "automatic analysis is OFF" in app_round_off[1]
+          and cli_round_app_schedule[0] == "down" and "not running" in cli_round_app_schedule[1],
+          f"beat={cli_then_beat} legacy={cli_then_beat_legacy} failed={cli_then_beat_failed} "
+          f"old={cli_then_beat_old} app_off={app_round_off} app_on={cli_round_app_schedule}")
     check("S34.c verdict: up but needing a look - the schedule is OFF, it is ON for another machine, the "
           "due round is 40 minutes late (3 minutes is not), the last round failed; a server that runs "
           "CLI rounds has no beat between them and is OK until a day passes without a round",
@@ -7367,8 +7390,26 @@ def smoke_server_health(tmp: Path) -> None:
             mail_results.append(health.read(ss).get("round_result"))
         orch.run_email_scan = orig_email
         ss.save_config({"email_watch_enabled": False})
-        # A new process finds a round the one before it never finished.
-        sfile.write_text(json.dumps({**health.read(ss), "pid": 1, "busy": "round",
+        # A new process finds a round the one before it never finished ...
+        import subprocess
+        other = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 stdin=subprocess.PIPE)
+        try:
+            # ... or one that another process (a CLI round) is still running.
+            running_since = health._now_iso()
+            sfile.write_text(json.dumps({**health.read(ss), "pid": other.pid, "runner": "cli",
+                                         "busy": "round", "busy_since": running_since,
+                                         "busy_pid": other.pid}), encoding="utf-8")
+            health._written.discard(str(sfile))
+            health._last_beat = 0.0
+            sch._beat()
+            cli_at_work = health.read(ss)
+        finally:
+            other.communicate(b"")
+        health._last_beat = 0.0
+        sch._beat()                                  # that process has ended
+        cli_ended = health.read(ss)
+        sfile.write_text(json.dumps({**health.read(ss), "pid": other.pid, "busy": "round",
                                      "busy_since": "2026-12-05T10:00:00+08:00"}), encoding="utf-8")
         health._written.discard(str(sfile))
         health._last_beat = 0.0
@@ -7383,7 +7424,8 @@ def smoke_server_health(tmp: Path) -> None:
               "time alone; a round that cannot start (owners file gone) is recorded as failed; the "
               "Outlook part is in the round's result (failed, cases failed, nothing new, kept out by "
               "another run) and a failure there needs a look; a restarted process drops the activity "
-              "of the one before it, keeps the last round, and never drops its own",
+              "of the one before it, keeps the last round, and never drops its own - nor the round "
+              "another process is still running (dropped once that process has ended)",
               overlapped.get("busy") == "round" and overlapped.get("busy_since") == "2026-12-08T09:00:00+08:00"
               and overlapped.get("round_result") == failed_round.get("round_result")
               and gone.get("ok") is False and str(no_source.get("round_result")).startswith("failed: ")
@@ -7394,10 +7436,15 @@ def smoke_server_health(tmp: Path) -> None:
               and [health.round_failed(r) for r in mail_results] == [True, True, False, False]
               and restarted.get("busy") == "" and restarted.get("pid") == os.getpid()
               and restarted.get("round_result") == "1 case(s) run"
-              and still_mine.get("busy") == "request 01000036",
+              and still_mine.get("busy") == "request 01000036"
+              and (cli_at_work.get("busy"), cli_at_work.get("busy_since"), cli_at_work.get("busy_pid"))
+              == ("round", running_since, other.pid) and cli_at_work.get("pid") == os.getpid()
+              and cli_ended.get("busy") == "" and "busy_pid" not in cli_ended,
               f"overlapped={overlapped.get('busy')!r}/{overlapped.get('busy_since')!r} gone={gone} "
               f"no_source={no_source.get('round_result')!r} mail={mail_results} "
               f"restarted={restarted.get('busy')!r}/{restarted.get('round_result')!r} "
+              f"cli_at_work={cli_at_work.get('busy')!r}/{cli_at_work.get('busy_pid')!r} "
+              f"cli_ended={cli_ended.get('busy')!r} "
               f"still_mine={still_mine.get('busy')!r}")
 
         cli_mod._cleanup = lambda: None

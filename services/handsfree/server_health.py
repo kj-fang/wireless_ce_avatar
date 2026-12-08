@@ -12,8 +12,11 @@ every PC, without logging in to the server.
     seen_at              ISO local, the last write
     busy, busy_since     what the server is doing right now ("round",
                          "request 01012345") and since when; "" when idle
+    busy_pid             the process doing it (the app and a CLI round are
+                         two processes: `pid` is only the last writer)
     round_started_at / round_finished_at / round_result / round_trigger
                          the last round
+    round_runner         "app" / "cli": who ran that round
 
 A process that is alive is not a server that works: a round that hangs keeps
 its process (and its Task Scheduler instance) "running" for days. So the
@@ -21,6 +24,10 @@ verdict (assess) never looks at processes. It asks: was the server seen a
 moment ago, is what it is doing younger than a round can take, and did the
 round that was due run. Pure - the page, the route and `cli --status` all
 show the same sentence.
+
+Only the writer looks at a process, and only at one of its own machine: an
+activity whose process has ended is dropped from the record (Beacon stopped
+mid-round), one whose process still runs is another process's to end.
 """
 
 from __future__ import annotations
@@ -58,6 +65,8 @@ _lock = threading.Lock()
 _last_beat = 0.0                  # time.monotonic() of this process's last write
 _owed: dict = {}                  # str(path) -> the changes a refused write still owes
 _written: set = set()             # str(path) of the records this process has written
+# busy_since is cut to the second, and a process is born before it reports.
+_PID_REUSE_SLACK_S = 2.0
 
 
 # --------------------------------------------------------------------------
@@ -106,6 +115,57 @@ def _base(path: Path) -> dict:
     raise OSError(f"{path.name} unreadable: {last}")
 
 
+def _still_running(pid, since=None) -> bool:
+    """Whether process `pid` of this machine runs, and is the one that began
+    an activity at `since`. A pid alone is not a process: Windows gives the
+    pid of one that ended to a later one, so a process born after `since` is
+    another. When it cannot be told (access refused, no psutil) the answer is
+    yes: an activity kept too long reads as stuck hours later, one dropped
+    too early hides a round that is running."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+    except ImportError:
+        return True
+    try:
+        if not psutil.pid_exists(pid):
+            return False
+        born = psutil.Process(pid).create_time()
+    except psutil.NoSuchProcess:
+        return False
+    except Exception:
+        return True
+    began = _parse(since)
+    return began is None or born <= began.timestamp() + _PID_REUSE_SLACK_S
+
+
+def _drop_ended_activity(record: dict, first_write: bool) -> None:
+    """Take a running activity out of `record` when the process that reported
+    it has ended. Kept, it would read as a round that is stuck; the finished
+    rounds stay. An activity whose process still runs is left to it: the
+    Beacon app starting (or beating) while a CLI round is at work must not
+    show that round as over - and its real end as a second one.
+
+    A record from before busy_pid: the activity was its last writer's."""
+    if not record.get("busy"):
+        return
+    owner = record.get("busy_pid") or record.get("pid")
+    if str(owner) == str(os.getpid()):
+        # This process's own - unless it has not written yet: then the pid
+        # was a process before this one.
+        ended = first_write
+    else:
+        ended = not _still_running(owner, record.get("busy_since"))
+    if ended:
+        record.update(busy="", busy_since="")
+        record.pop("busy_pid", None)
+
+
 def _write(store, changes: dict, runner: str) -> None:
     """Merge `changes` into the record. Never raises: a share that is away
     for a moment must not fail the round that reports itself. A write that
@@ -132,13 +192,14 @@ def _write(store, changes: dict, runner: str) -> None:
                 record = _base(path)
                 if str(record.get("host") or "").casefold() != host.casefold():
                     record = {}       # the role moved: the old server's rounds are not ours
-                elif key not in _written:
-                    # This process's first write. What the record says is running
-                    # was a process before this one (Beacon stopped mid-round):
-                    # nothing of it runs any more, and kept, it would read as a
-                    # round that is stuck. The finished rounds stay.
-                    record.update(busy="", busy_since="")
+                else:
+                    _drop_ended_activity(record, first_write=key not in _written)
                 record.update(_owed[key])
+                if "busy" in _owed[key]:
+                    if record.get("busy"):
+                        record["busy_pid"] = os.getpid()
+                    else:
+                        record.pop("busy_pid", None)
                 record.update(host=host, pid=os.getpid(), runner=runner, seen_at=_now_iso())
                 _atomic_write(path, json.dumps(record, indent=2), retries=WRITE_RETRIES)
             _owed.pop(key, None)
@@ -187,7 +248,8 @@ def round_finished(store, trigger: str, result: str, started: str = "", runner: 
     the run that owns it."""
     now = _now_iso()
     changes = {"round_started_at": started or now, "round_finished_at": now,
-               "round_result": str(result or ""), "round_trigger": trigger}
+               "round_result": str(result or ""), "round_trigger": trigger,
+               "round_runner": runner}
     if started:
         changes.update(busy="", busy_since="")
     _write(store, changes, runner)
@@ -277,7 +339,17 @@ def assess(cfg: dict, record: dict, now: Optional[datetime] = None) -> dict:
     next_run = _parse(cfg.get("auto_next_run_at")) if enabled else None
     mine = bool(server) and str(record.get("host") or "").casefold() == server.casefold()
     rec = record if mine else {}
-    runner = str(rec.get("runner") or "app")
+    runner = str(rec.get("runner") or "app")          # the last writer
+    # Who ran the last round. Not the last writer: the Beacon app beats every
+    # minute on a server whose rounds are the CLI's, and its beat must not
+    # turn "the CLI round ran" into "automatic analysis is OFF". (A record
+    # from before round_runner: the CLI's rounds have the trigger "cli".)
+    round_runner = str(rec.get("round_runner")
+                       or ("cli" if runner == "cli" or rec.get("round_trigger") == "cli" else "app"))
+    # The rounds are the CLI's when it wrote last, or when it ran the last
+    # one and the app's own schedule is off (when that is on, it is the
+    # schedule that has to hold).
+    cli_rounds = runner == "cli" or (round_runner == "cli" and not enabled)
     seen_at = _parse(rec.get("seen_at"))
     doing = str(rec.get("busy") or "")
     doing_since = _parse(rec.get("busy_since"))
@@ -313,7 +385,7 @@ def assess(cfg: dict, record: dict, now: Optional[datetime] = None) -> dict:
         else:
             level = "ok"
             label = f"Server {server} OK: running {what} since {_when(doing_since, now)}"
-    elif runner == "cli":
+    elif cli_rounds:
         if age(finished) > CLI_ROUND_MAX_AGE_S:
             level, label = "down", f"Server {server}: no CLI round for {_span(age(finished))}"
         elif round_failed(result):

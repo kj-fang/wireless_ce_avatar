@@ -8,9 +8,11 @@ point of use, so no LLM or network call is made.
 """
 import json
 import unittest
-from unittest.mock import ANY, patch
+from types import SimpleNamespace
+from unittest.mock import ANY, MagicMock, patch
 
 from blueprints.llm.llm_routes import llm_bp
+from services.llm_service import LLM_helper
 from unit_tests.base_test import TEST_CASE_NBR, BaseTestCase
 
 ROUTES = "blueprints.llm.llm_routes"
@@ -19,6 +21,74 @@ PROMPT_PATH = r"C:\fake\prompts\wifi_case_summary.txt"
 DEFAULT_CLASSIFICATION = {"issue_type": "Unclassified", "confidence": 0, "keywords_found": []}
 USAGE = {"llm_calls": 1, "input_tokens": 100, "cache_read_tokens": 0,
          "cache_write_tokens": 0, "output_tokens": 20, "total_tokens": 120}
+
+
+class TestAnalyzeDescJson(unittest.TestCase):
+    @patch("services.llm_service.helpers.load_module")
+    def test_summary_has_sufficient_output_budget(self, load_module):
+        load_module.return_value = SimpleNamespace(SYS_PROMPT="Summarize")
+        helper = LLM_helper()
+        helper.model = "claude-5-5-sonnet"
+        helper.classify_issue = MagicMock(return_value={"issue_type": "Connectivity"})
+        helper.client = MagicMock()
+        helper.client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"Summary": "complete"}'), finish_reason="stop")],
+            usage=None,
+        )
+
+        result = helper.analyze_desc("prompt.py", {})
+
+        self.assertEqual(result["Summary"], "complete")
+        self.assertEqual(helper.client.chat.completions.create.call_args.kwargs["max_tokens"], 8000)
+
+    @patch("services.llm_service.helpers.load_module")
+    def test_invalid_json_retries_and_preserves_classification_and_usage(self, load_module):
+        load_module.return_value = SimpleNamespace(SYS_PROMPT="Summarize")
+        helper = LLM_helper()
+        helper.model = "claude-5-5-sonnet"
+        helper.classify_issue = MagicMock(return_value={"issue_type": "Connectivity"})
+        helper.client = MagicMock()
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
+        helper.client.chat.completions.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"Summary": "one" "two"}'))], usage=usage),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"Summary": "one two"}'))], usage=usage),
+        ]
+
+        result, usage = helper.analyze_desc("prompt.py", {}, return_usage=True)
+
+        self.assertEqual(result, {"Summary": "one two", "Classification": {"issue_type": "Connectivity"}})
+        self.assertEqual(usage["llm_calls"], 2)
+        self.assertEqual(helper.client.chat.completions.create.call_count, 2)
+
+    @patch("services.llm_service.helpers.load_module")
+    def test_invalid_retry_returns_original_text(self, load_module):
+        load_module.return_value = SimpleNamespace(SYS_PROMPT="Summarize")
+        helper = LLM_helper()
+        helper.model = "claude-5-5-sonnet"
+        helper.classify_issue = MagicMock(return_value={})
+        helper.client = MagicMock()
+        original = '{"Summary": "one" "two"}'
+        helper.client.chat.completions.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=original))], usage=None),
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="still invalid"))], usage=None),
+        ]
+
+        self.assertEqual(helper.analyze_desc("prompt.py", {}), original)
+
+    @patch("services.llm_service.helpers.load_module")
+    def test_retry_error_returns_original_text(self, load_module):
+        load_module.return_value = SimpleNamespace(SYS_PROMPT="Summarize")
+        helper = LLM_helper()
+        helper.model = "claude-5-5-sonnet"
+        helper.classify_issue = MagicMock(return_value={})
+        helper.client = MagicMock()
+        original = '{"Summary": "one" "two"}'
+        helper.client.chat.completions.create.side_effect = [
+            SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=original))], usage=None),
+            TimeoutError("retry failed"),
+        ]
+
+        self.assertEqual(helper.analyze_desc("prompt.py", {}), original)
 
 
 class TestLlmBlueprintStructure(BaseTestCase):
@@ -143,6 +213,17 @@ class TestGetLlmAnalysis(BaseTestCase):
         kwargs = mock_gather.record_feature_usage.call_args.kwargs
         self.assertEqual(kwargs["status"], "failed")
         self.assertEqual(kwargs["error_code"], "empty_result")
+
+    def test_analysis_without_classification_keeps_default(self, mock_gather):
+        self.llm.analyze_desc.return_value = ({}, USAGE)
+        self.seed_session(prompt_file_path=PROMPT_PATH)
+
+        resp, body = self._get()
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(body["ai_analysis"], {})
+        self.assertEqual(self.get_session()["classification"], DEFAULT_CLASSIFICATION)
+        self.assertEqual(mock_gather.record_feature_usage.call_args.kwargs["status"], "failed")
 
     def test_bt_case_records_bt_domain(self, mock_gather):
         """A bt case records telemetry under the bt domain.

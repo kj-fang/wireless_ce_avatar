@@ -218,6 +218,75 @@ class TestExcerptCountsDoNotDependOnLineOrder(unittest.TestCase):
         alone, _ = self._stats_of_captures([scan, scan, wake, wake])
         self.assertEqual((alone["os_commands_total"], alone["wake_reasons"]), (2, {"RX_PACKET": 2}))
 
+    def test_nothing_is_measured_across_a_gap_between_two_captures(self):
+        """One capture 10:00-10:01 that ends with a D0 Exit, the next one
+        10:09-10:10 that starts with a D0 Entry: what the device did in the
+        eight minutes between them, no capture saw."""
+        from datetime import datetime
+        from services import sleepstudy_pipeline as sp
+        first = ["12/07/2026-10:00:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]",
+                 "12/07/2026-10:00:30.000 # ---------- SUSPEND FLOW STARTED ----------",
+                 "12/07/2026-10:01:00.000 OS issued D0 Exit"]
+        second = ["12/07/2026-10:09:00.000 OS issued D0 Entry",
+                  "12/07/2026-10:09:30.000 # ---------- SUSPEND FLOW FINISHED ----------",
+                  "12/07/2026-10:10:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]"]
+        segments = []
+        for number, lines in enumerate((first, second)):
+            path = os.path.join(self.dir, f"gap{number}.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            stamp = lambda line: datetime.strptime(line[:23], "%m/%d/%Y-%H:%M:%S.%f")
+            segments.append(sp.LogSegment(path=path, device="wifi", kind="wifi_etl",
+                                          start=stamp(lines[0]), end=stamp(lines[-1])))
+        lo, hi = datetime(2026, 12, 7, 9, 0), datetime(2026, 12, 7, 11, 0)
+        out = os.path.join(self.dir, "gap_cut.log")
+        ex = sp.write_excerpt(segments, lo, hi, out)
+        gaps = sp.capture_gaps(segments, lo, hi)
+        self.assertEqual(gaps, [(datetime(2026, 12, 7, 10, 1), datetime(2026, 12, 7, 10, 9))])
+
+        stats = driver_log_stats.compute(out, ex["capture_starts"], gaps)
+        self.assertEqual((stats["d0_exits"], stats["d0_entries"]), (1, 1))
+        self.assertEqual((stats["d3_stays"], stats["d3_total_s"]), (0, 0.0))    # not one of 540 s
+        # In D0 for the minute before the Exit and the minute after the Entry;
+        # the eight minutes between are not known.
+        self.assertEqual((stats["span_s"], stats["d0_known_s"], stats["d0_seconds_in_excerpt"]),
+                         (600.0, 120.0, 120.0))
+        self.assertEqual(stats["suspend_flow_s"], {})                            # not a 540 s flow
+        self.assertIsNone(stats["top_os_commands"][0]["median_interval_s"])     # not 600 s between commands
+        self.assertEqual(stats["capture_gaps"], [{"from": "12/07/2026 10:01:00", "to": "12/07/2026 10:09:00"}])
+        text = driver_log_stats.to_text(stats)
+        self.assertIn("120.0 s of the 120.0 s over which the log shows the power state", text)
+        self.assertIn("for the other 480.0 s it is not known", text)
+        self.assertIn("No capture covers 12/07/2026 10:01:00 to 10:09:00", text)
+
+        # Read as one unbroken log, the same lines measure across the gap.
+        unbroken = driver_log_stats.compute(out, ex["capture_starts"])
+        self.assertEqual((unbroken["d3_stays"], unbroken["d3_total_s"], unbroken["d0_share_pct"]),
+                         (1, 480.0, 20.0))
+        self.assertEqual(unbroken["capture_gaps"], [])
+        self.assertIn("Time in D0 inside the excerpt: 120.0 s (20.0%).", driver_log_stats.to_text(unbroken))
+
+    def test_a_stretch_without_a_transition_leaves_its_time_unknown(self):
+        from datetime import datetime
+        path = os.path.join(self.dir, "two_stretches.log")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(["12/07/2026-10:00:00.000 OS issued D0 Entry",
+                                "12/07/2026-10:02:00.000 OS issued D0 Exit",
+                                "12/07/2026-10:03:00.000 Wakeup due to: RX_PACKET",
+                                "12/07/2026-10:20:00.000 Wakeup due to: RX_PACKET",
+                                "12/07/2026-10:25:00.000 Wakeup due to: RX_PACKET"]) + "\n")
+        gap = [(datetime(2026, 12, 7, 10, 3), datetime(2026, 12, 7, 10, 20))]
+        stats = driver_log_stats.compute(path, None, gap)
+        # 10:00-10:03 shows the state (2 of its 3 minutes in D0); 10:20-10:25 does not.
+        self.assertEqual((stats["d0_seconds_in_excerpt"], stats["d0_known_s"], stats["d0_share_pct"]),
+                         (120.0, 180.0, 66.7))
+        self.assertEqual(stats["wake_reasons"], {"RX_PACKET": 3})                # the counts are over every line
+
+    def test_counts_stored_before_the_known_time_still_read(self):
+        stats = self._stats(self.FIRST + self.SECOND)
+        older = {k: v for k, v in stats.items() if k not in ("d0_known_s", "capture_gaps")}
+        self.assertEqual(driver_log_stats.to_text(older), driver_log_stats.to_text(stats))
+
     def test_a_line_one_capture_holds_twice_is_two_events(self):
         twice = ["12/07/2026-10:07:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]"] * 2
         after = ["12/07/2026-10:08:00.000 Wakeup due to: RX_PACKET"]

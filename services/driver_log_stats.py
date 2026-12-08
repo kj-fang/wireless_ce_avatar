@@ -93,11 +93,26 @@ def _once(stamped: list, capture_starts: Optional[list] = None) -> list:
     return kept
 
 
-def compute(path: str, capture_starts: Optional[list] = None) -> dict:
+def compute(path: str, capture_starts: Optional[list] = None, gaps: Optional[list] = None) -> dict:
     """The counts over the excerpt at `path`; {} when it holds none of the
     messages above (e.g. a Bluetooth log). `capture_starts`: where each
-    capture's lines start in the file (write_excerpt's "capture_starts")."""
+    capture's lines start in the file (write_excerpt's "capture_starts").
+
+    `gaps`: the (from, to) times inside the excerpt that no capture covers
+    (sleepstudy_pipeline.capture_gaps). What happened there is not known -
+    not that the device slept, not that it stayed awake - so nothing is
+    measured across one: a D0 Exit before a gap is not paired with the D0
+    Entry after it, a flow is not timed across it, and the time in D0 is
+    counted only inside the stretches on either side."""
+    # Lines with the same number are in one stretch the captures cover whole.
+    gap_ends = sorted(b for _a, b in (gaps or ()))
+
+    def stretch(t: datetime) -> int:
+        return bisect_right(gap_ends, t)
+
     first = last = None
+    edges: dict = {}                  # stretch -> [its first line, its last line]
+    at = None
     exits, entries, wakes = [], [], {}
     flows = {"SUSPEND": [], "RESUME": []}
     started = {}
@@ -125,6 +140,10 @@ def compute(path: str, capture_starts: Optional[list] = None) -> dict:
     for t, line in stamped:
         first = first or t
         last = t
+        here = stretch(t)
+        if here != at:
+            at, started = here, {}    # a flow begun before a gap is not timed by an end after it
+        edges.setdefault(here, [t, t])[1] = t
         if _D0_EXIT.search(line):
             exits.append(t)
         elif _D0_ENTRY.search(line):
@@ -163,34 +182,46 @@ def compute(path: str, capture_starts: Optional[list] = None) -> dict:
     if first is None or not (exits or entries or commands or wakes or roams or scans or known):
         return {}
 
-    # Each D0 Exit paired with the next D0 Entry: one stay in D3.
+    # Each D0 Exit paired with the next D0 Entry of the same stretch: one stay
+    # in D3. (Across a gap the Entry need not be that Exit's: the device can
+    # have resumed and suspended again where no capture looked.)
     events = sorted([(t, "exit") for t in exits] + [(t, "entry") for t in entries])
-    d3, open_exit = [], None
+    d3, open_exit, at = [], None, None
+    transitions: dict = {}            # stretch -> its transitions, in time order
     for t, kind in events:
+        here = stretch(t)
+        if here != at:
+            at, open_exit = here, None
+        transitions.setdefault(here, []).append((t, kind))
         if kind == "exit":
             open_exit = open_exit or t
         elif open_exit is not None:
             d3.append((t - open_exit).total_seconds())
             open_exit = None
     span = (last - first).total_seconds()
-    # Time in D0 inside the excerpt. The first transition says which state the
-    # excerpt starts in (D0 before a D0 Exit, D3 before a D0 Entry); the device
-    # is in D3 between an Exit and the next Entry. An excerpt without any
-    # transition does not say: it can lie wholly between an Exit and its Entry
-    # (the driver logs wake messages there too), so the time in D0 is unknown
-    # (None) - not "all of it".
+    # Time in D0 inside the excerpt, stretch by stretch. A stretch's first
+    # transition says which state it starts in (D0 before a D0 Exit, D3 before
+    # a D0 Entry); the device is in D3 between an Exit and the next Entry. A
+    # stretch without any transition does not say: it can lie wholly between
+    # an Exit and its Entry (the driver logs wake messages there too). So the
+    # time in D0 is counted over the stretches that show the state
+    # (d0_known_s), and is unknown (None) when none does - not "all of it".
     d0_seconds: Optional[float] = None
-    if events:
-        in_d0 = events[0][1] == "exit"
-        d0_seconds, mark = 0.0, first
-        for t, kind in events:
+    d0_known = 0.0
+    for here, own in transitions.items():
+        lo, hi = edges[here]
+        in_d0 = own[0][1] == "exit"
+        seconds, mark = 0.0, lo
+        for t, kind in own:
             if kind == "exit" and in_d0:
-                d0_seconds += (t - mark).total_seconds()
+                seconds += (t - mark).total_seconds()
                 in_d0 = False
             elif kind == "entry" and not in_d0:
                 mark, in_d0 = t, True
         if in_d0:
-            d0_seconds += (last - mark).total_seconds()
+            seconds += (hi - mark).total_seconds()
+        d0_seconds = (d0_seconds or 0.0) + seconds
+        d0_known += (hi - lo).total_seconds()
 
     ranked = sorted(commands.items(), key=lambda kv: -len(kv[1]))
     top = []
@@ -199,17 +230,23 @@ def compute(path: str, capture_starts: Optional[list] = None) -> dict:
         for a, b in zip(times, times[1:]):
             if (b - a).total_seconds() > BURST_GAP_S:
                 bursts.append(b)
-        gaps = [(b - a).total_seconds() for a, b in zip(bursts, bursts[1:])]
+        # (not across a gap: commands can have come where no capture looked)
+        between = [(b - a).total_seconds() for a, b in zip(bursts, bursts[1:]) if stretch(a) == stretch(b)]
         top.append({"command": name, "count": len(times), "bursts": len(bursts),
                     "first": times[0].strftime("%H:%M:%S"), "last": times[-1].strftime("%H:%M:%S"),
-                    "median_interval_s": round(statistics.median(gaps), 1) if gaps else None})
+                    "median_interval_s": round(statistics.median(between), 1) if between else None})
     return {
         "from": first.strftime("%m/%d/%Y %H:%M:%S"), "to": last.strftime("%m/%d/%Y %H:%M:%S"),
         "span_s": round(span, 1),
         "d0_exits": len(exits), "d0_entries": len(entries),
         "d3_stays": len(d3), "d3_seconds": _spread(d3), "d3_total_s": round(sum(d3), 1),
         "d0_seconds_in_excerpt": round(d0_seconds, 1) if d0_seconds is not None else None,
-        "d0_share_pct": round(100 * d0_seconds / span, 1) if d0_seconds is not None and span > 0 else None,
+        # The time over which the state is known, and the share of THAT spent in D0.
+        "d0_known_s": round(d0_known, 1) if d0_seconds is not None else None,
+        "d0_share_pct": (round(100 * d0_seconds / d0_known, 1)
+                         if d0_seconds is not None and d0_known > 0 else None),
+        "capture_gaps": [{"from": a.strftime("%m/%d/%Y %H:%M:%S"), "to": b.strftime("%m/%d/%Y %H:%M:%S")}
+                         for a, b in sorted(gaps or ()) if a < last and b > first],
         "suspend_flow_s": _spread(flows["SUSPEND"]), "resume_flow_s": _spread(flows["RESUME"]),
         "wake_reasons": dict(sorted(wakes.items(), key=lambda kv: -kv[1])),
         "os_commands_total": sum(len(v) for v in commands.values()),
@@ -227,19 +264,31 @@ def to_text(stats: dict) -> str:
         return ""
     def spread(s):
         return f"min {s['min']} s / median {s['median']} s / max {s['max']} s" if s else "none"
+    d0, known = stats["d0_seconds_in_excerpt"], stats.get("d0_known_s")
+    # (counts stored before d0_known_s: the state was taken as known throughout)
+    partly = d0 is not None and known is not None and known + 0.05 < stats["span_s"]
+    capture_gaps = stats.get("capture_gaps") or []
     lines = [
         f"Excerpt {stats['from']} → {stats['to'][11:]} ({stats['span_s']} s).",
         f"D0 Exit (suspend) {stats['d0_exits']}, D0 Entry (resume) {stats['d0_entries']}; "
         f"paired D3 stays {stats['d3_stays']}: {spread(stats['d3_seconds'])}, total {stats['d3_total_s']} s.",
         ("Time in D0 inside the excerpt: unknown - the excerpt has no D0 Exit / D0 Entry, so it "
          "does not show whether the device was in D0 or in D3 (do not read it as time in D0)."
-         if stats["d0_seconds_in_excerpt"] is None else
-         f"Time in D0 inside the excerpt: {stats['d0_seconds_in_excerpt']} s"
+         if d0 is None else
+         f"Time in D0 inside the excerpt: {d0} s of the {known} s over which the log shows the power "
+         f"state" + (f" ({stats['d0_share_pct']}% of them)" if stats["d0_share_pct"] is not None else "")
+         + f"; for the other {round(stats['span_s'] - known, 1)} s it is not known."
+         if partly else
+         f"Time in D0 inside the excerpt: {d0} s"
          + (f" ({stats['d0_share_pct']}%)." if stats['d0_share_pct'] is not None else ".")),
         f"Driver suspend flow: {spread(stats['suspend_flow_s'])}; resume flow: {spread(stats['resume_flow_s'])}.",
         "Wake reasons: " + (", ".join(f"{k} ×{v}" for k, v in stats["wake_reasons"].items()) or "none logged") + ".",
         f"OS commands received: {stats['os_commands_total']} ({stats['os_commands_distinct']} kinds). Most frequent:",
     ]
+    if capture_gaps:
+        lines.insert(3, "No capture covers " + "; ".join(f"{g['from']} to {g['to'][11:]}" for g in capture_gaps)
+                     + ": whether the device slept or was awake there is not known, so no D3 stay, flow "
+                       "time or command interval above is measured across it.")
     lines += [f"  - {c['command']}: {c['count']}×"
               + (f" in {c['bursts']} bursts" if c["bursts"] != c["count"] else "")
               + f", {c['first']} to {c['last']}"

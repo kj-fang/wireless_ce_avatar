@@ -1037,6 +1037,21 @@ def _iter_bt_dated(seg: LogSegment) -> Iterator[tuple[Optional[datetime], str]]:
             yield datetime.strptime(m.group(1), _WIFI_ETL_FMT), line[m.end():]
 
 
+def capture_gaps(segments: list[LogSegment], lo: datetime, hi: datetime) -> list:
+    """The (from, to) stretches of [lo, hi] that lie between two of the log's
+    files: over a minute from where the files so far end to where the next
+    one starts. The capture may be missing there, which silence in the
+    excerpt cannot tell from a driver that logged nothing."""
+    gaps, reached = [], None
+    for seg in sorted((s for s in segments if s.start is not None and s.end is not None),
+                      key=lambda s: s.start):
+        if (reached is not None and seg.start - reached > timedelta(minutes=1)
+                and reached < hi and seg.start > lo):
+            gaps.append((reached, seg.start))
+        reached = seg.end if reached is None else max(reached, seg.end)
+    return gaps
+
+
 def write_excerpt(segments: list[LogSegment], lo: datetime, hi: datetime, out_path: str,
                   max_lines: Optional[int] = None) -> dict:
     """
@@ -2467,7 +2482,10 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
             p.driver_log_sources = ex["sources"]
             if ex["lines"] and p.device == ssa.DEVICE_WIFI:
                 from services import driver_log_stats
-                p.log_stats = driver_log_stats.compute(p.excerpt_path, ex["capture_starts"])
+                # (with the gaps between the files: nothing is measured across one)
+                p.log_stats = driver_log_stats.compute(
+                    p.excerpt_path, ex["capture_starts"],
+                    capture_gaps(hits, p.window_start, p.window_end))
             if ex["truncated"]:
                 p.covered_until, p.stop_reason = ex["last"], "line_budget"
                 yield {"type": "step", "content": (
@@ -2490,13 +2508,7 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
                 span_hi = max((h.end for h in hits if h.end is not None), default=None)
                 # Over a minute between two files, inside the window: the
                 # capture may be missing there, which silence cannot tell.
-                gaps, reached = [], None
-                for h in sorted((h for h in hits if h.start is not None and h.end is not None),
-                                key=lambda h: h.start):
-                    if (reached is not None and h.start - reached > timedelta(minutes=1)
-                            and reached < p.window_end and h.start > p.window_start):
-                        gaps.append((reached, h.start))
-                    reached = h.end if reached is None else max(reached, h.end)
+                gaps = capture_gaps(hits, p.window_start, p.window_end)
                 if span_lo is not None and span_hi is not None:
                     p.issue_description += (
                         f"\n\nDriver log coverage: the log runs from {_fmt(span_lo)} to {_fmt(span_hi)} on the "

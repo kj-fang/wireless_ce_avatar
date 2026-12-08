@@ -58,6 +58,30 @@ def _spread(values: list[float]) -> dict:
             "max": round(max(values), 3)}
 
 
+def _once(stamped: list) -> list:
+    """The excerpt's lines with what two captures both hold taken once.
+
+    An excerpt cut from captures that overlap is written capture by capture
+    (sleepstudy_pipeline.write_excerpt): the minutes both cover are in it
+    twice, line for line, and every count over them would be double. A
+    capture's lines are in time order, so a time that goes back starts the
+    next capture; a line (same time, same text) that an earlier capture
+    already gave is the same event. A line one capture holds twice is two
+    events and stays two."""
+    kept, given = [], {}
+    in_capture: dict = {}
+    previous = None
+    for pair in stamped:
+        if previous is not None and pair[0] < previous:
+            in_capture = {}
+        previous = pair[0]
+        in_capture[pair] = in_capture.get(pair, 0) + 1
+        if in_capture[pair] > given.get(pair, 0):
+            given[pair] = in_capture[pair]
+            kept.append(pair)
+    return kept
+
+
 def compute(path: str) -> dict:
     """The counts over the excerpt at `path`; {} when it holds none of the
     messages above (e.g. a Bluetooth log)."""
@@ -74,13 +98,17 @@ def compute(path: str) -> dict:
     except OSError:
         return {}
     with fh:
-        stamped = [(t, line) for t, line in ((_time(line), line) for line in fh) if t is not None]
+        stamped = [(t, line.rstrip("\r\n")) for t, line in ((_time(line), line) for line in fh)
+                   if t is not None]
     # An excerpt cut from captures that overlap is written capture by capture
-    # (sleepstudy_pipeline.write_excerpt), so its lines are not in time order
-    # across them. Every count below is over time - the span, the time in D0,
-    # a suspend with its completion, the gaps between commands - so the lines
-    # are taken in time order (a stable sort: one capture's lines keep theirs).
+    # (sleepstudy_pipeline.write_excerpt), so what they share is in it twice
+    # (_once) and its lines are not in time order across them. Every count
+    # below is over time - the span, the time in D0, a suspend with its
+    # completion, the gaps between commands - so the lines are taken in time
+    # order (a stable sort: one capture's lines keep theirs).
+    stamped = _once(stamped)
     stamped.sort(key=lambda pair: pair[0])
+    known = False                     # one of the messages above was seen
     for t, line in stamped:
         first = first or t
         last = t
@@ -90,6 +118,7 @@ def compute(path: str) -> dict:
             entries.append(t)
         m = _FLOW.search(line)
         if m:
+            known = True
             kind, step = m.groups()
             if step == "STARTED":
                 started[kind] = t
@@ -103,6 +132,8 @@ def compute(path: str) -> dict:
             name = f"{m.group(1)} [{m.group(2)}]"
             commands.setdefault(name, []).append(t)
         m = _COMPLETE.search(line)
+        if m:
+            known = True
         if m and int(m.group(2), 16) != 0:
             key = f"{m.group(1)} = {m.group(2)}"
             failures[key] = failures.get(key, 0) + 1
@@ -114,7 +145,9 @@ def compute(path: str) -> dict:
         m = _SCAN.search(line)
         if m:
             scans[m.group(1)] = scans.get(m.group(1), 0) + 1
-    if first is None or not (exits or entries or commands or wakes):
+    # (A window with only roams, scans or a suspend / resume flow is still a
+    # Wi-Fi driver log: its counts are given, not dropped.)
+    if first is None or not (exits or entries or commands or wakes or roams or scans or known):
         return {}
 
     # Each D0 Exit paired with the next D0 Entry: one stay in D3.

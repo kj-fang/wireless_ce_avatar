@@ -154,6 +154,50 @@ class TestExcerptCountsDoNotDependOnLineOrder(unittest.TestCase):
         self.assertEqual((slept["d0_seconds_in_excerpt"], slept["d0_share_pct"]), (360.0, 60.0))
         self.assertIn("Time in D0 inside the excerpt: 240.0 s (40.0%).", driver_log_stats.to_text(woke))
 
+    def test_what_two_captures_both_hold_is_counted_once(self):
+        """One capture 10:00-10:09, the next 10:06-10:14: the excerpt holds
+        10:06-10:09 twice, line for line."""
+        shared = ["12/07/2026-10:06:00.000 OS issued D0 Entry",
+                  "12/07/2026-10:06:01.000 Wakeup due to: RX_PACKET",
+                  "12/07/2026-10:07:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]",
+                  "12/07/2026-10:09:00.000 Roaming, ROAM_REASON_LOW_RSSI"]
+        first = ["12/07/2026-10:00:00.000 OS issued D0 Exit"] + shared
+        second = shared + ["12/07/2026-10:12:00.000 OS issued D0 Exit",
+                           "12/07/2026-10:14:00.000 Wakeup due to: RX_PACKET"]
+        stats = self._stats(first + second)
+        self.assertEqual((stats["d0_exits"], stats["d0_entries"], stats["d3_stays"]), (2, 1, 1))
+        self.assertEqual(stats["wake_reasons"], {"RX_PACKET": 2})
+        self.assertEqual(stats["os_commands_total"], 1)
+        self.assertEqual(stats["roam_reasons"], {"ROAM_REASON_LOW_RSSI": 1})
+        self.assertEqual(stats, self._stats(first + second[len(shared):]))      # as if written once
+        self.assertEqual(stats, self._stats(second + first))
+
+    def test_a_line_one_capture_holds_twice_is_two_events(self):
+        twice = ["12/07/2026-10:07:00.000 Got Command (M1 Message) OID_SCAN[12][0x0001]"] * 2
+        after = ["12/07/2026-10:08:00.000 Wakeup due to: RX_PACKET"]
+        self.assertEqual(self._stats(twice + after)["os_commands_total"], 2)
+        # ... and two captures that both hold it twice still make two.
+        self.assertEqual(self._stats(twice + after + twice + after)["os_commands_total"], 2)
+        self.assertEqual(self._stats(twice + after + twice + after)["wake_reasons"], {"RX_PACKET": 1})
+
+    def test_a_window_with_only_roams_scans_or_a_flow_still_has_its_counts(self):
+        roams = self._stats(["12/07/2026-10:00:00.000 Roaming, ROAM_REASON_LOW_RSSI",
+                             "12/07/2026-10:05:00.000 Roaming, ROAM_REASON_BEACON_LOSS"])
+        scans = self._stats(["12/07/2026-10:00:00.000 TASK_SCAN started, ScanTrigger: 3",
+                             "12/07/2026-10:05:00.000 TASK_SCAN started, ScanTrigger: 3"])
+        flow = self._stats(["12/07/2026-10:00:00.000 # ---------- SUSPEND FLOW STARTED ----------",
+                            "12/07/2026-10:00:02.500 # ---------- SUSPEND FLOW FINISHED ----------"])
+        self.assertEqual(roams["roam_reasons"], {"ROAM_REASON_LOW_RSSI": 1, "ROAM_REASON_BEACON_LOSS": 1})
+        self.assertEqual(scans["scan_triggers"], {"3": 2})
+        self.assertEqual(flow["suspend_flow_s"], {"min": 2.5, "median": 2.5, "max": 2.5})
+        for stats in (roams, scans, flow):
+            self.assertIsNone(stats["d0_seconds_in_excerpt"])
+            self.assertTrue(driver_log_stats.to_text(stats))
+
+    def test_a_log_with_none_of_the_messages_has_no_counts(self):
+        self.assertEqual(self._stats(["12/07/2026-10:00:00.000 HCI Command: Inquiry",
+                                      "12/07/2026-10:05:00.000 HCI Event: Command Complete"]), {})
+
     def test_the_counts_are_the_same_whatever_order_the_captures_were_written_in(self):
         self.assertEqual(self._stats(self.FIRST + self.SECOND), self._stats(self.SECOND + self.FIRST))
 

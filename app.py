@@ -365,6 +365,7 @@ if __name__ == "__main__":
                         help='Issue time for -s 001 (Chatbot), format "YYYY/MM/DD HH/MM/SS".')
     parser.add_argument('input_paths', nargs='*', help='Optional local analysis file paths passed from Windows SendTo.')
     args = parser.parse_args()
+
     from services.handsfree.scheduler import bundled_role
     handsfree_role = (args.handsfree_role or os.environ.get('INTELAVATAR_HANDSFREE_ROLE', '')
                       or bundled_role() or 'client').strip().lower()
@@ -372,7 +373,10 @@ if __name__ == "__main__":
         handsfree_role = 'client'
     # The server machine lives on the Beacon page: open it unless told otherwise.
     home_path = '/handsfree/' if (args.handsfree or handsfree_role == 'server') else '/'
-    startup_path = _build_startup_path(args.input_paths, sendto_token=args.sendto_token,
+    # -f/--file (the -s 001/Chatbot CLI form) takes priority over input_paths
+    # (the bare path Windows SendTo always appends; see ADR-0001 follow-up discussion).
+    candidate_paths = ([args.file] if args.file else []) + args.input_paths
+    startup_path = _build_startup_path(candidate_paths, sendto_token=args.sendto_token,
                                        default=home_path)
     from configs.global_configs import app_config
     app_config.silent_mode = args.silent_mode
@@ -508,7 +512,7 @@ if __name__ == "__main__":
     # Rebuild startup_path using THIS instance's token (app_config.sendto_token).
     # The CLI --sendto-token arg may be from a stale shortcut (previous run),
     # which would cause token validation to fail in open_local_analysis.
-    startup_path = _build_startup_path(args.input_paths, default=home_path)
+    startup_path = _build_startup_path(candidate_paths, default=home_path)
     # =========================================================================
     
     app_config.driver_manager.run_driver(socketio, app, port=port, startup_path=startup_path)

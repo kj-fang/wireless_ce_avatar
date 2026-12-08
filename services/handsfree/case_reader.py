@@ -385,9 +385,11 @@ def read_case_history(llm, *, subject: str, description: str,
                       comments: Any, attachment_list: Any,
                       env_detail: Any = None,
                       trigger_update: str = "",
-                      request_classification: Optional[dict] = None) -> Optional[dict]:
-    """One LLM call. Returns the parsed reader dict, or None on any failure
-    (callers fall back to description-only organize_issue_context)."""
+                      request_classification: Optional[dict] = None,
+                      failure: Optional[dict] = None) -> Optional[dict]:
+    """One LLM call. Returns the parsed reader dict, or None on any failure;
+    the reason then goes into `failure["error"]` when the caller passes a
+    dict, so the run can say why it stopped."""
     from services.ace.roles import _extract_json
 
     from .checklist import load_checklist, resolve_domain
@@ -426,6 +428,8 @@ def read_case_history(llm, *, subject: str, description: str,
         res = _extract_json(raw)
     except Exception as e:
         print(f"[handsfree.case_reader] reader failed: {e}")
+        if failure is not None:
+            failure["error"] = f"{type(e).__name__}: {e}"
         return None
 
     raw_times = [str(t).strip() for t in (res.get("issue_times") or []) if str(t).strip()]

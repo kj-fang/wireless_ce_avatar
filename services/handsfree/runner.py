@@ -52,14 +52,21 @@ _ARCHIVE_EXTS = (".zip", ".rar", ".7z")
 
 
 def _parse_attachment_timestamp(raw):
-    """Best-effort archive timestamp parser shared by upload safety checks."""
-    from datetime import datetime
+    """Best-effort timestamp parser shared by the upload checks, as naive
+    UTC. IPS stamps uploads and comments in UTC without saying so
+    ("2026-12-04 06:29:04"); the ledger's analysis time carries its offset
+    ("2026-12-07T20:49:24+08:00") and is moved to UTC here. Dropping the
+    offset instead made that 20:49 look later than an upload of 14:00 UTC,
+    which really came 70 minutes after it."""
+    from datetime import datetime, timezone
     value = str(raw or "").strip()
     if not value:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+        if parsed.tzinfo:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
     except ValueError:
         pass
     for fmt in ("%m/%d/%Y %H:%M", "%m/%d/%Y %I:%M %p", "%m/%d/%Y",
@@ -111,19 +118,15 @@ def _pick_latest_archive(attachment_list):
         return None
 
     def _ts(item):
+        # The shared parser: the stamps IPS sends carry seconds
+        # ("2026-12-04 06:29:04"), which the minute-only formats tried here
+        # before never matched - every case then fell to "the first archive",
+        # the OLDEST upload (case 01040781: WRT.zip instead of WRT_2.zip).
         try:
             meta = item[2] if len(item) > 2 else None
-            raw = str(meta[0]) if meta else ""
+            return _parse_attachment_timestamp(meta[0] if meta else "")
         except Exception:
-            raw = ""
-        from datetime import datetime
-        for fmt in ("%m/%d/%Y %H:%M", "%m/%d/%Y %I:%M %p", "%m/%d/%Y",
-                    "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M"):
-            try:
-                return datetime.strptime(raw.strip(), fmt)
-            except Exception:
-                continue
-        return None
+            return None
 
     dated = [(it, t) for it in items if (t := _ts(it)) is not None]
     if dated:
@@ -788,6 +791,8 @@ class HandsfreeRunner:
     # consumed (the reader chose another archive, or the run stopped at an
     # early gate) before giving up on it.
     PREFETCH_JOIN_TIMEOUT_S = 15 * 60
+    # Pause before the one retry of a case reader that did not answer.
+    READER_RETRY_WAIT_S = 5
     # Echo next-step advice: asked in a background thread after the reader;
     # the run waits at most this long for it before the draft is composed.
     ECHO_ADVICE_ENABLED = True
@@ -1074,19 +1079,30 @@ class HandsfreeRunner:
         # first, then comments oldest→newest (later comments supersede),
         # extracting the issue time and nominating the attachment whose log
         # most likely covers it.
+        reader = None
+        reader_failure: dict = {}
         with self._stage(analysis, "read_case_history"):
             from .case_reader import read_case_history
             llm = app_config.llm_helper
-            reader = read_case_history(
-                llm,
-                subject=analysis.subject,
-                description=analysis.description,
-                comments=case_ctx.comments,
-                attachment_list=case_ctx.attachment_list,
-                env_detail=case_ctx.env_detail,
-                trigger_update=trigger_update,
-                request_classification=analysis.case_reader,
-            )
+            for attempt in (1, 2):
+                reader_failure.clear()
+                reader = read_case_history(
+                    llm,
+                    subject=analysis.subject,
+                    description=analysis.description,
+                    comments=case_ctx.comments,
+                    attachment_list=case_ctx.attachment_list,
+                    env_detail=case_ctx.env_detail,
+                    trigger_update=trigger_update,
+                    request_classification=analysis.case_reader,
+                    failure=reader_failure,
+                )
+                if reader or attempt == 2:
+                    break
+                self.progress("read_case_history",
+                              "the AI reader did not answer ("
+                              f"{reader_failure.get('error') or 'no answer'}) — retrying once")
+                time.sleep(self.READER_RETRY_WAIT_S)
             if reader:
                 analysis.case_reader = reader
                 if reader.get("clean_description"):
@@ -1121,6 +1137,26 @@ class HandsfreeRunner:
                         "read_case_history",
                         f"next action [{analysis.action_owner or 'owner unknown'}]: "
                         f"{analysis.next_action}")
+
+        if not reader:
+            # The reader is what finds the issue time and the log to decode.
+            # Without its answer (the LLM gateway refused or timed out, or
+            # the stage crashed) the gates below would read "the case states
+            # no issue time" and draft a request for what the customer
+            # already gave (case 01040781, 2026-12-08: a 404 from the gateway
+            # became a request-info reply and the new log was never decoded).
+            # A failed run instead: nothing customer-facing is drafted, the
+            # ledger and the customer update stay untouched, the next round
+            # retries, and a requester is told it failed.
+            why = (reader_failure.get("error")
+                   or next((s.detail for s in reversed(analysis.stages)
+                            if s.name == "read_case_history" and s.detail), "")
+                   or "no answer")
+            analysis.mode = "error"
+            analysis.error = (f"the AI reader did not answer ({str(why)[:300]}) — "
+                              "nothing was drafted for the customer")
+            self.progress("read_case_history", analysis.error)
+            return analysis
 
         # Upgrade the provisional domain with the reader's informed pick
         # (a reader "Others" never shadows a specific subcategory domain).

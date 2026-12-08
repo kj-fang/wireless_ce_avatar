@@ -653,6 +653,53 @@ def smoke_runner(tmp: Path) -> None:
             fake_llm.chat_text = saved_chat
             echo_mod.answer_customer_question = saved_question_answer
 
+        # The case reader does not answer (case 01040781, 2026-12-08: the LLM
+        # gateway said "Model ... not found" for a few minutes). That is a
+        # failed run, never "the case states no issue time".
+        reader_calls: list = []
+        def _gateway_down(messages, system_content=None):
+            reader_calls.append(str(system_content or ""))
+            raise RuntimeError("Error code: 404 - Model claude-4-6-sonnet not found")
+        saved_wait = runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S
+        fake_llm.chat_text = _gateway_down
+        runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S = 0
+        try:
+            down = r.analyze_case("01234567")
+        finally:
+            fake_llm.chat_text = saved_chat
+            runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S = saved_wait
+        down_stages = [stage.name for stage in down.stages]
+        check("S4.r a case reader that does not answer is a failed run (mode error, the reason kept, "
+              "one retry), not a request-info draft; nothing after the reader runs",
+              down.mode == "error" and "did not answer" in down.error
+              and "claude-4-6-sonnet not found" in down.error
+              and sum(1 for c in reader_calls if "meticulous" in c) == 2
+              and not down.missing_info
+              and "check_case_info" not in down_stages and "download" not in down_stages,
+              f"mode={down.mode} error={down.error!r} stages={down_stages} "
+              f"reader calls={sum(1 for c in reader_calls if 'meticulous' in c)}")
+        back = r.analyze_case("01234567")
+        check("S4.r2 the same case analyses normally once the reader answers again",
+              back.mode != "error" and bool(back.case_reader.get("clean_description")),
+              f"mode={back.mode} error={back.error!r}")
+
+        # Upload stamps as IPS sends them (UTC, with seconds).
+        uploads = [["WRT.zip", "u1", ["2026-12-04 06:29:04", "WRT and TSS related logs"]],
+                   ["WRT_2.zip", "u2", ["2026-12-08 01:10:33", "new capture"]],
+                   ["notes.txt", "u3", ["2026-12-08 02:00:00", ""]]]
+        newest = runner_mod._pick_latest_archive(uploads)
+        check("S4.s the newest archive is picked from stamps that carry seconds (it was the first "
+              "in the list, the oldest upload)",
+              newest is not None and newest[0] == "WRT_2.zip", str(newest and newest[0]))
+        from datetime import datetime as _utc_dt
+        parse_ts = runner_mod._parse_attachment_timestamp
+        check("S4.s2 the ledger's analysis time is compared with uploads in one clock (UTC): "
+              "20:49 +08:00 is 12:49, before an upload stamped 14:00",
+              parse_ts("2026-12-07T20:49:24+08:00") == _utc_dt(2026, 12, 7, 12, 49, 24)
+              and parse_ts("2026-12-07 14:00:00") > parse_ts("2026-12-07T20:49:24+08:00")
+              and parse_ts("2026-12-07T12:37:50.000+00:00") == _utc_dt(2026, 12, 7, 12, 37, 50),
+              f"{parse_ts('2026-12-07T20:49:24+08:00')} {parse_ts('2026-12-07 14:00:00')}")
+
         # BT cases must inspect extracted contents before triage-only exit.
         # This matches Avatar's local-upload rule: ibtpci-/ibtusb- ETLs are
         # recognized BT captures.
@@ -4125,8 +4172,14 @@ def smoke_chatbot_handoff(tmp: Path) -> None:
     from blueprints.handsfree import handsfree_routes as routes
     from .queue import HandsfreeStore
 
+    import os
+    import time
+    from . import handoff_cache
     store = HandsfreeStore(tmp / "handsfree_s22")
     orig = (routes._store, routes._handoff_to_log_chatbot)
+    orig_cache_root = handoff_cache.cache_root
+    cache_dir = tmp / "handsfree_s22_local" / "handoff_logs"
+    handoff_cache.cache_root = lambda: cache_dir
     calls: list = []
     routes._store = lambda: store
     routes._handoff_to_log_chatbot = lambda case_nbr, src, log_path: (
@@ -4159,10 +4212,70 @@ def smoke_chatbot_handoff(tmp: Path) -> None:
                                         "incidents": [{"sent_for_analysis": {"issue_time_log": "2026-11-01 10:00:00"}}]},
                               shared_log_path=str(shared))
         r = post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
-        check("S22.b decoded log (shared copy, not the server-local path) -> the Log Chatbot",
+        local = cache_dir / "01000003" / "log" / "decoded.txt"
+        check("S22.b decoded log (shared copy, not the server-local path) -> the Log Chatbot, "
+              "opened from this PC's copy of it",
               r.status_code == 200 and r.get_json()["mode"] == "log"
-              and calls[-1] == ("log", "01000003", str(shared)),
+              and calls[-1] == ("log", "01000003", str(local))
+              and local.read_text(encoding="utf-8") == "log"
+              and shared.read_text(encoding="utf-8") == "log",
               f"{r.status_code} {r.get_json()} {calls[-1]}")
+        copies: list = []
+        orig_copyfile = handoff_cache.shutil.copyfile
+        handoff_cache.shutil.copyfile = lambda a, b: (copies.append(str(a)), orig_copyfile(a, b))[1]
+        try:
+            post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
+            again = len(copies)
+            shared.write_text("the log of another capture", encoding="utf-8")
+            r = post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
+            check("S22.b3 the local copy is reused while the shared log is unchanged and "
+                  "fetched again when a re-run replaced it",
+                  again == 0 and len(copies) == 1
+                  and local.read_text(encoding="utf-8") == "the log of another capture"
+                  and calls[-1] == ("log", "01000003", str(local)),
+                  f"copies after 2nd={again} after change={len(copies)}")
+            # this PC cannot keep a copy: the hand-off still opens the shared log
+            def _disk_full(a, b):
+                raise OSError("no space left on device")
+            handoff_cache.shutil.copyfile = _disk_full
+            shared.write_text("a third capture", encoding="utf-8")
+            r = post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
+            check("S22.b4 no local copy possible -> the shared log is opened, as before",
+                  r.status_code == 200 and calls[-1] == ("log", "01000003", str(shared))
+                  and not list(local.parent.glob("*.part")),
+                  f"{r.status_code} {calls[-1]} {list(local.parent.iterdir())}")
+        finally:
+            handoff_cache.shutil.copyfile = orig_copyfile
+        # opening the draft fetches the copy in the background, before any click
+        shared_g = tmp / "handsfree_s22" / "logs" / "01000005" / "decoded.txt"
+        shared_g.parent.mkdir(parents=True, exist_ok=True)
+        shared_g.write_text("warm me", encoding="utf-8")
+        rec_g = store.enqueue(case_nbr="01000005", case_id="500G", subject="s",
+                              draft_plain="b", draft_html="<p>b</p>", confidence=80, mode="full",
+                              analysis={"log_path": r"C:\server-only\decoded.txt"},
+                              shared_log_path=str(shared_g))
+        local_g = cache_dir / "01000005" / "log" / "decoded.txt"
+        r = client.get(f"/handsfree/queue/{rec_g['draft_id']}")
+        deadline = time.time() + 10
+        while not local_g.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        r2 = client.get(f"/handsfree/queue/{rec_a['draft_id']}")
+        check("S22.g opening a draft fetches its decoded log to this PC in the background; "
+              "a draft without a log fetches nothing",
+              r.status_code == 200 and r2.status_code == 200
+              and local_g.exists() and local_g.read_text(encoding="utf-8") == "warm me"
+              and not (cache_dir / "01000001").exists(),
+              f"{r.status_code} local={local_g.exists()}")
+        old = cache_dir / "00999999"
+        old.mkdir(parents=True, exist_ok=True)
+        (old / "log").mkdir()
+        (old / "log" / "decoded.txt").write_text("stale", encoding="utf-8")
+        long_ago = time.time() - (handoff_cache.KEEP_DAYS + 1) * 86400
+        os.utime(old, (long_ago, long_ago))
+        dropped = handoff_cache.prune()
+        check("S22.h local copies nobody opened for two weeks are dropped, the others kept",
+              dropped == 1 and not old.exists() and local_g.exists() and local.exists(),
+              f"dropped={dropped}")
         src = routes._handoff_source("01000003", rec_b["draft_id"])
         check("S22.b2 the hand-off source carries the issue time in the log's clock",
               src["issue_time_log"] == "2026-11-01 10:00:00" and src["case_id"] == "500C", str(src))
@@ -4195,6 +4308,7 @@ def smoke_chatbot_handoff(tmp: Path) -> None:
         check("S22.f a non-case number -> 400", r.status_code == 400, str(r.status_code))
     finally:
         routes._store, routes._handoff_to_log_chatbot = orig
+        handoff_cache.cache_root = orig_cache_root
 
 
 # ---------------------------------------------------------------- S23

@@ -1145,6 +1145,60 @@ class TestHandsfreeChatbotHandoff(BaseTestCase):
                 self.assertEqual(body["mode"], "log")
                 self.assertEqual(self.app_config.last_analyzed_log_path, __file__)
 
+    def test_handoff_hands_over_the_description_the_server_organized(self, mock_store, _mock_log,
+                                                                     _mock_attach):
+        """The chatbot gets the reader's statement and times, so it runs no LLM pass.
+
+        Input: POST /handsfree/chatbot_handoff for a draft whose analysis has a
+        clean_description and issue_times; the session still holds the organizer
+        result of an earlier case.
+        Expected: 200; the session's organizer cache (_issue_ai_quick) now holds
+        this draft's clean description and issue times.
+        """
+        # Arrange
+        with self.client.session_transaction() as sess:
+            sess["_issue_ai_quick"] = {"data": {"clean_description": "another case"}}
+        mock_store.return_value.get.return_value = {
+            "case_nbr": "01009610", "case_id": "500X", "subject": "s",
+            "analysis": {"wifi_or_bt": "wifi", "clean_description": "Wi-Fi drops after unplugging.",
+                         "description": "raw text", "issue_times": ["18:55", "19:03"]}}
+
+        # Act
+        resp = self.client.post("/handsfree/chatbot_handoff",
+                                json={"case_nbr": "01009610", "draft_id": "d-1"})
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        with self.client.session_transaction() as sess:
+            self.assertEqual(sess["_issue_ai_quick"], {"data": {
+                "clean_description": "Wi-Fi drops after unplugging.",
+                "issue_times": ["18:55", "19:03"], "interpretation": ""}})
+
+    def test_handoff_leaves_a_raw_description_to_the_chatbot(self, mock_store, _mock_log,
+                                                             _mock_attach):
+        """A draft whose reader never ran hands over nothing as "organized".
+
+        Input: POST /handsfree/chatbot_handoff for a draft whose analysis only has
+        the raw case description; the session holds an earlier organizer result.
+        Expected: 200; the stale organizer result is dropped and none is put in
+        its place, so the chatbot organizes the raw text itself.
+        """
+        # Arrange
+        with self.client.session_transaction() as sess:
+            sess["_issue_ai_quick"] = {"data": {"clean_description": "another case"}}
+        mock_store.return_value.get.return_value = {
+            "case_nbr": "01009610", "case_id": "500X", "subject": "s",
+            "analysis": {"wifi_or_bt": "wifi", "description": "raw text"}}
+
+        # Act
+        resp = self.client.post("/handsfree/chatbot_handoff",
+                                json={"case_nbr": "01009610", "draft_id": "d-1"})
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        with self.client.session_transaction() as sess:
+            self.assertNotIn("_issue_ai_quick", sess)
+
 
 class TestHandsfreeEnvDetail(unittest.TestCase):
     """Branch-specific: IPS Environment Details (env_detail) in the reader path."""

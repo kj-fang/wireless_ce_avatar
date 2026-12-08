@@ -52,6 +52,14 @@ On the page
   - "Open in Avatar analysis" opens the Avatar chatbot with the case's
     decoded log preloaded and the issue filled in. It is greyed out with
     "no log to analysis" when the server analysed the case without a log.
+    The log is copied from the share to this PC first (started as soon as
+    you open the draft), because the chatbot is slow on a log it has to
+    read over the network; the copies are under
+    IntelAvatar_files\handsfree\handoff_logs and removed after two weeks
+    without use.
+  - A request that ends as "failed: the AI reader did not answer" means
+    the AI service did not respond while the server read the case. Nothing
+    was drafted for the customer; press "Try again" a few minutes later.
   - "My settings" holds the two settings of THIS PC: dry run (Approve
     posts nothing while it is on) and Post backend. They apply only to
     the drafts you approve here. Everything else, and the automatic

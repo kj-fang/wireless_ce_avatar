@@ -407,6 +407,9 @@ def get_draft(draft_id: str):
     rec = _store().get(draft_id)
     if rec is None:
         return jsonify({"error": "not found"}), 404
+    # The reviewer is looking at this draft: fetch its decoded log to this
+    # PC now, in the background, so "Open in Avatar analysis" finds it ready.
+    _warm_handoff_log(rec)
     return jsonify(rec)
 
 
@@ -597,12 +600,53 @@ def reset_case(case_nbr: str):
     return jsonify(res)
 
 
+def _is_shared_log(log_path: str) -> bool:
+    """True for a decoded log inside the store's logs/ folder (the copy every
+    reviewer can open, on the Beacon share)."""
+    try:
+        root = os.path.normcase(os.path.abspath(str(_store().logs_dir)))
+        path = os.path.normcase(os.path.abspath(str(log_path)))
+    except Exception:
+        return False
+    return path.startswith(root + os.sep)
+
+
+def _warm_handoff_log(rec: dict) -> None:
+    """Start this PC's copy of the draft's shared log (handoff_cache). Never
+    waits and never fails the request that asked."""
+    try:
+        from services.handsfree import handoff_cache
+        log_path = decoded_log_file(rec)
+        if log_path and _is_shared_log(log_path):
+            handoff_cache.warm(str(rec.get("case_nbr") or ""), log_path)
+    except Exception as e:
+        print(f"[handsfree] hand-off log warm-up skipped: {type(e).__name__}: {e}")
+
+
+def _local_handoff_log(case_nbr: str, log_path: str) -> str:
+    """The log the chatbot should open: this PC's copy of a shared log (the
+    chatbot reads its log many times and searches the folders around it,
+    which took about a minute on the share), the path itself otherwise or
+    when the copy fails."""
+    if not _is_shared_log(log_path):
+        return log_path
+    try:
+        from services.handsfree import handoff_cache
+        return handoff_cache.local_copy(case_nbr, log_path)
+    except Exception as e:
+        print(f"[handsfree] hand-off opens the shared log, no local copy: "
+              f"{type(e).__name__}: {e}")
+        return log_path
+
+
 def _handoff_source(case_nbr: str, draft_id: str) -> dict:
     """What the chatbot needs, from the draft record or (while a run is in
     flight) the run state: log_path, subject, description, ... . The log is
     the shared copy when there is one: the analysis' own path is on the
     machine that ran it (the server, in server mode), which a reviewer's PC
-    cannot open."""
+    cannot open. `organized` says the description is the reader's cleaned-up
+    statement (not the raw case text), and `issue_times` are the times the
+    reader found in the case."""
     store = _store()
     if draft_id:
         rec = store.get(draft_id)
@@ -617,6 +661,8 @@ def _handoff_source(case_nbr: str, draft_id: str) -> dict:
                     "wifi_or_bt": a.get("wifi_or_bt") or "wifi",
                     "issue_type": a.get("issue_type") or "",
                     "description": a.get("clean_description") or a.get("description") or "",
+                    "organized": bool(a.get("clean_description")),
+                    "issue_times": [str(t) for t in (a.get("issue_times") or [])],
                     "issue_time_log": sent.get("issue_time_log") or ""}
     live = (orchestrator.get_run_state().get("case_details") or {}).get(case_nbr) or {}
     sent = (live.get("sent_for_analysis") or [{}])[0]
@@ -624,6 +670,8 @@ def _handoff_source(case_nbr: str, draft_id: str) -> dict:
             "subject": live.get("subject") or "", "wifi_or_bt": live.get("wifi_or_bt") or "wifi",
             "issue_type": live.get("issue_type") or "",
             "description": live.get("clean_description") or "",
+            "organized": bool(live.get("clean_description")),
+            "issue_times": [str(t) for t in (live.get("issue_times") or [])],
             "issue_time_log": sent.get("issue_time_log") or ""}
 
 
@@ -655,6 +703,15 @@ def _handoff_to_log_chatbot(case_nbr: str, src: dict, log_path: str) -> dict:
     # 3. the log + the issue time
     for key in _HANDOFF_STALE_KEYS:
         session.pop(key, None)
+    if src.get("organized"):
+        # The server's reader already turned the case into a clean statement
+        # and its issue times. Handing them over as the chatbot's organizer
+        # result (the session cache it looks in first) saves the page an LLM
+        # pass over the same text - and a second chance for that pass to fail.
+        session["_issue_ai_quick"] = {"data": {
+            "clean_description": src["description"],
+            "issue_times": list(src.get("issue_times") or []),
+            "interpretation": ""}}
     session["chatbot_log_path"] = log_path
     session["_carried_issue_time_present"] = bool(src["issue_time_log"])
     session["_carried_issue_time"] = src["issue_time_log"]
@@ -699,6 +756,7 @@ def chatbot_handoff():
     log_path = src["log_path"]
     if not log_path or not os.path.isfile(log_path):
         return jsonify({"ok": False, "error": NO_LOG_TO_ANALYZE}), 404
+    log_path = _local_handoff_log(case_nbr, log_path)
     try:
         res = _handoff_to_log_chatbot(case_nbr, src, log_path)
     except Exception as e:

@@ -51,6 +51,9 @@ CLI_ROUND_MAX_AGE_S = 24 * 3600   # a CLI server that ran no round for a day
 # refused writes in ten minutes), so this file gets more patience.
 WRITE_RETRIES = 15                # x queue._SHARE_RETRY_DELAY_S (0.2 s): about 3 s
 
+# How long a write waits for the record's lock file (queue.shared_file_lock)
+# when another process is in the middle of its own write.
+LOCK_WAIT_S = 10.0
 _lock = threading.Lock()
 _last_beat = 0.0                  # time.monotonic() of this process's last write
 _owed: dict = {}                  # str(path) -> the changes a refused write still owes
@@ -107,29 +110,37 @@ def _write(store, changes: dict, runner: str) -> None:
     """Merge `changes` into the record. Never raises: a share that is away
     for a moment must not fail the round that reports itself. A write that
     does not get through still owes its changes: the next write carries them
-    (a lost "no longer busy" would show the server at work, then stuck)."""
+    (a lost "no longer busy" would show the server at work, then stuck).
+
+    Read, merge and write are one step under the record's lock file: the
+    Beacon app (its beat, also with the schedule off) and a CLI round are two
+    processes on the same server, and `_lock` orders only the threads of one.
+    Without it a beat that read "busy: round" just before the CLI wrote its
+    end would write the round back as running, and its result away."""
     global _last_beat
     path = _path(store)
     if path is None:
         return
     key = str(path)
     try:
-        from .queue import _atomic_write
+        from .queue import _atomic_write, shared_file_lock
         with _lock:
             _owed[key] = {**_owed.get(key, {}), **changes}
             host = socket.gethostname()
-            record = _base(path)
-            if str(record.get("host") or "").casefold() != host.casefold():
-                record = {}       # the role moved: the old server's rounds are not ours
-            elif key not in _written:
-                # This process's first write. What the record says is running
-                # was a process before this one (Beacon stopped mid-round):
-                # nothing of it runs any more, and kept, it would read as a
-                # round that is stuck. The finished rounds stay.
-                record.update(busy="", busy_since="")
-            record.update(_owed[key])
-            record.update(host=host, pid=os.getpid(), runner=runner, seen_at=_now_iso())
-            _atomic_write(path, json.dumps(record, indent=2), retries=WRITE_RETRIES)
+            # (a lock that stays held raises: nothing is written, the changes stay owed)
+            with shared_file_lock(path, wait_s=LOCK_WAIT_S):
+                record = _base(path)
+                if str(record.get("host") or "").casefold() != host.casefold():
+                    record = {}       # the role moved: the old server's rounds are not ours
+                elif key not in _written:
+                    # This process's first write. What the record says is running
+                    # was a process before this one (Beacon stopped mid-round):
+                    # nothing of it runs any more, and kept, it would read as a
+                    # round that is stuck. The finished rounds stay.
+                    record.update(busy="", busy_since="")
+                record.update(_owed[key])
+                record.update(host=host, pid=os.getpid(), runner=runner, seen_at=_now_iso())
+                _atomic_write(path, json.dumps(record, indent=2), retries=WRITE_RETRIES)
             _owed.pop(key, None)
             _written.add(key)
             _last_beat = time.monotonic()

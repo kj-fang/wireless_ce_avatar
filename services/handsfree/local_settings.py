@@ -15,7 +15,10 @@ as before).
 The first time a PC needs its values they are copied from the shared config
 as it is at that moment, then the two are independent: an upgrade never
 turns a PC that could not post into one that can. A local file that exists
-but cannot be read counts as dry run until it is saved again.
+but cannot be read, or one that could not be written the first time, counts
+as dry run until the values are saved: without a file of its own the PC
+would follow the shared dry run, and start posting the day the server's is
+switched off.
 """
 
 from __future__ import annotations
@@ -75,8 +78,9 @@ def _write(p: Path, values: dict) -> None:
 
 def load(shared: dict) -> dict:
     """This PC's {dry_run, post_backend}; `shared` is the shared config (the
-    seed of a PC that has no values yet). An unreadable file adds "error"
-    and reads as dry run."""
+    seed of a PC that has no values yet). A file that cannot be read, or
+    that could not be written when it was first needed, adds "error" and
+    reads as dry run."""
     p = path()
     seed = _shared_values(shared)
     if p is None:
@@ -86,7 +90,14 @@ def load(shared: dict) -> dict:
             try:
                 _write(p, seed)
             except OSError as e:
+                # Nothing is stored, so these are not this PC's values yet:
+                # handed out as if they were, they would follow the shared
+                # config on every load - and turn dry run off here when the
+                # server turns its own off.
                 print(f"[handsfree.local] could not save this PC's settings ({p}): {e}")
+                return {**seed, "dry_run": True,
+                        "error": (f"this PC's Beacon settings could not be stored ({p.name}: {e}) - "
+                                  "posting is off until they are saved in My settings")}
             return seed
         try:
             data = json.loads(p.read_text(encoding="utf-8"))

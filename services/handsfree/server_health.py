@@ -164,6 +164,11 @@ def _drop_ended_activity(record: dict, first_write: bool) -> None:
     if ended:
         record.update(busy="", busy_since="")
         record.pop("busy_pid", None)
+    elif not record.get("busy_pid"):
+        # Kept, and `pid` is about to name this writer: the owner goes into
+        # the record, or the next write would take the activity for its own
+        # and keep it after its process has ended.
+        record["busy_pid"] = owner
 
 
 def _write(store, changes: dict, runner: str) -> None:

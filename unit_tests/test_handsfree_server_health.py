@@ -174,15 +174,26 @@ class TestAnActivityBelongsToItsProcess(_Record):
         cli = self._other_process()
         since = health._now_iso()
         self._put(pid=cli.pid, busy="round", busy_since=since)
-        health._written.add(self.key)
-        with patch.object(health, "_now_iso", return_value="2026-12-08T10:30:00+08:00"):
-            health._write(self.store, {"round_result": "kept"}, "cli")   # a write that is not a beat
-        self.assertEqual(self._activity(), ("round", since, None))
-        # The app's beat made itself the last writer: the activity is still the CLI's.
-        self._put(pid=cli.pid, busy="round", busy_since=since)
-        cli.communicate(b"")
+        health._write(self.store, {}, "app")                  # the app's first beat
+        # The beat made the app the last writer: the activity is still the CLI's.
+        self.assertEqual(self._read()["pid"], os.getpid())
+        self.assertEqual(self._activity(), ("round", since, cli.pid))
+        health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("round", since, cli.pid))
+        cli.communicate(b"")                                  # the CLI process ends without a word
         health._write(self.store, {}, "app")
         self.assertEqual(self._activity(), ("", "", None))
+        self.assertNotIn("busy_pid", self._read())
+
+    def test_a_legacy_activity_of_a_process_that_has_ended_is_dropped_at_once(self):
+        gone = self._other_process()
+        since = health._now_iso()
+        gone.communicate(b"")
+        self._put(pid=gone.pid, busy="round", busy_since=since, round_result="1 case(s) run")
+        health._written.add(self.key)                         # not this process's first write
+        health._write(self.store, {}, "app")
+        self.assertEqual(self._activity(), ("", "", None))
+        self.assertEqual(self._read()["round_result"], "1 case(s) run")
 
     def test_a_pid_given_to_a_later_process_is_not_the_owner(self):
         later = self._other_process()            # born today, the activity began days ago

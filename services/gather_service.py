@@ -2830,19 +2830,22 @@ def compute_aggregates() -> dict:
         # A conversation that priced some turns and not others carries a
         # numeric total *and* the marker: that total is a floor, not the bill,
         # so it belongs in this count too.
-        if rec_tokens and (rec_cost_raw is None or cost_rec.get("unpriced_model")):
-            unpriced_sessions += 1
+        unpriced = bool(rec_tokens and (rec_cost_raw is None or cost_rec.get("unpriced_model")))
         # AI calls booked on the session because no workflow was open. They are
         # not in the session's turn totals, so they are added to its spend here
-        # and to the feature rollup below.
+        # and to the feature rollup below. One that spent tokens without a price
+        # makes the session's total a floor too.
         for inv in rec.get("ai_invocations") or []:
             if not isinstance(inv, dict):
                 continue
-            calls, tokens, usd, _ = _invocation_spend(inv)
+            calls, tokens, usd, priced = _invocation_spend(inv)
             rec_tokens += tokens
             rec_calls += calls
             rec_cost = round(rec_cost + usd, 6)
+            unpriced = unpriced or bool(tokens and not priced)
             session_invocations.append((inv, case_dom))
+        if unpriced:
+            unpriced_sessions += 1
 
         def _add_spend(bucket: dict) -> None:
             s = bucket["spend"]

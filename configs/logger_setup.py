@@ -39,6 +39,9 @@ _ERROR_KW_RE = re.compile(
 _WARN_KW_RE = re.compile(
     r'\b(warning|warn)\b', re.IGNORECASE
 )
+_DEBUG_KW_RE = re.compile(
+    r'\b(debug)\b', re.IGNORECASE
+)
 
 
 class _AnsiStrippingFormatter(logging.Formatter):
@@ -97,10 +100,14 @@ class _TeeStream:
                 self._logger.error(clean)
             elif any(clean.startswith(p) for p in ("⚠️", "[WARNING]")):
                 self._logger.warning(clean)
+            elif clean.startswith("[DEBUG]"):
+                self._logger.debug(clean)
             elif _ERROR_KW_RE.search(clean):
                 self._logger.error(clean)
             elif _WARN_KW_RE.search(clean):
                 self._logger.warning(clean)
+            elif _DEBUG_KW_RE.search(clean):
+                self._logger.debug(clean)
             else:
                 self._logger.info(clean)
         self._buf.value = buf
@@ -141,7 +148,7 @@ def setup_file_logging() -> str:
     _file_handler.setFormatter(_fmt)
 
     # ── avatar logger (captures print() via stdout tee) ──────────────────
-    _logger.setLevel(logging.DEBUG)
+    _logger.setLevel(logging.INFO)
     _logger.addHandler(_file_handler)
     _logger.propagate = False
 

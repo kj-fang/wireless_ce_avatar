@@ -8,7 +8,9 @@ WHICH device kept it awake. A driver log says WHY. This module joins the two:
      (software DRIPS below a threshold, a RED top blocker), at most
      MAX_TIME_POINTS of them and at most PER_DEVICE_LIMIT per device family.
   2. Turn each session into a time window: the session's own start..end,
-     padded, and capped so a long session cannot pull in hours of log.
+     padded, at most SESSION_TIME_CAP long; its excerpt stops at
+     SESSION_LINE_BUDGET lines, so a busy log is read from the session's
+     start only as far as the budget goes (covered_until says where).
   3. Suggest, per time point, the driver log under the report's folder that
      covers its window; the user confirms or changes it (plan()). A window
      its log does not cover is reported as such and never reaches the LLM --
@@ -28,18 +30,21 @@ from __future__ import annotations
 
 import copy
 from html import escape as html_escape, unescape as html_unescape
+import json
 import math
 import os
 import queue
 import re
+import shutil
 import tempfile
 import threading
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from services import sleepstudy_analyzer as ssa
+from services import sleepstudy_context
 
 
 # ── Selection policy ───────────────────────────────────────────────────────────
@@ -54,8 +59,30 @@ PER_DEVICE_LIMIT  = 5         # and at most this many per device family
 # Entering and leaving standby are where a driver most often misbehaves, so
 # the window reaches a little past both edges of the session.
 WINDOW_PAD = timedelta(minutes=2)
-# A multi-hour session would hand the agent hours of log. Past this length
-# the window keeps the session's opening, where the entry flow is.
+# A session is read from its start for as long as its log stays within a line
+# budget: the whole session when the driver logged little (an autologger in
+# standby logs almost nothing while the device is in D3), only its opening,
+# where the entry flow is, when it logged a lot (a verbose WRT log runs to
+# tens of thousands of lines an hour). The time cap only guards a log so
+# sparse that the window would otherwise run for days; it covers a night.
+# The agent never reads the excerpt whole (its skill filters hand it at most
+# MAX_ASSEMBLED_LOG_LINES_PER_TOOL_CALL lines a call), so the budget bounds
+# the cutting and searching, not the LLM context: 200,000 lines hold about
+# 8 h of a WRT log in standby (about 23,000 lines an hour, measured).
+SESSION_LINE_BUDGET = 200_000
+# What the Sleep Study agent is shown per skill (the shared default is 16,500
+# characters / 320 lines, head and tail): about twice that, sampled across
+# the whole window (log_scope._spread_focus_lines).
+SLEEPSTUDY_SKILL_FOCUS_CHARS = 32_000
+SLEEPSTUDY_SKILL_FOCUS_LINES = 640
+# Lines always kept in that sample when a skill matched them: each suspend,
+# resume and wake, the turning points a standby analysis is built around.
+SLEEPSTUDY_FOCUS_ANCHORS = [r"OS issued D0 (Exit|Entry)|Wakeup due to",            # each suspend, resume, wake
+                            r"(SUSPEND|RESUME) FLOW (STARTED|FINISHED)",          # driver flow edges
+                            r"ROAM_DECISION|WakeupReason|WAKEUP_BY_"]             # then the rest
+SESSION_TIME_CAP = timedelta(hours=12)
+# A window built from the caller's issue times (ISSUE_TIME_BEFORE / AFTER,
+# merged when they are close) stops growing at this length.
 WINDOW_CAP = timedelta(minutes=60)
 
 # Device families an agent in this tool can read a driver log for.
@@ -84,8 +111,12 @@ STATUS_DRY_RUN      = "dry_run"         # covered, excerpt cut, agent not asked
 
 # WRT names each rolling Wi-Fi log after the moment it was opened:
 #   WiFiLog--HH-MM-SS-mmm--DD-MM-YYYY--00001.LOG
+# People who attach several captures to one bug put a label in front to tell
+# them apart (HrP1_WiFiLog--..., Connected_WiFiLog--...): still that log, and
+# the label says which capture it belongs to.
 _WIFILOG_NAME = re.compile(
-    r"^WiFiLog--(\d{2})-(\d{2})-(\d{2})-(\d{3})--(\d{2})-(\d{2})-(\d{4})--\d+\.LOG$",
+    r"^(?:(?P<label>.*?)[_\-. ]+)?"
+    r"WiFiLog--(\d{2})-(\d{2})-(\d{2})-(\d{3})--(\d{2})-(\d{2})-(\d{4})--\d+\.LOG$",
     re.IGNORECASE,
 )
 # A WiFiLog line: sequence number, HH:MM:SS:mmm, message -- tab separated.
@@ -101,7 +132,18 @@ _WIFI_ETL_FMT = "%m/%d/%Y-%H:%M:%S.%f"
 # by _anchored(), against the window they are being checked for.
 _BT_HCI_TS = re.compile(r"<(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?>")
 _BT_HCI_SUFFIX = ".hci.txt"
+# The BT decoder Avatar runs on ibtusb / ibtpci ETLs writes a full date on
+# every line instead:
+#   [0]0000.0000::01/12/2026-11:13:48.087 [ibtusb][UtilHCIDump][EVT] 3E B3 ...
+# and in the capture machine's clock -- it takes the time zone recorded in the
+# ETL, unlike tracefmt -- so it needs no anchoring and no shift.
+_BT_DATED_TS = re.compile(
+    r"^﻿?(?:\[\d+\][0-9A-Fa-f]+\.[0-9A-Fa-f]+::)?(\d{2}/\d{2}/\d{4}-\d{2}:\d{2}:\d{2}\.\d{3})\s?")
 _DATELESS_DAY = datetime(1900, 1, 1)
+
+# Decoding an ETL takes minutes (PDB download, tracefmt), so at most this many
+# are decoded for one time point before it is reported as not covered.
+MAX_ETL_DECODES = 3
 
 # A clock that runs backwards by more than this has crossed midnight; anything
 # smaller is a thread printing out of order.
@@ -123,6 +165,17 @@ class LogSegment:
     # True for a log that stamps the time of day but no date (BT HCI). Its
     # start/end sit on _DATELESS_DAY until _anchored() moves them.
     dateless: bool = False
+    # The clock the log's timestamps are in, as minutes east of UTC. None is
+    # the test machine's own clock, which is also the report's: WRT writes its
+    # logs there. A log decoded by tracefmt carries the clock of the machine
+    # that decoded it. `clock_guessed` marks a clock nobody recorded, so the
+    # coverage check may try the other likely ones (_align).
+    clock: Optional[int] = None
+    clock_from: str = "test machine"
+    clock_guessed: bool = False
+    # Added to every timestamp read from the file, to put it on the report's
+    # clock (in_report_clock). start/end already include it.
+    shift: timedelta = timedelta(0)
 
     def overlaps(self, lo: datetime, hi: datetime) -> bool:
         return self.start < hi and (self.end is None or self.end > lo)
@@ -144,7 +197,26 @@ class LogSegment:
             "end": _fmt(self.end),
             "start_from": self.start_from,
             "end_from": self.end_from,
+            "kind": self.kind,
+            "clock": self.clock_label(),
+            # start/end are on the report's (customer's) clock; when the log
+            # was in another one, its own times are kept for the page to show
+            # side by side with the converted ones.
+            "shifted": bool(self.shift),
+            "shift": _fmt_delta(self.shift) if self.shift else "",
+            "log_clock": _fmt_offset(self.clock) if self.clock is not None else "",
+            "log_clock_guessed": self.clock_guessed,
+            "log_start": _fmt(self.start - self.shift),
+            "log_end": _fmt(self.end - self.shift) if self.end is not None else "",
         }
+
+    def clock_label(self) -> str:
+        if self.clock is None:
+            return "test machine's clock" + (" (assumed)" if self.clock_guessed else "")
+        text = f"{_fmt_offset(self.clock)}, {self.clock_from}"
+        if self.shift:
+            text += f"; shifted {_fmt_delta(self.shift)} to the report's clock"
+        return text
 
 
 def _anchored(segments: list[LogSegment], day) -> list[LogSegment]:
@@ -158,15 +230,196 @@ def _anchored(segments: list[LogSegment], day) -> list[LogSegment]:
     return [s.anchored(day) for s in segments]
 
 
+# ── Clocks ─────────────────────────────────────────────────────────────────────
+# The report gives every session in UTC and in the test machine's local time.
+# A WRT log is written on that machine, so it shares the report's clock. A
+# log decoded by tracefmt is stamped in the clock of the machine that decoded
+# it: a US report checked against a log decoded in Taiwan is 15 hours apart,
+# and would show "not covered" or line up with the wrong session.
+
+# Avatar's decoded Wi-Fi logs are in Taiwan time unless this tool decoded them
+# and recorded the clock (utils.timezone_utils works in the same frame).
+TAIWAN_UTC_OFFSET = 8 * 60
+# Written next to a log this tool decoded: {"utc_offset_minutes": <int>}.
+_CLOCK_SIDECAR = ".clock.json"
+
+
+def _fmt_offset(minutes: Optional[int]) -> str:
+    if minutes is None:
+        return "test machine's clock"
+    sign = "+" if minutes >= 0 else "-"
+    return f"UTC{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
+
+
+def _fmt_delta(delta: timedelta) -> str:
+    minutes = int(delta.total_seconds() // 60)
+    sign = "+" if minutes >= 0 else "-"
+    return f"{sign}{abs(minutes) // 60}h{abs(minutes) % 60:02d}m" if minutes % 60 else f"{sign}{abs(minutes) // 60}h"
+
+
+def local_utc_offset(at: Optional[datetime] = None) -> int:
+    """This machine's offset from UTC in minutes, with its DST rules at `at`."""
+    when = at or datetime.now()
+    return int(when.astimezone().utcoffset().total_seconds() // 60)
+
+
+def read_clock_sidecar(log_path: str) -> Optional[int]:
+    try:
+        with open(log_path + _CLOCK_SIDECAR, "r", encoding="utf-8") as fh:
+            return int(json.load(fh)["utc_offset_minutes"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def write_clock_sidecar(log_path: str, minutes: int) -> bool:
+    """Record a decoded log's clock, atomically (a reader never sees half a
+    file). Written before the log itself is published (decode_wifi_etl)."""
+    target = log_path + _CLOCK_SIDECAR
+    tmp = target + ".partial"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"utc_offset_minutes": minutes,
+                       "note": "clock of the decoded log's timestamps (decoding machine)"}, fh)
+        os.replace(tmp, target)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def in_report_clock(segments: list[LogSegment], session_offset: Optional[int],
+                    log_clock: Optional[int] = None) -> list[LogSegment]:
+    """
+    Every segment on the report's clock for a session `session_offset`
+    minutes east of UTC. A segment on the test machine's clock is left as it
+    is; any other is shifted by the difference. `log_clock` overrides the
+    clock of decoded Wi-Fi logs (a person's choice, or a guess being tried).
+    """
+    out = []
+    for s in segments:
+        clock = log_clock if (log_clock is not None and s.kind == "wifi_etl") else s.clock
+        if clock is None or session_offset is None:
+            out.append(s)
+            continue
+        delta = timedelta(minutes=session_offset - clock)
+        out.append(replace(s, start=s.start + delta,
+                           end=None if s.end is None else s.end + delta,
+                           shift=s.shift + delta, clock=clock,
+                           clock_from=s.clock_from if log_clock is None else "tried"))
+    return out
+
+
+def _clock_candidates(segments: list[LogSegment], session_offset: Optional[int]) -> list[int]:
+    """The clocks a guessed decoded log was most likely stamped in."""
+    tried = {s.clock for s in segments if s.kind == "wifi_etl" and s.clock_guessed}
+    if None in tried:                 # the test machine's clock is the report's
+        tried.add(session_offset)
+    out = []
+    for c in (TAIWAN_UTC_OFFSET, local_utc_offset(), 0, session_offset):
+        if c is not None and c not in tried and c not in out:
+            out.append(c)
+    return out
+
+
+def _align(segments: list[LogSegment], lo: datetime, hi: datetime,
+           session_offset: Optional[int], log_clock: Optional[int] = None):
+    """
+    coverage_of() on the report's clock: (coverage, hits, clock_note).
+
+    A decoded log whose clock was never recorded is first read in its guessed
+    clock; when that covers nothing, the other likely clocks are tried, and
+    the note says which one lined up -- the person sees the assumption
+    instead of a silent "not covered" or a quietly shifted log.
+    """
+    aligned = in_report_clock(segments, session_offset, log_clock)
+    coverage, hits = coverage_of(aligned, lo, hi)
+    note = _clock_note(hits, session_offset)
+    if coverage != "none" or log_clock is not None or session_offset is None:
+        return coverage, hits, note
+    if not any(s.kind == "wifi_etl" and s.clock_guessed for s in segments):
+        return coverage, hits, note
+    for clock in _clock_candidates(segments, session_offset):
+        coverage, hits = coverage_of(in_report_clock(segments, session_offset, clock), lo, hi)
+        if coverage != "none":
+            return coverage, hits, (
+                f"Lined up only when the decoded log is read in {_fmt_offset(clock)} (the report is "
+                f"{_fmt_offset(session_offset)}); its time zone was not recorded, so check it was "
+                f"decoded in {_fmt_offset(clock)}.")
+    return "none", [], ""
+
+
+def _clock_note(hits: list[LogSegment], session_offset: Optional[int]) -> str:
+    shifted = [h for h in hits if h.shift]
+    if not shifted:
+        return ""
+    h = shifted[0]
+    guess = " (assumed: not recorded)" if h.clock_guessed else ""
+    return (f"Decoded log is in {_fmt_offset(h.clock)}{guess}; the report is "
+            f"{_fmt_offset(session_offset)}, so its times were shifted {_fmt_delta(h.shift)}.")
+
+
 def _wifilog_start(name: str) -> Optional[datetime]:
     m = _WIFILOG_NAME.match(name)
     if not m:
         return None
-    hh, mi, ss, ms, dd, mo, yy = (int(g) for g in m.groups())
+    hh, mi, ss, ms, dd, mo, yy = (int(g) for g in m.groups()[1:])
     try:
         return datetime(yy, mo, dd, hh, mi, ss, ms * 1000)
     except ValueError:
         return None
+
+
+def _wifilog_label(name: str) -> str:
+    """What a person put in front of a WiFiLog's name ("" for WRT's own)."""
+    m = _WIFILOG_NAME.match(name)
+    return (m.group("label") or "").lower() if m else ""
+
+
+_NAME_CLOCK_STEP = timedelta(minutes=15)     # UTC offsets are whole quarter hours
+_NAME_CLOCK_SLACK = timedelta(minutes=1)
+
+
+def _wifilog_opened(path: str, named: datetime) -> tuple[datetime, str]:
+    """
+    When a WiFiLog was opened, on the clock its lines are stamped in, and
+    where that was read from.
+
+    The lines are in the test machine's local time. The file name is the same
+    moment, but WRT releases up to about mid-2021 wrote it in UTC: a log named
+    16-43-01-487 opens with a line stamped 19:43:01:487 on a UTC+3 machine.
+    Taking such a name as local time puts the whole log hours away from where
+    its lines are. So a name that differs from the first line by a whole
+    UTC offset is moved by that offset; one that agrees with it (or whose
+    file has no readable first line, or differs by some other amount: a quiet
+    driver's first line can come late) is kept as it is.
+    """
+    first = None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                parts = line.split("\t", 2)
+                first = _wifilog_clock(parts[1]) if len(parts) == 3 else None
+                if first is not None or i >= 200:
+                    break
+    except OSError:
+        pass
+    if first is None:
+        return named, "file name"
+    hh, mi, ss, ms = first
+    shift = named.replace(hour=hh, minute=mi, second=ss, microsecond=ms * 1000) - named
+    # Offsets run from UTC-12 to UTC+14: the day that keeps the shift in there.
+    if shift > timedelta(hours=14):
+        shift -= timedelta(days=1)
+    elif shift < -timedelta(hours=12):
+        shift += timedelta(days=1)
+    offset = round(shift / _NAME_CLOCK_STEP) * _NAME_CLOCK_STEP
+    if not offset or abs(shift - offset) > _NAME_CLOCK_SLACK:
+        return named, "file name"
+    return named + offset, (f"file name, moved {_fmt_delta(offset)} to the clock of its lines "
+                            f"(the name is in another clock, its first line reads {hh:02d}:{mi:02d}:{ss:02d})")
 
 
 def _wifilog_clock(text: str) -> Optional[tuple[int, int, int, int]]:
@@ -229,6 +482,67 @@ def _is_bt_hci(name: str) -> bool:
     return name.lower().endswith(_BT_HCI_SUFFIX)
 
 
+# The Wi-Fi driver ETL Avatar's decoder reads (wpp_ddd_parser.PARSERS_DICT:
+# "WifiDriver.*\.etl"), the autologger trace customers send; .etl.N are its
+# rolling parts. tracefmt writes the decoded text next to it as <etl>.log.
+_WIFI_DRIVER_ETL = re.compile(r"WifiDriver.*\.etl(?:\.\d+)?$")
+_DECODED_ETL_LOG = re.compile(r"\.etl(?:\.\d+)?\.log$", re.IGNORECASE)
+# Indexed under this key instead of a device: an ETL has no time span until
+# it is decoded, so it is a candidate to decode, not a log to cut.
+RAW_ETL_KEY = "wifi_etl_raw"
+# The ETLs a run could not decode, {path: (segment, why)}: not tried again,
+# and the reason is given to every later point they might have held.
+FAILED_ETL_KEY = "wifi_etl_failed"
+
+
+def _is_wifi_driver_etl(name: str) -> bool:
+    return bool(_WIFI_DRIVER_ETL.search(name))
+
+
+def _capture_time(path: str) -> Optional[datetime]:
+    """The capture time in an autologger / WRT folder name
+    (<host>_DD-MM-YYYY_HH-MM-SS_...), on the test machine's clock: the time
+    the capture was collected, so it contains what happened before it. The
+    nearest dated folder up the path counts: autologger keeps older parts in
+    a WifiDriverIHVSession_History folder inside the capture."""
+    folder = os.path.dirname(path)
+    for _ in range(3):
+        m = re.search(r"(\d{2})-(\d{2})-(\d{4})_(\d{2})-(\d{2})-(\d{2})", os.path.basename(folder))
+        if m:
+            dd, mo, yy, hh, mi, ss = (int(g) for g in m.groups())
+            try:
+                return datetime(yy, mo, dd, hh, mi, ss)
+            except ValueError:
+                return None
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    return None
+
+
+def _decoded_log_segment(path: str, alone: bool) -> Optional[LogSegment]:
+    """A decoded Wi-Fi ETL log, with the clock its timestamps are in: the one
+    this tool recorded when it decoded it, else a guess -- Taiwan time for an
+    Avatar-decoded <etl>.log, the test machine's for any other text log."""
+    first, last = _wifi_etl_range(path)
+    if first is None:
+        return None
+    clock = read_clock_sidecar(path)
+    if clock is not None:
+        return LogSegment(path, ssa.DEVICE_WIFI, "wifi_etl", first, last,
+                          "first timestamped line", "last timestamped line",
+                          clock=clock, clock_from="recorded when this tool decoded it")
+    if _DECODED_ETL_LOG.search(path):
+        return LogSegment(path, ssa.DEVICE_WIFI, "wifi_etl", first, last,
+                          "first timestamped line", "last timestamped line",
+                          clock=TAIWAN_UTC_OFFSET, clock_from="Avatar's decode clock",
+                          clock_guessed=True)
+    return LogSegment(path, ssa.DEVICE_WIFI, "wifi_etl", first, last,
+                      "first timestamped line", "last timestamped line",
+                      clock_from="not recorded", clock_guessed=alone)
+
+
 def _bt_hci_clock(line: str) -> Optional[datetime]:
     """The <HH:MM:SS.mmm> of one HCI line, on _DATELESS_DAY."""
     m = _BT_HCI_TS.search(line)
@@ -239,6 +553,28 @@ def _bt_hci_clock(line: str) -> Optional[datetime]:
         return None
     ms = int((m.group(4) or "0").ljust(3, "0")[:3])
     return _DATELESS_DAY.replace(hour=hh, minute=mi, second=ss, microsecond=ms * 1000)
+
+
+def _bt_dated_range(path: str) -> tuple[Optional[datetime], Optional[datetime]]:
+    """First and last timestamp of a dated BT HCI log, or (None, None) when
+    its opening lines carry no date (the older <HH:MM:SS> shape)."""
+    first = last = None
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for i, line in enumerate(fh):
+            m = _BT_DATED_TS.match(line)
+            if m:
+                first = datetime.strptime(m.group(1), _WIFI_ETL_FMT)
+                break
+            if i >= 200:
+                return None, None
+    if first is None:
+        return None, None
+    for line in reversed(_tail_lines(path)):
+        m = _BT_DATED_TS.match(line)
+        if m:
+            last = datetime.strptime(m.group(1), _WIFI_ETL_FMT)
+            break
+    return first, last
 
 
 def _bt_hci_range(path: str) -> tuple[Optional[datetime], Optional[datetime]]:
@@ -273,19 +609,26 @@ def discover_driver_logs(path: str) -> tuple[dict[str, list[LogSegment]], list[s
       - WRT rolling Wi-Fi logs (WiFiLog--*.LOG), anywhere under the folder;
         a single WiFiLog file means its whole folder
       - a decoded Wi-Fi ETL log (MM/DD/YYYY-HH:MM:SS.mmm lines)
-      - a decoded Bluetooth HCI log (*.hci.txt), indexed dateless: it stamps
-        the time of day only, so _anchored() puts it on the window's day
+      - a decoded Bluetooth HCI log (*.hci.txt): Avatar's BT decoder dates
+        every line (MM/DD/YYYY-HH:MM:SS.mmm, the capture machine's clock);
+        the older <HH:MM:SS> shape is indexed dateless and _anchored() puts
+        it on the window's day
+      - Wi-Fi driver ETLs (WifiDriver*.etl[.N]): an already decoded
+        <etl>.log next to one is indexed as a decoded log; an undecoded one
+        goes under RAW_ETL_KEY, a candidate for decode_wifi_etl()
 
-    Returns ({device: [segments, oldest first]}, warnings).
+    Returns ({device: [segments, oldest first], RAW_ETL_KEY: [...]}, warnings).
     """
     warnings: list[str] = []
     found: dict[str, list[LogSegment]] = {}
     if not path or not os.path.exists(path):
         return found, [f"Driver log not found: {path}"]
 
-    # One WiFiLog picked in a file dialog stands for the capture it came from:
-    # a session usually falls in one of its siblings, not in that file.
-    if os.path.isfile(path) and _wifilog_start(os.path.basename(path)) is not None:
+    # One WiFiLog or Wi-Fi driver ETL picked in a file dialog stands for the
+    # capture it came from: a session usually falls in one of its siblings
+    # (another rolling file, or the ETL's decoded log), not in that file.
+    if os.path.isfile(path) and (_wifilog_start(os.path.basename(path)) is not None
+                                 or _is_wifi_driver_etl(os.path.basename(path))):
         path = os.path.dirname(path)
 
     if os.path.isdir(path):
@@ -295,17 +638,49 @@ def discover_driver_logs(path: str) -> tuple[dict[str, list[LogSegment]], list[s
 
     wifilogs = []
     for f in files:
-        start = _wifilog_start(os.path.basename(f))
+        name = os.path.basename(f)
+        start = _wifilog_start(name)
         if start is not None:
-            wifilogs.append((start, f))
+            wifilogs.append((*_wifilog_opened(f, start), f))
+            continue
+        if _is_wifi_driver_etl(name):
+            # Decoded already: its <etl>.log is indexed on its own; one this
+            # tool decoded into the cache (a read-only folder) is indexed here.
+            cached = None if os.path.exists(f + ".log") else decoded_log_of(f)
+            if cached:
+                seg = _decoded_log_segment(cached, alone=False)
+                if seg is not None:
+                    found.setdefault(ssa.DEVICE_WIFI, []).append(seg)
+            elif not os.path.exists(f + ".log"):
+                captured = _capture_time(f)
+                found.setdefault(RAW_ETL_KEY, []).append(
+                    LogSegment(f, ssa.DEVICE_WIFI, RAW_ETL_KEY,
+                               captured or datetime.fromtimestamp(os.path.getmtime(f)), None,
+                               "unknown until decoded",
+                               "capture folder name" if captured else "file modified time"))
+            continue
+        if _DECODED_ETL_LOG.search(name):
+            seg = _decoded_log_segment(f, alone=not os.path.isdir(path))
+            if seg is None:
+                warnings.append(f"{name}: no timestamp this tool can read.")
+            else:
+                found.setdefault(ssa.DEVICE_WIFI, []).append(seg)
             continue
         if _is_bt_hci(os.path.basename(f)):
             # A decoded BT log sits next to the Wi-Fi ones in a WRT capture,
             # so it is picked up from a folder as well as when chosen alone.
+            first, last = _bt_dated_range(f)
+            if first is not None:
+                found.setdefault(ssa.DEVICE_BT, []).append(
+                    LogSegment(f, ssa.DEVICE_BT, "bt_hci_dated", first, last,
+                               "first timestamped line", "last timestamped line",
+                               clock_from="capture machine (the BT decoder uses the ETL's time zone)"))
+                continue
             first, last = _bt_hci_range(f)
             if first is None:
                 warnings.append(
-                    f"{os.path.basename(f)}: no <HH:MM:SS> line this tool can read.")
+                    f"{os.path.basename(f)}: no timestamp this tool can read "
+                    "(expected MM/DD/YYYY-HH:MM:SS.mmm or <HH:MM:SS> lines).")
                 continue
             found.setdefault(ssa.DEVICE_BT, []).append(
                 LogSegment(f, ssa.DEVICE_BT, "bt_hci", first, last,
@@ -314,32 +689,35 @@ def discover_driver_logs(path: str) -> tuple[dict[str, list[LogSegment]], list[s
             continue
         if not os.path.isdir(path):
             # A single file that is neither must be a decoded Wi-Fi ETL log.
-            first, last = _wifi_etl_range(f)
-            if first is None:
+            seg = _decoded_log_segment(f, alone=True)
+            if seg is None:
                 warnings.append(
                     f"{os.path.basename(f)}: no timestamp this tool can read; expected a "
-                    "WRT WiFiLog, a decoded Wi-Fi ETL log, or a decoded BT *.hci.txt.")
+                    "WRT WiFiLog, a Wi-Fi driver ETL or its decoded log, or a decoded BT *.hci.txt.")
                 continue
-            found.setdefault(ssa.DEVICE_WIFI, []).append(
-                LogSegment(f, ssa.DEVICE_WIFI, "wifi_etl", first, last,
-                           "first timestamped line", "last timestamped line"))
+            found.setdefault(ssa.DEVICE_WIFI, []).append(seg)
 
     # Rolling files hand over to each other, so each one runs until the next
-    # one opens. Only the newest has to be read to know where it ends.
-    wifilogs.sort()
-    for i, (start, f) in enumerate(wifilogs):
-        if i + 1 < len(wifilogs):
-            end = wifilogs[i + 1][0]
-            end_from = "next file's name (" + os.path.basename(wifilogs[i + 1][1]) + ")"
-        else:
-            end = _wifilog_last_time(f, start)
-            end_from = "last line of the file"
-        found.setdefault(ssa.DEVICE_WIFI, []).append(
-            LogSegment(f, ssa.DEVICE_WIFI, "wrt_wifilog", start, end,
-                       "file name", end_from))
+    # one opens. Only the newest has to be read to know where it ends. Files
+    # labelled differently are different captures, each with its own newest.
+    wifilogs.sort(key=lambda entry: (entry[0], entry[2]))
+    captures: dict[str, list] = {}
+    for start, start_from, f in wifilogs:
+        captures.setdefault(_wifilog_label(os.path.basename(f)), []).append((start, start_from, f))
+    for rolling in captures.values():
+        for i, (start, start_from, f) in enumerate(rolling):
+            if i + 1 < len(rolling):
+                end = rolling[i + 1][0]
+                end_from = "next file's name (" + os.path.basename(rolling[i + 1][2]) + ")"
+            else:
+                end = _wifilog_last_time(f, start)
+                end_from = "last line of the file"
+            found.setdefault(ssa.DEVICE_WIFI, []).append(
+                LogSegment(f, ssa.DEVICE_WIFI, "wrt_wifilog", start, end,
+                           start_from, end_from))
 
     if os.path.isdir(path) and not found:
-        warnings.append(f"No WiFiLog--*.LOG or *.hci.txt files under {path}.")
+        warnings.append(f"No WiFiLog--*.LOG, WifiDriver*.etl or *.hci.txt files under {path}.")
     for segments in found.values():
         segments.sort(key=lambda s: s.start)
     return found, warnings
@@ -361,24 +739,215 @@ def coverage_of(segments: list[LogSegment], lo: datetime, hi: datetime) -> tuple
     return ("full" if full else "partial"), hits
 
 
-def check_driver_log(path: str, device: str, window_start: str, window_end: str) -> dict:
+def _decoded_copy_path(etl_path: str) -> str:
+    """Where an ETL's decoded log goes when its own folder is read-only (a
+    share): a per-file cache, so later points and runs find it again."""
+    try:
+        st = os.stat(etl_path)
+        stamp = f"{os.path.abspath(etl_path).lower()}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        stamp = os.path.abspath(etl_path).lower()
+    import hashlib
+    digest = hashlib.sha1(stamp.encode("utf-8", "replace")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), "sleepstudy_etl_decoded", digest,
+                        os.path.basename(etl_path) + ".log")
+
+
+def decoded_log_of(etl_path: str) -> Optional[str]:
+    """The ETL's decoded log, next to it or in the cache, if it exists."""
+    for candidate in (etl_path + ".log", _decoded_copy_path(etl_path)):
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def decode_wifi_etl(etl_path: str) -> tuple[Optional[str], str]:
+    """
+    Decode a Wi-Fi driver ETL with Avatar's Wi-Fi decoder (tracefmt with the
+    PDBs of the driver build the ETL names), and return (decoded log, error).
+
+    The decoder writes <etl>.log next to the ETL; when it cannot (a read-only
+    share) the text is copied from its workspace into a cache instead. The
+    decoding machine's UTC offset is recorded beside the log, since tracefmt
+    stamps every line in that machine's local time.
+    """
+    done = decoded_log_of(etl_path)
+    if done:
+        return done, ""
+    try:
+        from services.etl_parser.wpp_ddd_parser import DECODE_LOCK, WppParser, parse_single_binary
+        from utils.helpers import to_long_path
+    except Exception as exc:          # noqa: BLE001 -- reported to the user
+        return None, f"Avatar's Wi-Fi ETL decoder is unavailable here ({type(exc).__name__}: {exc})."
+
+    parser = None
+    # The decoder chdir()s the whole process into its workspace and works
+    # with relative paths, so decodes run one at a time across every entry
+    # point (DECODE_LOCK), and the directory is put back before the lock is
+    # released.
+    with DECODE_LOCK:
+        done = decoded_log_of(etl_path)       # decoded while this one waited
+        if done:
+            return done, ""
+        previous_headless = os.environ.get("AVATAR_HEADLESS_DECODE")
+        # One decode per ETL must not open a TextAnalysisTool and an Explorer
+        # window each, as the interactive Wi-Fi flow does.
+        os.environ["AVATAR_HEADLESS_DECODE"] = "1"
+        cwd = os.getcwd()
+        try:
+            parser = WppParser(to_long_path(etl_path), False, False)
+            # The parser would copy its output straight to <etl>.log, where
+            # discovery and other points take any file of that name as a
+            # finished decode. It is published below instead, atomically.
+            parser.copy_parsed_log_to_orig_path = lambda: None
+            parse_single_binary(parser)
+        except Exception as exc:          # noqa: BLE001 -- reported to the user
+            return None, f"Decoding {os.path.basename(etl_path)} failed: {type(exc).__name__}: {exc}"
+        finally:
+            if previous_headless is None:
+                os.environ.pop("AVATAR_HEADLESS_DECODE", None)
+            else:
+                os.environ["AVATAR_HEADLESS_DECODE"] = previous_headless
+            try:
+                os.chdir(cwd)
+            except OSError:
+                pass
+
+    parsed = os.path.join(parser.workspace, parser.parsed_txt_name) if parser else ""
+    if not parsed or not os.path.exists(parsed):
+        return None, f"Decoding {os.path.basename(etl_path)} produced no log."
+    # Published whole: the text goes to a .partial name, its clock record is
+    # written, and only then is it renamed to the name readers accept. Next
+    # to the ETL when that folder is writable, else in the cache.
+    clock = local_utc_offset()
+    for log_path in (etl_path + ".log", _decoded_copy_path(etl_path)):
+        tmp = log_path + ".partial"
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            shutil.copyfile(parsed, tmp)
+            if not write_clock_sidecar(log_path, clock):
+                raise OSError("could not record the decoded log's clock")
+            os.replace(tmp, log_path)
+            return log_path, ""
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return None, f"Decoding {os.path.basename(etl_path)} worked, but the decoded log could not be written."
+
+
+def etl_candidates(raw: list[LogSegment], lo: datetime, hi: datetime,
+                   start: Optional[datetime] = None,
+                   end: Optional[datetime] = None) -> list[LogSegment]:
+    """
+    The undecoded Wi-Fi driver ETLs that may hold the session in window
+    [lo, hi), most likely first. Judged against the session itself
+    (session_span: the window minus its padding, or `start`/`end`), since a
+    capture holds what happened before it was collected:
+      - collected before the session started: cannot hold it, dropped
+      - collected after it ended: can hold all of it; the soonest after is
+        the likeliest (the rule Avatar's issue-time pick uses)
+      - collected while it ran: holds at most its start; the latest first
+      - no capture time in the folder name: last
+    Within one capture, its rolling part last written soonest after the window.
+    """
+    s_lo, s_hi = session_span(lo, hi, start, end)
+
+    def key(s: LogSegment):
+        captured = s.start if s.end_from == "capture folder name" else None
+        written = datetime.fromtimestamp(os.path.getmtime(s.path)) if os.path.exists(s.path) else s.start
+        if captured is None:
+            group, when = 2, 0.0
+        elif captured >= s_hi:
+            group, when = 0, captured.timestamp()
+        else:
+            group, when = 1, -captured.timestamp()
+        return (group, when, written < hi, written)
+    keep = [s for s in raw if not (s.end_from == "capture folder name" and s.start < s_lo)]
+    return sorted(keep, key=key)
+
+
+def session_span(lo: datetime, hi: datetime, start: Optional[datetime] = None,
+                 end: Optional[datetime] = None) -> tuple[datetime, datetime]:
+    """The session itself inside its window: the window minus WINDOW_PAD on
+    each side, unless the session's own start/end are known."""
+    s_lo = start or (lo + WINDOW_PAD)
+    s_hi = end or (hi - WINDOW_PAD)
+    return (s_lo, s_hi) if s_hi > s_lo else (lo, hi)
+
+
+def covers_session(hits: list[LogSegment], s_lo: datetime, s_hi: datetime) -> bool:
+    """Whether any overlapping log reaches the session itself, not only the
+    margin padded around it (a log that ends as standby begins covers the
+    window "partially" yet holds nothing of the standby)."""
+    return any(h.overlaps(s_lo, s_hi) for h in hits)
+
+
+def outside_session_note(hits: list[LogSegment], s_lo: datetime, s_hi: datetime) -> str:
+    first = min(h.start for h in hits)
+    ends = [h.end for h in hits if h.end is not None]
+    last = max(ends) if ends else None
+    session = f"the session ({_fmt(s_lo)} → {_fmt(s_hi)[11:]})"
+    if last is not None and last <= s_lo:
+        return (f"The driver log ends at {_fmt(last)}, before {session} starts: only the "
+                "margin before it is logged, nothing of the standby itself.")
+    if first >= s_hi:
+        return (f"The driver log starts at {_fmt(first)}, after {session} ended: only the "
+                "margin after it is logged, nothing of the standby itself.")
+    return f"The driver log does not reach {session}, only the margin around it."
+
+
+def check_driver_log(path: str, device: str, window_start: str, window_end: str,
+                     utc_offset: Optional[int] = None, log_clock: Optional[int] = None,
+                     session_start: str = "", session_end: str = "") -> dict:
     """
     Whether one driver log covers a time point's window, and what time span
     each overlapping file covers and where that span was read from. For the
-    page to show under a path the user typed or picked.
+    page to show under a path the user typed or picked. `utc_offset` is the
+    session's (TimePoint.utc_offset_minutes): logs in another clock are
+    compared on the report's. With no decoded log covering a Wi-Fi window,
+    the Wi-Fi driver ETLs that may hold it are listed ("etl").
     """
     lo = datetime.strptime(window_start, "%m/%d/%Y %H:%M:%S")
     hi = datetime.strptime(window_end, "%m/%d/%Y %H:%M:%S")
+
+    def parsed(value):
+        try:
+            return datetime.strptime(value, "%m/%d/%Y %H:%M:%S") if value else None
+        except ValueError:
+            return None
+    # The session's own start/end, as the plan and the run use them: a window
+    # capped at SESSION_TIME_CAP no longer ends WINDOW_PAD after the session.
+    start, end = parsed(session_start), parsed(session_end)
     index, warnings = discover_driver_logs(path)
     segments = _anchored(index.get(device, []), lo.date())
-    coverage, hits = coverage_of(segments, lo, hi)
+    coverage, hits, note = _align(segments, lo, hi, utc_offset, log_clock)
+    # A log that reaches only the margin padded around the session holds
+    # nothing of the standby: reported as not covering it, with why.
+    gap = ""
+    s_lo, s_hi = session_span(lo, hi, start, end)
+    if hits and not covers_session(hits, s_lo, s_hi):
+        gap = outside_session_note(hits, s_lo, s_hi)
+        coverage, hits = "none", []
+    etls = []
+    if coverage == "none" and device == ssa.DEVICE_WIFI:
+        etls = etl_candidates(index.get(RAW_ETL_KEY, []), lo, hi, start, end)
+        if etls:
+            coverage = "etl"
+    shown = in_report_clock(segments, utc_offset, log_clock)
     return {
         "coverage": coverage,
         "files": [s.describe() for s in hits],
+        "etl_candidates": [{"file": os.path.basename(s.path), "path": s.path,
+                            "captured": _fmt(s.start), "captured_from": s.end_from}
+                           for s in etls[:MAX_ETL_DECODES]],
+        "clock_note": note,
+        "gap_note": gap,
         # When nothing overlaps, the span the log does cover says how far off it is.
-        "log_span": ({"start": _fmt(segments[0].start), "end": _fmt(segments[-1].end)}
-                     if segments else None),
-        "warnings": warnings,
+        "log_span": ({"start": _fmt(shown[0].start), "end": _fmt(shown[-1].end)}
+                     if shown else None),
+        "warnings": warnings if not etls else [],
     }
 
 
@@ -455,40 +1024,93 @@ def _iter_bt_hci(seg: LogSegment) -> Iterator[tuple[Optional[datetime], str]]:
             yield dt, (line[:m.start()] + line[m.end():]).strip(" -:|\t")
 
 
-def write_excerpt(segments: list[LogSegment], lo: datetime, hi: datetime, out_path: str) -> dict:
+def _iter_bt_dated(seg: LogSegment) -> Iterator[tuple[Optional[datetime], str]]:
+    """Yield (timestamp, message) for each line of a dated BT HCI log; the
+    "[cpu]pid.tid::" prefix and the timestamp are dropped from the message."""
+    with open(seg.path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            m = _BT_DATED_TS.match(line)
+            if not m:
+                yield None, line
+                continue
+            yield datetime.strptime(m.group(1), _WIFI_ETL_FMT), line[m.end():]
+
+
+def capture_gaps(segments: list[LogSegment], lo: datetime, hi: datetime) -> list:
+    """The (from, to) stretches of [lo, hi] that lie between two of the log's
+    files: over a minute from where the files so far end to where the next
+    one starts. The capture may be missing there, which silence in the
+    excerpt cannot tell from a driver that logged nothing."""
+    gaps, reached = [], None
+    for seg in sorted((s for s in segments if s.start is not None and s.end is not None),
+                      key=lambda s: s.start):
+        if (reached is not None and seg.start - reached > timedelta(minutes=1)
+                and reached < hi and seg.start > lo):
+            gaps.append((reached, seg.start))
+        reached = seg.end if reached is None else max(reached, seg.end)
+    return gaps
+
+
+def write_excerpt(segments: list[LogSegment], lo: datetime, hi: datetime, out_path: str,
+                  max_lines: Optional[int] = None) -> dict:
     """
     Copy every line logged in [lo, hi] into `out_path`, written in the decoded
     Wi-Fi ETL shape (MM/DD/YYYY-HH:MM:SS.mmm message) so the agent reads it as
-    a dated log and never has to guess which day a clock belongs to.
+    a dated log and never has to guess which day a clock belongs to. With
+    `max_lines`, the copy stops at that many lines: "truncated" is then True
+    and "last" is the time of the last line kept, how far the excerpt reaches.
+
+    The captures are written one after the other, so the time two of them
+    both cover is in the excerpt twice. "capture_starts" gives the line
+    number (from 0) at which each capture's lines start, for a reader that
+    has to tell a line both captures hold from one logged twice
+    (driver_log_stats.compute).
     """
     kept = 0
+    written = 0                       # lines in the file, wrapped ones included
     first = last = None
     sources = []
-    readers = {"wrt_wifilog": _iter_wifilog, "bt_hci": _iter_bt_hci}
+    capture_starts = []
+    truncated = False
+    readers = {"wrt_wifilog": _iter_wifilog, "bt_hci": _iter_bt_hci, "bt_hci_dated": _iter_bt_dated}
     with open(out_path, "w", encoding="utf-8", newline="\n") as out:
         for seg in sorted(_anchored(segments, lo.date()), key=lambda s: s.start):
             reader = readers.get(seg.kind, _iter_wifi_etl)
             in_window = False
             seg_kept = 0
+            seg_start = written
             for dt, msg in reader(seg):
                 if dt is None:
                     # A wrapped line belongs to whatever came before it.
                     if in_window and msg:
                         out.write(msg + "\n")
+                        written += 1
                     continue
+                # A log in another clock is cut and written on the report's,
+                # so the agent's timestamps match the Sleep Study's.
+                dt = dt + seg.shift
                 if dt > hi:
                     break
                 in_window = dt >= lo
                 if not in_window:
                     continue
+                if max_lines is not None and kept >= max_lines:
+                    truncated = True
+                    break
                 out.write(f"{dt.strftime('%m/%d/%Y-%H:%M:%S')}.{dt.microsecond // 1000:03d} {msg}\n")
+                written += 1
                 kept += 1
                 seg_kept += 1
                 first = first or dt
                 last = dt
             if seg_kept:
                 sources.append(seg.path)
-    return {"lines": kept, "first": first, "last": last, "sources": sources}
+                capture_starts.append(seg_start)
+            if truncated:
+                break
+    return {"lines": kept, "first": first, "last": last, "sources": sources, "truncated": truncated,
+            "capture_starts": capture_starts}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -510,6 +1132,37 @@ class TimePoint:
     window_start: Optional[datetime] = None
     window_end: Optional[datetime] = None
     window_truncated: bool = False
+    # How far the analysis reads, and why it stops before the window's end:
+    # "time_cap" (the session outlasts SESSION_TIME_CAP), "line_budget" (its
+    # log outruns SESSION_LINE_BUDGET), or "" when it reads the whole window.
+    covered_until: Optional[datetime] = None
+    stop_reason: str = ""
+    # The session's local time minus UTC, from the report: start/end and the
+    # window are on this clock, and a log on another is shifted onto it.
+    utc_offset_minutes: Optional[int] = None
+    log_clock_note: str = ""
+    # Set by a caller of run_pipeline() (the command line): the window it
+    # asked for instead of the report's, and its own question to the agent.
+    window_source: str = "report"
+    caller_question: str = ""
+    # How the point was chosen: "report" (a bad wireless session), "forced"
+    # (a report session the caller asked for although it is not one), or
+    # "window" (a window of the caller's, with the session it falls in if any).
+    selection: str = "report"
+    # Whether Sleep Study itself flagged this session for this device (a bad
+    # wireless session: it has a suspected cause to confirm or refute). Not
+    # the same as how the point was chosen: a caller's window can fall in a
+    # flagged session, and a session asked for by id can be one of the bad
+    # ones the page did not list. Read it with report_flagged().
+    report_flagged: bool = True
+    # The caller's own findings for this standby (e.g. another team's ETW
+    # analysis) and its name for the device (an ACPI path), for the agent.
+    caller_evidence: list = field(default_factory=list)
+    device_id: str = ""
+    # The issue times the caller reported inside this point's window.
+    issue_times: list = field(default_factory=list)
+    # Why each Wi-Fi driver ETL tried for this point could not be decoded.
+    etl_decode_errors: list = field(default_factory=list)
     status: str = ""
     coverage: str = ""
     message: str = ""
@@ -518,8 +1171,17 @@ class TimePoint:
     issue_description: str = ""
     driver_log_path: str = ""     # suggested by plan(), confirmed by the user
     driver_log_files: list = field(default_factory=list)   # LogSegment.describe() of the hits
+    # The Wi-Fi driver ETLs the plan would decode for this point, likeliest
+    # first (shown on the page; the run looks them up again under the path).
+    etl_candidates: list = field(default_factory=list)
     excerpt_path: str = ""
     excerpt_lines: int = 0
+    # Counts over the whole excerpt, computed in code (driver_log_stats):
+    # suspend/resume pairs, D3 time, wake reasons, OS command cadence.
+    log_stats: dict = field(default_factory=dict)
+    # The report's view of this standby beyond its blockers (sleepstudy_context):
+    # what ended it, time per PDC phase, drain per hour, activators, SoC blockers.
+    standby_context: dict = field(default_factory=dict)
     driver_log_sources: list = field(default_factory=list)
     agent_result_type: str = ""
     agent_report: str = ""
@@ -527,22 +1189,35 @@ class TimePoint:
     agent_usage: dict = field(default_factory=dict)
 
     @property
+    def read_end(self) -> Optional[datetime]:
+        """The end of what the analysis reads: the window's, or earlier where
+        the line budget stopped the excerpt."""
+        if self.window_end is None or self.covered_until is None:
+            return self.window_end
+        return min(self.window_end, self.covered_until)
+
+    @property
     def issue_time(self) -> Optional[datetime]:
-        if self.window_start is None or self.window_end is None:
+        if self.window_start is None or self.read_end is None:
             return self.start
-        return self.window_start + (self.window_end - self.window_start) / 2
+        return self.window_start + (self.read_end - self.window_start) / 2
 
     @property
     def half_window_minutes(self) -> int:
-        if self.window_start is None or self.window_end is None:
+        if self.window_start is None or self.read_end is None:
             return 5
-        return max(1, math.ceil((self.window_end - self.window_start).total_seconds() / 120))
+        return max(1, math.ceil((self.read_end - self.window_start).total_seconds() / 120))
 
     def to_dict(self) -> dict:
         d = asdict(self)
-        for key in ("start", "end", "window_start", "window_end"):
+        for key in ("start", "end", "window_start", "window_end", "covered_until"):
             d[key] = _fmt(d[key])
         d["issue_time"] = _fmt(self.issue_time)
+        d["issue_times"] = [_fmt(t) for t in self.issue_times]
+        # The clock every time of this point is shown in: the customer
+        # machine's, as the report records it.
+        d["utc_offset_label"] = (_fmt_offset(self.utc_offset_minutes)
+                                 if self.utc_offset_minutes is not None else "")
         d["device_label"] = DEVICE_LABELS.get(self.device, self.device)
         d["html_verdict"] = html_verdict(self.wake_evidence or {})
         d["short_device_wakes"] = short_device_wakes(self.wake_evidence or {})
@@ -551,6 +1226,16 @@ class TimePoint:
         # driver log: it can confirm or refine the report's app/OS attribution.
         d["analyse_default"] = True
         return d
+
+
+def report_flagged(point) -> bool:
+    """Whether Sleep Study flagged the session of `point` (a TimePoint or its
+    dict) for the point's device. A dict from before the field existed is
+    judged the way it was then: by how the point was chosen."""
+    if isinstance(point, dict):
+        value = point.get("report_flagged")
+        return (point.get("selection") or "report") == "report" if value is None else bool(value)
+    return bool(point.report_flagged)
 
 
 def _fmt(dt: Optional[datetime]) -> str:
@@ -602,15 +1287,25 @@ def select_time_points(summaries: list, max_points: int = MAX_TIME_POINTS,
             hw_drip_pct=s["hw_drip_pct"],
             blockers=s["blockers"],
         )
-        if start is not None:
-            lo = start - WINDOW_PAD
-            hi = (end or start) + WINDOW_PAD
-            if hi - lo > WINDOW_CAP:
-                hi = lo + WINDOW_CAP
-                p.window_truncated = True
-            p.window_start, p.window_end = lo, hi
+        set_session_window(p)
         points.append(p)
     return points
+
+
+def set_session_window(p: TimePoint) -> None:
+    """A session's window: its start..end padded by WINDOW_PAD, at most
+    SESSION_TIME_CAP from the start. Its excerpt is held to
+    SESSION_LINE_BUDGET lines when it is cut (_analyze_point)."""
+    if p.start is None:
+        return
+    lo = p.start - WINDOW_PAD
+    hi = (p.end or p.start) + WINDOW_PAD
+    p.window_truncated = hi - lo > SESSION_TIME_CAP
+    if p.window_truncated:
+        hi = lo + SESSION_TIME_CAP
+    p.window_start, p.window_end = lo, hi
+    p.covered_until = hi
+    p.stop_reason = "time_cap" if p.window_truncated else ""
 
 
 def _sleep_summary(point: TimePoint, raw_session: Optional[dict]) -> str:
@@ -1193,7 +1888,48 @@ def _issue_description(point: TimePoint, threshold: float,
         **_rule_values(),
     }
     text = template or default_speclet("nw", "sleepstudy_point")
-    return _fill(text, values) + "\n\n" + _fill(POINT_ANSWER_CONTRACT, values)
+    asked = ""
+    if point.caller_question:
+        # A caller's own focus (the command line's issue_description). It
+        # steers the analysis; the evidence above and the contract still hold.
+        asked = f"\n\nThe caller also asks about this session: {point.caller_question.strip()}"
+    if point.window_source == "caller":
+        asked += (f"\nThe driver log was cut to the window the caller chose: "
+                  f"{_fmt(point.window_start)} -> {_fmt(point.window_end)}.")
+    if point.issue_times:
+        asked += ("\nThe caller reported the issue at: "
+                  + ", ".join(_fmt(t) for t in point.issue_times) + ".")
+    flagged = report_flagged(point)
+    if point.selection == "forced" and not flagged:
+        asked += ("\nThe caller asked for this session although it does not meet the bad-session "
+                  "criteria above; judge from the driver log whether the device behaved normally.")
+    elif point.selection == "window" and not point.blockers and point.sw_drip_pct is None:
+        asked += ("\nNo Sleep Study session in the report covers this window, so the Sleep Study "
+                  "values above are not available; rely on the caller's evidence and the log.")
+    if not flagged:
+        asked += ("\nSleep Study did not flag this session, so there is no Sleep Study cause to confirm "
+                  "or refute: write \"Sleep Study: not flagged\", not confirmed, partly or refuted.")
+    if point.device_id:
+        asked += f"\nThe caller identifies the device as {point.device_id}."
+    if point.caller_evidence:
+        asked += ("\n\nEvidence from the caller's own analysis of this standby (for example a "
+                  "system-level ETW trace). Explain it from the driver log: say what in the log "
+                  "accounts for it, or where the log contradicts it. Do not restate it as a "
+                  "finding the log does not support.\n"
+                  + "\n".join(f"  - {line}" for line in point.caller_evidence))
+    return _fill(text, values) + asked + "\n\n" + _fill(POINT_ANSWER_CONTRACT, values)
+
+
+def coverage_text(p: dict) -> str:
+    """'23:05:12 of a session to 03:14:06 (line budget: 200,000 lines)' for a
+    point the analysis did not read to the end; "" when it read it all."""
+    reason = p.get("stop_reason")
+    if not reason:
+        return ""
+    why = (f"line budget: {SESSION_LINE_BUDGET:,} lines" if reason == "line_budget"
+           else f"{SESSION_TIME_CAP.total_seconds() / 3600:.0f} h cap")
+    until = p.get("covered_until") or p.get("window_end") or ""
+    return f"{until} of a session to {(p.get('end') or '')[11:] or '?'} ({why})"
 
 
 def render_point_finding(p: dict) -> str:
@@ -1265,8 +2001,11 @@ def render_point_finding(p: dict) -> str:
         '</article>',
         '<details class="ss-point-details"><summary>Evidence and full analysis</summary>',
         '',
-        f'**Window:** {esc(p.get("window_start"))} → {esc(p.get("window_end"))}  ',
+        f'**Window:** {esc(p.get("window_start"))} → {esc(p.get("window_end"))}'
+        + (f' ({esc(p.get("utc_offset_label"))}, customer clock)' if p.get("utc_offset_label") else "") + '  ',
+        *([f'**Analysed to:** {esc(coverage_text(p))}  '] if p.get("stop_reason") else []),
         f'**Driver log:** `{esc(driver_files)}`  ',
+        *([f'**Time zone:** {esc(p.get("log_clock_note"))}  '] if p.get("log_clock_note") else []),
         f'**DRIPS:** SW {esc(drip_label)} · HW {esc(_pct(p.get("hw_drip_pct")))} · 80% target',
         '',
         '<div class="ss-point-evidence-grid">',
@@ -1311,6 +2050,17 @@ def default_agent_factory(device: str, wifi_skills: Optional[dict] = None):
     if wifi_skills and device != ssa.DEVICE_BT:
         skills = wifi_skills
     agent = agent_cls(client=llm.client, model=getattr(llm, "model", "gpt-4.1"), skills=skills)
+    if device != ssa.DEVICE_BT:
+        # Sleep Study only: a session's skill matches run to thousands of lines
+        # over minutes to hours. The counts come from driver_log_stats; the
+        # lines are evidence, so sample the whole window (not head and tail)
+        # and give each skill about twice the usual room. Other chatbots keep
+        # the shared defaults.
+        agent.SKILL_FOCUS_SAMPLING = "spread"
+        agent.SKILL_FOCUS_ANCHORS = SLEEPSTUDY_FOCUS_ANCHORS
+        agent.MAX_SKILL_FOCUS_CHARS = SLEEPSTUDY_SKILL_FOCUS_CHARS
+        agent.MAX_SKILL_FOCUS_LINES = SLEEPSTUDY_SKILL_FOCUS_LINES
+        agent.MAX_TOOL_RESULT_CHARS_IN_MESSAGES = SLEEPSTUDY_SKILL_FOCUS_CHARS
     ace_runner = getattr(base, "ace_runner", None)
     if ace_runner is not None:
         agent.attach_ace(ace_runner)
@@ -1357,7 +2107,8 @@ def _run_agent(point: TimePoint, agent, max_steps: int, on_step: Callable[[dict]
     message = (
         f"{point.issue_description}\n\nSleep Study evidence:\n```\n"
         f"{point.sleep_summary[:4000]}\n```\n"
-        f"Issue time: around {_fmt(point.issue_time)}"
+        "Issue time: " + (", ".join(_fmt(t) for t in point.issue_times) + " (reported by the caller)"
+                          if point.issue_times else f"around {_fmt(point.issue_time)}")
     )
     result = agent.chat(message, max_steps=max_steps, step_callback=_step)
     point.agent_result_type, point.agent_report = _report_text(result)
@@ -1400,6 +2151,7 @@ def _select(html_path: str, drip_threshold: float, max_points: int, per_device: 
 
 def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per_device: int):
     payload = ssa.load_sleepstudy(html_path)
+    battery = sleepstudy_context.system_identity(payload)["battery"]
     # Time points are the sessions a driver log can explain: a wireless RED
     # top blocker. Every other bad session is the "system" group below.
     collected = ssa.collect_sessions_from_payload(
@@ -1408,10 +2160,31 @@ def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per
     )
     raw_by_id = {s.get("SessionId"): s for s in payload.get("ScenarioInstances") or []}
     points = select_time_points(collected["sessions"], max_points, per_device)
+    report_offset = (payload.get("ReportInformation") or {}).get("UtcOffset")
     for p in points:
         p.sleep_summary = _sleep_summary(p, raw_by_id.get(p.session_id))
         p.wake_evidence = _wake_evidence(raw_by_id.get(p.session_id), p.device)
+        p.standby_context = sleepstudy_context.standby_context(raw_by_id.get(p.session_id), battery)
+        p.utc_offset_minutes = session_utc_offset(raw_by_id.get(p.session_id), report_offset)
     return collected, points, _system_sessions(payload, drip_threshold)
+
+
+def session_utc_offset(raw: Optional[dict], report_offset=None) -> Optional[int]:
+    """
+    A session's local time minus UTC, in minutes. The report stamps every
+    session both ways (EntryTimestampLocal / EntryTimestamp), which also
+    follows a DST change inside the report; its UtcOffset (taken when the
+    report was generated) is the fallback.
+    """
+    if raw:
+        local = ssa.parse_local_timestamp(raw.get("EntryTimestampLocal") or "")
+        utc = ssa.parse_local_timestamp(raw.get("EntryTimestamp") or "")
+        if local is not None and utc is not None:
+            return int(round((local - utc).total_seconds() / 60))
+    try:
+        return int(report_offset) if report_offset is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _system_sessions(payload: dict, drip_threshold: float) -> dict:
@@ -1466,6 +2239,8 @@ def _criteria(collected: dict, max_points: int, per_device: int) -> dict:
         "per_device_limit": per_device,
         "window_pad_minutes": WINDOW_PAD.total_seconds() / 60,
         "window_cap_minutes": WINDOW_CAP.total_seconds() / 60,
+        "session_line_budget": SESSION_LINE_BUDGET,
+        "session_time_cap_hours": SESSION_TIME_CAP.total_seconds() / 3600,
     }
 
 
@@ -1497,15 +2272,37 @@ def plan(
             p.status = STATUS_NOT_COVERED
             p.message = "The report gives no readable start time for this session."
         else:
-            p.coverage, hits = coverage_of(log_index.get(p.device, []),
-                                           p.window_start, p.window_end)
+            p.coverage, hits, p.log_clock_note = _align(
+                log_index.get(p.device, []), p.window_start, p.window_end, p.utc_offset_minutes)
+            s_lo, s_hi = session_span(p.window_start, p.window_end, p.start, p.end)
+            margin_only = bool(hits) and not covers_session(hits, s_lo, s_hi)
+            if margin_only:
+                gap = outside_session_note(hits, s_lo, s_hi)
+                hits, p.coverage = [], "none"
+            etls = (etl_candidates(log_index.get(RAW_ETL_KEY, []), p.window_start, p.window_end,
+                                   p.start, p.end)
+                    if not hits and p.device == ssa.DEVICE_WIFI else [])
             if hits:
                 p.driver_log_path = hits[0].path
                 p.driver_log_files = [s.describe() for s in hits]
+            elif etls:
+                # Decoded when the point runs: decoding takes minutes, and the
+                # plan is the quick step where a person checks the picks. The
+                # path is the folder searched, not the first ETL, so the run
+                # can still fall back to the candidates in sibling captures.
+                p.coverage = "etl"
+                p.driver_log_path = search_root
+                p.etl_candidates = [{"file": os.path.basename(s.path), "path": s.path,
+                                     "captured": _fmt(s.start), "captured_from": s.end_from}
+                                    for s in etls[:MAX_ETL_DECODES]]
+                p.message = (f"Wi-Fi driver ETL {os.path.basename(etls[0].path)} is decoded "
+                             "when this point is analysed.")
             else:
                 p.status = STATUS_NO_LOG
                 p.message = (f"No {DEVICE_LABELS[p.device]} driver log under the report's "
                              "folder covers this window; choose one.")
+                if margin_only:
+                    p.message = f"{gap} Choose a driver log that covers the standby."
     return {
         "source": html_path,
         "search_root": search_root,
@@ -1524,8 +2321,53 @@ def _head(p: TimePoint) -> str:
             f"{_fmt(p.window_start)} → {_fmt(p.window_end)}")
 
 
+# Decodes in progress, by ETL path. A decode cannot be interrupted (share
+# copies, tracefmt), so a run that is paused or whose page goes away leaves it
+# running; the run that resumes waits for that decode instead of starting a
+# second one of the same file.
+_DECODES_IN_FLIGHT: dict = {}
+_DECODES_LOCK = threading.Lock()
+
+
+def _decode_steps(etl_path: str, head: str):
+    """decode_wifi_etl() on a worker thread, yielding a progress step every
+    20 s so a page following the stream sees it is still working. A decode of
+    the same ETL already running is joined, not repeated. Returns
+    (decoded log, error) through `yield from`."""
+    key = os.path.normcase(os.path.abspath(etl_path))
+    with _DECODES_LOCK:
+        job = _DECODES_IN_FLIGHT.get(key)
+        joined = job is not None
+        if job is None:
+            job = {"done": threading.Event(), "value": None}
+            _DECODES_IN_FLIGHT[key] = job
+
+            def work():
+                try:
+                    job["value"] = decode_wifi_etl(etl_path)
+                except Exception as exc:      # noqa: BLE001 -- reported to the user
+                    job["value"] = (None, f"{type(exc).__name__}: {exc}")
+                finally:
+                    with _DECODES_LOCK:
+                        _DECODES_IN_FLIGHT.pop(key, None)
+                    job["done"].set()
+
+            threading.Thread(target=work, daemon=True).start()
+    if joined:
+        yield {"type": "step", "content": (
+            f"{head}: `{os.path.basename(etl_path)}` is already being decoded "
+            "(an earlier run of this point); waiting for it…")}
+    waited = 0
+    while not job["done"].wait(20):
+        waited += 20
+        yield {"type": "step", "content": (
+            f"{head}: still decoding `{os.path.basename(etl_path)}` ({waited} s)…")}
+    return job["value"] or (None, "The decoder stopped without a result.")
+
+
 def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str,
-                   agent_factory, max_steps: int, on_agent=None) -> Iterator[dict]:
+                   agent_factory, max_steps: int, on_agent=None,
+                   log_clock: Optional[int] = None) -> Iterator[dict]:
     """
     Analyse one time point in p.driver_log_path. Yields "step" events for
     the pipeline's own progress and "agent_step" events carrying each step
@@ -1551,29 +2393,162 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
             log_warnings.extend(warns)
             for w in warns:
                 yield {"type": "step", "content": f"⚠️ {w}"}
-        segments = indexed[p.driver_log_path].get(p.device, [])
-        p.coverage, hits = coverage_of(segments, p.window_start, p.window_end)
-        if p.coverage == "none":
+        index = indexed[p.driver_log_path]
+        segments = index.get(p.device, [])
+        p.coverage, hits, p.log_clock_note = _align(
+            segments, p.window_start, p.window_end, p.utc_offset_minutes, log_clock)
+        # What a log has to reach: the session itself, or all of a window a
+        # caller chose (it has no padding to discount).
+        span = ((p.window_start, p.window_end) if p.window_source == "caller"
+                else (p.start, p.end))
+        s_lo, s_hi = session_span(p.window_start, p.window_end, *span)
+        reaches = lambda hs: covers_session(hs, s_lo, s_hi)
+        # No decoded log reaches the session (none at all, or one covering
+        # only the margin around it): decode the Wi-Fi driver ETLs that may,
+        # likeliest first, until one does.
+        decode_errors = []
+        raw_etls = index.get(RAW_ETL_KEY, []) if p.device == ssa.DEVICE_WIFI else []
+        candidates = (etl_candidates(raw_etls, p.window_start, p.window_end, *span)
+                      if raw_etls else [])
+        failed = index.get(FAILED_ETL_KEY, {}) if p.device == ssa.DEVICE_WIFI else {}
+        if not reaches(hits) and failed:
+            decode_errors += [failed[s.path][1] for s in etl_candidates(
+                [seg for seg, _ in failed.values()], p.window_start, p.window_end, *span)]
+        if not reaches(hits) and candidates:
+            for etl in candidates[:MAX_ETL_DECODES]:
+                name = os.path.basename(etl.path)
+                yield {"type": "step", "content": (
+                    f"{head}: decoding Wi-Fi driver ETL `{name}` (captured {_fmt(etl.start)})…")}
+                log_path, error = yield from _decode_steps(etl.path, head)
+                index[RAW_ETL_KEY] = [s for s in index.get(RAW_ETL_KEY, []) if s.path != etl.path]
+                if not log_path:
+                    decode_errors.append(error)
+                    index.setdefault(FAILED_ETL_KEY, {})[etl.path] = (etl, error)
+                    yield {"type": "step", "content": f"⚠️ {error}"}
+                    continue
+                seg = _decoded_log_segment(log_path, alone=False)
+                if seg is None:
+                    error = f"{name}: the decoded log has no timestamp this tool can read."
+                    decode_errors.append(error)
+                    index.setdefault(FAILED_ETL_KEY, {})[etl.path] = (etl, error)
+                    continue
+                index.setdefault(ssa.DEVICE_WIFI, []).append(seg)
+                segments = index[ssa.DEVICE_WIFI]
+                p.coverage, hits, p.log_clock_note = _align(
+                    segments, p.window_start, p.window_end, p.utc_offset_minutes, log_clock)
+                yield {"type": "step", "content": (
+                    f"{head}: decoded `{name}` covers {_fmt(seg.start)} → {_fmt(seg.end)} "
+                    f"({_fmt_offset(seg.clock)})"
+                    + ("; it holds this session." if reaches(hits) else "; not this session."))}
+                if reaches(hits):
+                    break
+        p.etl_decode_errors = list(decode_errors)
+        if p.coverage != "none" and not reaches(hits):
+            # Cutting the margin alone would hand the agent the minutes before
+            # (or after) standby as if they were the session.
             p.status = STATUS_NOT_COVERED
-            p.message = "Driver log 沒有涵蓋這段時間 (the driver log does not cover this window)."
+            p.message = outside_session_note(hits, s_lo, s_hi)
+            if decode_errors:
+                p.message += " " + " ".join(decode_errors)
+            p.coverage = "none"
+        elif p.coverage == "none":
+            p.status = STATUS_NOT_COVERED
+            p.message = "The driver log does not cover this window."
+            if decode_errors:
+                p.message += " " + " ".join(decode_errors)
+            elif raw_etls and not candidates and not segments:
+                p.message += (" Every Wi-Fi driver ETL here was captured before this session "
+                              "started, so none can hold it.")
+            elif any(s.clock is not None for s in segments) or p.utc_offset_minutes is None:
+                p.message += " Its times were compared on the report's clock."
+            else:
+                p.message += (" A log decoded on another machine is stamped in that machine's "
+                              "clock; check it is in the report's time zone "
+                              f"({_fmt_offset(p.utc_offset_minutes)}).")
         else:
+            if p.log_clock_note:
+                yield {"type": "step", "content": f"🕐 {p.log_clock_note}"}
             p.driver_log_files = [h.describe() for h in hits]
             p.excerpt_path = os.path.join(
                 out_dir, f"point{p.index:02d}_session{p.session_id}_{p.device}.log")
             yield {"type": "step", "content": (
                 f"{head}: cutting the driver log — "
                 + ", ".join(f"`{h.describe()['file']}`" for h in hits) + "…")}
-            ex = write_excerpt(hits, p.window_start, p.window_end, p.excerpt_path)
+            # A session's own window is read only as far as the line budget
+            # goes; a window the caller chose is read whole.
+            budget = SESSION_LINE_BUDGET if p.window_source != "caller" else None
+            ex = write_excerpt(hits, p.window_start, p.window_end, p.excerpt_path, max_lines=budget)
             p.excerpt_lines = ex["lines"]
             p.driver_log_sources = ex["sources"]
+            if ex["lines"] and p.device == ssa.DEVICE_WIFI:
+                from services import driver_log_stats
+                # (with the gaps between the files: nothing is measured across one)
+                p.log_stats = driver_log_stats.compute(
+                    p.excerpt_path, ex["capture_starts"],
+                    capture_gaps(hits, p.window_start, p.window_end))
+            if ex["truncated"]:
+                p.covered_until, p.stop_reason = ex["last"], "line_budget"
+                yield {"type": "step", "content": (
+                    f"{head}: the driver log outruns {SESSION_LINE_BUDGET:,} lines; analysing "
+                    f"{_fmt(p.window_start)} → {_fmt(ex['last'])[11:]} of the session.")}
             if p.coverage == "partial":
-                p.message = "The driver log covers only part of this window."
+                p.message = (f"The driver log covers only part of this window: "
+                             f"{_fmt(ex['first'])} → {_fmt(ex['last'])[11:]} of "
+                             f"{_fmt(p.window_start)} → {_fmt(p.window_end)[11:]}."
+                             if ex["lines"] else "The driver log covers only part of this window.")
             if not ex["lines"]:
                 p.status = STATUS_NO_LINES
                 p.message = "The driver log covers this window but logged nothing in it."
             elif agent_factory is None:
                 p.status = STATUS_DRY_RUN
             else:
+                # The excerpt alone cannot tell "the driver logged nothing" (a
+                # device asleep in D3) from "the log ended": say how far it runs.
+                span_lo = min((h.start for h in hits if h.start is not None), default=None)
+                span_hi = max((h.end for h in hits if h.end is not None), default=None)
+                # Over a minute between two files, inside the window: the
+                # capture may be missing there, which silence cannot tell.
+                gaps = capture_gaps(hits, p.window_start, p.window_end)
+                if span_lo is not None and span_hi is not None:
+                    p.issue_description += (
+                        f"\n\nDriver log coverage: the log runs from {_fmt(span_lo)} to {_fmt(span_hi)} on the "
+                        f"report's clock; the excerpt holds its lines inside the window, the last at "
+                        f"{_fmt(ex['last'])}. " + (
+                            "The log continues past the window, so a stretch of the window without lines "
+                            "means the driver logged nothing then (for example while the device was in D3), "
+                            "not that the log ended." if span_hi >= p.window_end else
+                            "The log ends inside the window; nothing after its end is known.")
+                        + (" Exception: between its files the log has nothing from "
+                           + "; ".join(f"{_fmt(a)} to {_fmt(b)}" for a, b in gaps)
+                           + ". Whether the driver was quiet or the capture is missing there is not known: "
+                             "do not read that stretch as the device being asleep." if gaps else ""))
+                if p.stop_reason == "line_budget":
+                    p.issue_description += (
+                        f"\n\nThe excerpt stops at {_fmt(p.covered_until)}: the session runs to "
+                        f"{_fmt(p.end)}, but the excerpt is held to {SESSION_LINE_BUDGET:,} lines. Nothing "
+                        "after that time was read; do not conclude what happened later in the session.")
+                elif p.stop_reason == "time_cap":
+                    p.issue_description += (
+                        f"\n\nThe window stops at {_fmt(p.window_end)}: the session runs to {_fmt(p.end)}, "
+                        f"longer than the {SESSION_TIME_CAP.total_seconds() / 3600:.0f} h this analysis "
+                        "reads. Nothing after that time was read.")
+                if p.log_stats:
+                    # The agent reads each skill's matches through a capped payload
+                    # (a few hundred of thousands of lines): it gets the counts here.
+                    from services import driver_log_stats
+                    p.issue_description += (
+                        f"\n\nDriver log counts, computed by the tool over all {ex['lines']} lines of the "
+                        "excerpt. Use these for every count, duration and rate (suspend/resume cycles, D3 "
+                        "time, wake reasons, how often a command arrives): the log lines you read are only a "
+                        "sample of each skill's matches, so do not count from them or extrapolate.\n"
+                        + driver_log_stats.to_text(p.log_stats))
+                if p.standby_context:
+                    p.issue_description += (
+                        "\n\nStandby context from the Sleep Study report (what ended the standby, time per "
+                        "PDC phase, drain, activators, HW-DRIPS blockers). Cross-check it with the driver log: "
+                        "say where the log explains it (e.g. an active NCSI or WNS activator against OS "
+                        "connectivity or notification requests in the log) and where it does not.\n"
+                        + sleepstudy_context.context_text(p.standby_context))
                 yield {"type": "step", "content": (
                     f"{head}: {ex['lines']} lines → {DEVICE_LABELS[p.device]} agent…")}
                 yield from _agent_steps(p, agent_factory, max_steps, on_agent)
@@ -1600,7 +2575,14 @@ def _agent_steps(p: TimePoint, agent_factory, max_steps: int, on_agent) -> Itera
         if kind == "step":
             yield {"type": "agent_step", "step": value}
         elif kind == "ok":
-            p.status = STATUS_ANALYZED
+            # agent.chat() reports a provider failure or an exhausted reasoning
+            # budget in its return value instead of raising, and that text must
+            # not reach the combined report as a driver's conclusion.
+            if p.agent_result_type == "error":
+                p.status = STATUS_AGENT_FAILED
+                p.message = f"Agent failed: {p.agent_report or 'no reason given'}"
+            else:
+                p.status = STATUS_ANALYZED
             return
         else:
             p.status = STATUS_AGENT_FAILED
@@ -1621,10 +2603,14 @@ def run_point(
     max_steps: int = 6,
     on_agent: Optional[Callable[[object], None]] = None,
     point_template: Optional[str] = None,
+    log_clock: Optional[int] = None,
 ) -> Iterator[dict]:
     """
     Analyse the time point `index` (as plan() numbered it) in `driver_log`
-    ("" for none), and yield events:
+    ("" for none), and yield events. `driver_log` may be a Wi-Fi driver ETL
+    (or its capture folder): an undecoded one is decoded first. `log_clock`
+    (minutes east of UTC) says which clock a decoded log is in, when the
+    person knows it; otherwise it is the recorded or guessed one.
 
       {"type": "start",      "data": <TimePoint dict>} the point, before any work
       {"type": "step",       "content": <markdown>}   pipeline progress
@@ -1646,13 +2632,214 @@ def run_point(
         yield {"type": "start", "data": p.to_dict()}
         out_dir = out_dir or tempfile.mkdtemp(prefix="sleepstudy_")
         os.makedirs(out_dir, exist_ok=True)
-        yield from _analyze_point(p, {}, [], out_dir, agent_factory, max_steps, on_agent)
+        yield from _analyze_point(p, {}, [], out_dir, agent_factory, max_steps, on_agent,
+                                  log_clock=log_clock)
         data = p.to_dict()
         data["markdown"] = render_point_markdown(data)
         data["finding"] = render_point_finding(data)
         yield {"type": "done", "data": data}
     except Exception as exc:
         yield {"type": "error", "content": f"{type(exc).__name__}: {exc}"}
+
+
+# A caller that gives only an issue time gets this much driver log around it.
+ISSUE_TIME_BEFORE = timedelta(minutes=5)
+ISSUE_TIME_AFTER = timedelta(minutes=10)
+# Issue times whose cuts are closer than this are analysed as one window.
+ISSUE_TIME_MERGE_GAP = timedelta(minutes=5)
+
+
+def apply_override(p: TimePoint, override: dict) -> None:
+    """
+    Set on a time point what a caller (the command line) asked for:
+      window_start / window_end / issue_time -- timezone-aware datetimes,
+        converted to the session's own clock (the customer machine's, which
+        the report and every log comparison use). Naive times are refused:
+        guessing their zone is how a log lines up with the wrong session.
+      only an issue time -- the window is ISSUE_TIME_BEFORE to
+        ISSUE_TIME_AFTER around it, kept inside the session
+      issue_times -- several issue times the caller merged into the window
+        it gives; the window is kept inside the session the same way
+      question -- added to the point's question to the agent
+    Raises ValueError for a time without a zone, a window that ends first or
+    an issue time outside its session.
+    """
+    def local(value):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("times must carry a time zone (an ISO 8601 offset such as +08:00 or Z)")
+        if p.utc_offset_minutes is None:
+            raise ValueError(f"session {p.session_id}: the report gives no UTC offset to convert to")
+        clock = timezone(timedelta(minutes=p.utc_offset_minutes))
+        return value.astimezone(clock).replace(tzinfo=None)
+
+    lo, hi = local(override.get("window_start")), local(override.get("window_end"))
+    at = local(override.get("issue_time"))
+    times = sorted(local(t) for t in override.get("issue_times") or [])
+    if (lo is None) != (hi is None):
+        raise ValueError(f"session {p.session_id}: give both window_start and window_end")
+    # A window that comes from issue times (one, or several merged) belongs
+    # to the session asked for. A window without a session id is the
+    # caller's own, taken as given.
+    from_times = bool(times) or (at is not None and lo is None)
+    if not times and at is not None:
+        times = [at]
+    if from_times and p.selection != "window":
+        for t in times:
+            if (p.start is not None and t < p.start) or (p.end is not None and t > p.end):
+                raise ValueError(f"session {p.session_id}: the issue time {_fmt(t)} is outside the session "
+                                 f"({_fmt(p.start)} → {_fmt(p.end)})")
+        if lo is None:
+            lo, hi = times[0] - ISSUE_TIME_BEFORE, times[-1] + ISSUE_TIME_AFTER
+        # Inside the session itself, not its report window: that one is held
+        # to SESSION_LINE_BUDGET lines, which may end short of a late time.
+        if p.start is not None:
+            lo = max(lo, p.start)
+        if p.end is not None:
+            hi = min(hi, p.end)
+    if lo is not None:
+        if hi <= lo:
+            raise ValueError(f"session {p.session_id}: the window ends before it starts")
+        p.window_start, p.window_end = lo, hi
+        p.window_truncated = False
+        p.covered_until, p.stop_reason = hi, ""
+        p.window_source = "caller"
+    if times:
+        p.issue_times = times
+    if override.get("question"):
+        p.caller_question = str(override["question"])
+    if override.get("evidence"):
+        p.caller_evidence = [str(e) for e in override["evidence"]]
+    if override.get("device_id"):
+        p.device_id = str(override["device_id"])
+
+
+def driver_log_reach(path: str, report_offset: Optional[int]) -> dict:
+    """
+    How far back the driver log under `path` reaches, per device, on the
+    report's clock (`report_offset` minutes east of UTC):
+        {device: {"from", "to" (datetimes), "exact", "files", "undecoded_etl"}}
+    The Intel Wi-Fi autologger is circular, so a session older than "from"
+    cannot be analysed from it. An undecoded Wi-Fi driver ETL is known only by
+    when it was last written; with one, the log reaches back at least to
+    "from" and maybe further ("exact": False).
+    """
+    index, _ = discover_driver_logs(path)
+    clock = timezone(timedelta(minutes=report_offset)) if report_offset is not None else None
+
+    def written(file_path: str) -> Optional[datetime]:
+        try:
+            ts = os.path.getmtime(file_path)
+        except OSError:
+            return None
+        if clock is None:
+            return datetime.fromtimestamp(ts)
+        return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(clock).replace(tzinfo=None)
+
+    reach = {}
+    for device in ANALYZABLE_DEVICES:
+        segments = [s for s in in_report_clock(index.get(device, []), report_offset) if not s.dateless]
+        raw = index.get(RAW_ETL_KEY, []) if device == ssa.DEVICE_WIFI else []
+        raw_times = [t for t in (written(r.path) for r in raw) if t is not None]
+        times_from = [s.start for s in segments] + raw_times
+        if not times_from:
+            continue
+        reach[device] = {
+            "from": min(times_from),
+            "to": max([s.end or s.start for s in segments] + raw_times),
+            "exact": not raw_times,
+            "files": len(segments) + len(raw),
+            "undecoded_etl": [os.path.basename(r.path) for r in raw],
+        }
+    return reach
+
+
+def _session_covering(sessions: list, lo: datetime, hi: datetime, report_offset) -> Optional[dict]:
+    """The Modern Standby session of the report overlapping the timezone-aware
+    window lo..hi the most, or None. Each session is compared on its own clock."""
+    best, best_overlap = None, timedelta(0)
+    for s in sessions:
+        if s.get("Type") not in ssa.MS_SESSION_TYPES:
+            continue
+        start = ssa.parse_local_timestamp(s.get("EntryTimestampLocal") or "")
+        end = ssa.parse_local_timestamp(s.get("ExitTimestampLocal") or "")
+        offset = session_utc_offset(s, report_offset)
+        if start is None or end is None or offset is None:
+            continue
+        clock = timezone(timedelta(minutes=offset))
+        overlap = (min(hi.astimezone(clock).replace(tzinfo=None), end)
+                   - max(lo.astimezone(clock).replace(tzinfo=None), start))
+        if overlap > best_overlap:
+            best, best_overlap = s, overlap
+    return best
+
+
+def caller_point(payload: dict, request: dict, index: int, flagged=None) -> TimePoint:
+    """
+    A time point the caller asks for that the bad-session selection does not
+    give, for request["device"] ("wifi" / "bt"; Wi-Fi by default):
+      session_id -- that report session, analysed although it is not a bad
+        wireless session ("forced");
+      window_start / window_end (timezone-aware), no session_id -- that window,
+        with the report session it falls in when there is one ("window").
+    The caller's window, question and evidence are applied by apply_override().
+    `flagged` holds the (session id, device) pairs the report flags as bad
+    wireless sessions: a point whose session is among them keeps Sleep
+    Study's suspected cause to judge (report_flagged), however it was asked for.
+    Raises ValueError for a session the report does not have.
+    """
+    device = request.get("device") or ssa.DEVICE_WIFI
+    report_offset = (payload.get("ReportInformation") or {}).get("UtcOffset")
+    sessions = payload.get("ScenarioInstances") or []
+    sid = str(request.get("session_id") or "").strip()
+    lo, hi = request.get("window_start"), request.get("window_end")
+    if sid:
+        raw = next((s for s in sessions if str(s.get("SessionId")) == sid), None)
+        if raw is None:
+            raise ValueError(f"session {sid}: the report has no session with this id")
+    elif lo is not None and hi is not None:
+        raw = _session_covering(sessions, lo, hi, report_offset)
+    else:
+        raise ValueError("a requested window needs both window_start and window_end")
+
+    if raw is not None:
+        start = ssa.parse_local_timestamp(raw.get("EntryTimestampLocal") or "")
+        end = ssa.parse_local_timestamp(raw.get("ExitTimestampLocal") or "")
+        sw, hw = ssa.compute_drip_percentages(raw)
+        p = TimePoint(
+            index=index, session_id=raw.get("SessionId"), device=device,
+            type_label=ssa.MS_SESSION_TYPES.get(raw.get("Type"), f"Type {raw.get('Type')}"),
+            start=start, end=end, duration=ssa.format_duration(raw.get("Duration") or 0),
+            sw_drip_pct=sw, hw_drip_pct=hw,
+            blockers=[{"name": h["blocker"].get("Name", ""), "device": h["device"],
+                       "active_time_pct": h["blocker"].get("ActiveTimePercent", 0)}
+                      for h in ssa.red_top_blockers(raw)],
+            selection="forced" if sid else "window",
+            report_flagged=(str(raw.get("SessionId")), device) in (flagged or ()))
+        p.utc_offset_minutes = session_utc_offset(raw, report_offset)
+        p.sleep_summary = _sleep_summary(p, raw)
+        p.wake_evidence = _wake_evidence(raw, device)
+        p.standby_context = sleepstudy_context.standby_context(
+            raw, sleepstudy_context.system_identity(payload)["battery"])
+        set_session_window(p)
+        return p
+
+    # No report session holds the window: the window alone, on the report's clock.
+    offset = session_utc_offset(None, report_offset)
+    if offset is None:
+        offset = int(lo.utcoffset().total_seconds() // 60)
+    clock = timezone(timedelta(minutes=offset))
+    start, end = lo.astimezone(clock).replace(tzinfo=None), hi.astimezone(clock).replace(tzinfo=None)
+    p = TimePoint(index=index, session_id=f"window-{index}", device=device, type_label="Caller window",
+                  start=start, end=end,
+                  duration=ssa.format_duration(int((end - start).total_seconds() * 1_000_000)),
+                  sw_drip_pct=None, hw_drip_pct=None, blockers=[], selection="window",
+                  report_flagged=False,
+                  window_start=start, window_end=end, covered_until=end)
+    p.utc_offset_minutes = offset
+    p.sleep_summary = "No Sleep Study session in the report covers this window."
+    return p
 
 
 def run_pipeline(
@@ -1666,6 +2853,9 @@ def run_pipeline(
     per_device: int = PER_DEVICE_LIMIT,
     max_steps: int = 6,
     point_template: Optional[str] = None,
+    session_ids=None,
+    overrides: Optional[dict] = None,
+    caller_points: Optional[list] = None,
 ) -> Iterator[dict]:
     """
     Analyse every time point and yield events: "step" and "agent_step" as in
@@ -1676,16 +2866,97 @@ def run_pipeline(
     `driver_logs` is one path used for every point, or {point index: path}.
     A point with no path is reported as such and never reaches the LLM.
     `agent_factory=None` is a dry run: every step up to the agent runs.
+
+    `session_ids` analyses those sessions only, chosen from every bad
+    wireless session rather than the worst `max_points`. An item is a
+    session id, or (session id, device) to take that device's point alone.
+    `overrides` maps
+    (session id, device) -- device "" for every device of the session -- to
+    what a caller sets for it (apply_override): a window and an issue time
+    as timezone-aware datetimes, a question, evidence and a device id. An
+    empty `session_ids` (not None) takes none of the report's own picks:
+    only `caller_points`.
+
+    `caller_points` are requests the bad-session selection does not give
+    (caller_point()): a report session to analyse anyway ({"session_id",
+    "device"}), or a window ({"window_start", "window_end", "device"}), each
+    with what apply_override() takes. A session asked for by id whose point
+    for that device is already among the bad ones gets the request's
+    override instead; a window is always a point of its own; a session the
+    report lacks is skipped. A request marked "another" is a further window
+    of a session already asked for: that session again, as a point of its own.
     """
     try:
-        yield {"type": "step", "content": f"Loading Sleep Study report: `{html_path}`"}
-        collected, points, _system = _select(html_path, drip_threshold, max_points, per_device)
+        if session_ids is not None:
+            # Asked for by id: any bad wireless session qualifies, not only
+            # the worst few the page lists.
+            max_points = per_device = 100000
+        if html_path:
+            yield {"type": "step", "content": f"Loading Sleep Study report: `{html_path}`"}
+            collected, points, _system = _select(html_path, drip_threshold, max_points, per_device)
+        else:
+            # No report: only the caller's windows, on the clock of the times
+            # it gave, without Sleep Study evidence.
+            yield {"type": "step", "content": "No Sleep Study report: analysing the caller's windows alone."}
+            collected = {"total_sessions": 0, "qualifying_count": 0, "sessions": [], "devices": [],
+                         "warnings": [], "criteria": {"drip_metric": DRIP_METRIC,
+                                                      "drip_threshold_pct": drip_threshold}}
+            points = []
+        if session_ids is not None:
+            wanted: dict = {}                 # session id -> the devices asked for ("": any)
+            for item in session_ids:
+                sid, device = item if isinstance(item, tuple) else (item, "")
+                wanted.setdefault(str(sid), set()).add(device or "")
+            points = [p for p in points if str(p.session_id) in wanted
+                      and wanted[str(p.session_id)] & {"", p.device}]
+        # The report's points as selected, for a further window of the same session.
+        selected = {(str(p.session_id), p.device): copy.deepcopy(p) for p in points}
+        for p in points:
+            override = ((overrides or {}).get((str(p.session_id), p.device))
+                        or (overrides or {}).get((str(p.session_id), "")))
+            if override:
+                apply_override(p, override)
+        if caller_points:
+            payload = ssa.load_sleepstudy(html_path) if html_path else {}
+            targets = {(str(p.session_id), p.device): p for p in points}
+            # Every bad wireless session of the report, not only the points
+            # picked from them: what Sleep Study flagged.
+            flagged = {(str(s.get("session_id")), s.get("device")) for s in collected["sessions"]}
+            next_index = max([p.index for p in points] + [len(collected["sessions"])]) + 1
+            for request in caller_points:
+                sid = str(request.get("session_id") or "")
+                if request.get("another"):
+                    again = [copy.deepcopy(q) for (s, d), q in selected.items()
+                             if s == sid and request.get("device") in (None, "", d)]
+                    for p in again:
+                        p.index = next_index
+                        apply_override(p, request)
+                        points.append(p)
+                        next_index += 1
+                    # Not among the report's points: only a forced session is built anew.
+                    if again or not (request.get("device") or request.get("force")):
+                        continue
+                try:
+                    p = caller_point(payload, request, next_index, flagged)
+                except ValueError as exc:
+                    yield {"type": "step", "content": f"⚠️ {exc}"}
+                    continue
+                same = (targets.get((str(p.session_id), p.device))
+                        if sid and not request.get("another") else None)
+                if same is not None:
+                    apply_override(same, request)
+                    continue
+                apply_override(p, request)
+                points.append(p)
+                targets.setdefault((str(p.session_id), p.device), p)
+                next_index += 1
         yield {"type": "step", "content": (
+            f"Analysing **{len(points)}** window(s) the caller gave." if not html_path else
             f"**{collected['total_sessions']}** sessions in the report; "
             f"**{collected['qualifying_count']}** are battery drains with "
             f"{criteria_text(collected['criteria'])} and a RED top blocker. "
-            f"Analysing the worst **{len(points)}** (max {max_points}, "
-            f"{per_device} per device)."
+            + (f"Analysing **{len(points)}** session(s) the caller asked for." if session_ids is not None else
+               f"Analysing the worst **{len(points)}** (max {max_points}, {per_device} per device).")
         )}
         if isinstance(driver_logs, dict):
             chosen = {int(k): str(v or "").strip() for k, v in driver_logs.items()}
@@ -1723,8 +2994,10 @@ def run_pipeline(
 def render_point_markdown(p: dict) -> str:
     """One time point: its window, outcome, Sleep Study evidence and analysis."""
     out = [f"## #{p['index']} Session {p['session_id']} — {p['device_label']}",
-           f"_Issue time {p['issue_time']} · window {p['window_start']} → {p['window_end']}"
-           + (" (capped)" if p["window_truncated"] else "") + f" · **{p['status']}**_"]
+           f"_Issue time {', '.join(p.get('issue_times') or []) or p['issue_time']} · "
+           f"window {p['window_start']} → {p['window_end']} · **{p['status']}**_"]
+    if p.get("stop_reason"):
+        out.append(f"\n**Analysed to {coverage_text(p)}.** Nothing later in the session was read.")
     if p["driver_log_files"]:
         out.append("")
         out += [f"- Driver log `{f['file']}`: {f['start']} → {f['end']} "
@@ -1732,8 +3005,14 @@ def render_point_markdown(p: dict) -> str:
                 for f in p["driver_log_files"]]
     if p["message"]:
         out.append(f"\n> {p['message']}")
+    if p.get("standby_context"):
+        out += ["", sleepstudy_context.context_html(p["standby_context"])]
     out += ["", "<details><summary>Sleep Study evidence</summary>", "",
             "```", p["sleep_summary"], "```", "</details>"]
+    if p.get("log_stats"):
+        from services import driver_log_stats
+        out += ["", "<details><summary>Driver log counts (whole excerpt)</summary>", "",
+                "```", driver_log_stats.to_text(p["log_stats"]), "```", "</details>"]
     if p["agent_report"]:
         out += ["", "### Driver log analysis", "", p["agent_report"]]
     return "\n".join(out)
@@ -1743,11 +3022,13 @@ def render_markdown(result: dict) -> str:
     c = result["criteria"]
     out = [
         "# Sleep Study × Driver Log Analysis",
-        f"**Report:** `{result['source']}`  ",
+        (f"**Report:** `{result['source']}`  " if result["source"] else
+         "**Report:** none (the caller's times alone, without Sleep Study evidence)  "),
         "**Driver log:** " + (", ".join(f"`{d}`" for d in result["driver_logs"]) or "none") + "  ",
-        f"**Sessions:** {result['qualifying_count']} of {result['total_sessions']} qualify "
-        f"(battery drain, {criteria_text(c)}, RED top blocker); "
-        f"{len(result['points'])} analysed.",
+        (f"**Sessions:** {result['qualifying_count']} of {result['total_sessions']} qualify "
+         f"(battery drain, {criteria_text(c)}, RED top blocker); "
+         f"{len(result['points'])} analysed." if result["source"] else
+         f"**Windows:** {len(result['points'])} analysed."),
     ]
     if result["warnings"]:
         out.append("")
@@ -1854,6 +3135,52 @@ def _stats_tables(stats: dict, total: int) -> list[str]:
     return out
 
 
+# ── Chat before any driver log is read ─────────────────────────────────────────
+# A question asked on the NW page before a time point has been analysed has
+# only the Sleep Study report to go on. It is answered from the report's
+# evidence, not by the log agent: that agent would read the report HTML as if
+# it were a driver log.
+REPORT_CHAT_PROMPT = """You answer questions about one Windows Sleep Study report, for Modern Standby battery drain on Intel wireless (Wi-Fi / Bluetooth) devices.
+
+Only the Sleep Study report has been read so far; no driver log has been analysed in this conversation. The evidence below is everything the report says about its bad sessions (on battery, DRIPS below 80%): each session's times on the customer machine's clock (its UTC offset is given), its SW / HW DRIPS, its RED top blockers, the scenario the report points to, the OS jobs and wake reasons that woke the wireless device, the network activity by app, and the sessions blocked outside the wireless driver ("system").
+
+Answer from that evidence only, concisely, in the user's language. Quote the numbers it gives; do not invent any. When a question needs the driver log (why the driver stayed in D0, which OS command or packet woke it, firmware, roams, the driver's own wake reason), say what the report shows and that the driver log has not been checked yet: tick the session(s) on the plan card and press Analyse, then ask again. If earlier driver-log conclusions are listed, use them and say they come from the driver log."""
+
+
+def report_context(html_path: str, findings: Optional[dict] = None, *,
+                   drip_threshold: float = DRIP_THRESHOLD, max_points: int = MAX_TIME_POINTS,
+                   per_device: int = PER_DEVICE_LIMIT) -> str:
+    """
+    The Sleep Study report's evidence as text for REPORT_CHAT_PROMPT: the
+    bad sessions, each time point's own evidence and the system sessions.
+    `findings` (point index -> driver-log conclusion) adds what driver logs
+    already concluded, for a conversation analysed before excerpts were kept.
+    """
+    collected, points, system = _select(html_path, drip_threshold, max_points, per_device)
+    out = [f"Report: {os.path.basename(html_path)}",
+           f"Bad sessions on battery: {system['bad_total']} "
+           f"({system['wireless']} with a wireless RED top blocker, {system['system']} system)."]
+    for p in points:
+        tz = _fmt_offset(p.utc_offset_minutes) if p.utc_offset_minutes is not None else "customer clock"
+        out += ["",
+                f"Time point {p.index}: session {p.session_id}, {DEVICE_LABELS.get(p.device, p.device)}, "
+                f"{_fmt(p.start)} -> {_fmt(p.end)} ({p.duration}; customer clock {tz})",
+                f"SW DRIPS {_pct(p.sw_drip_pct)}, HW DRIPS {_pct(p.hw_drip_pct)}",
+                "RED top blockers: " + "; ".join(
+                    f"{b.get('name', '')} ({b.get('active_time_pct', 0)}% active)" for b in p.blockers or []),
+                f"Sleep Study points to: {html_verdict(p.wake_evidence or {})}"]
+        out += [line.strip() for line in wake_evidence_lines(p.wake_evidence or {})]
+        out += [line.strip() for line in app_activity_lines(p.wake_evidence or {})]
+        if findings and p.index in findings:
+            out.append("Driver-log conclusion (already analysed): "
+                       + _short_detail(findings[p.index], 900))
+    if system.get("groups"):
+        out += ["", "System sessions, by top blocker: " + "; ".join(
+            f"{g['blocker']} ({len(g['sessions'])} session(s), lowest SW DRIPS {_pct(g['worst_sw'])})"
+            for g in system["groups"])]
+    return "\n".join(out)
+
+
 # Appended to the editable sleepstudy_summary prompt: the report puts the
 # conclusion on top and folds the rest, so it has to know where one ends.
 SUMMARY_OUTPUT_CONTRACT = """Return only a **Conclusion:** of at most two short sentences. Name the specific driver-level root cause shared across the checked sessions (the OS command and its GUID, the roam reason, the cadence), not just its category, and say what the driver logs add to the Sleep Study interpretation: confirmed, partly (other causes also held the device in D0), or refuted. Do not add headings, tables, timelines, per-session restatements, or recommendations."""
@@ -1896,6 +3223,9 @@ def _most_common(values) -> str:
     return max(counts, key=counts.get) if counts else ""
 
 
+NOT_FLAGGED = "not flagged"
+
+
 def summarize_run(source: str, points: list[dict], findings: dict,
                   llm_call: Optional[Callable[[str, str], str]] = None,
                   system_prompt: Optional[str] = None,
@@ -1935,6 +3265,12 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         i = p["index"]
         cause_of[i] = dominant_cause(findings[i])[0]
         agree_of[i] = sleepstudy_agreement(findings[i]) or "unclear"
+        # A session Sleep Study did not flag (asked for by id, or a window of
+        # the caller's outside the bad sessions) has no Sleep Study cause to
+        # confirm or refute. One it did flag keeps its verdict, however the
+        # point was asked for.
+        if not report_flagged(p):
+            agree_of[i] = NOT_FLAGGED
         factors_of[i] = contributing_factors(findings[i])
         full[i] = reports.get(i) or findings[i]
     causes = {}
@@ -1975,7 +3311,9 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         agree_counts[agree_of[p["index"]]] = agree_counts.get(agree_of[p["index"]], 0) + 1
     hypotheses = {}
     for p in points:
-        hypotheses.setdefault(_hypothesis(p.get("html_verdict")), []).append(p)
+        key = NOT_FLAGGED if not report_flagged(p) else _hypothesis(p.get("html_verdict"))
+        hypotheses.setdefault(key, []).append(p)
+    unflagged = len(hypotheses.get(NOT_FLAGGED, []))
 
     # ── Actions, merged across sessions ──
     # Each session's own recommendations, grouped by the cause or follow-up
@@ -2034,10 +3372,14 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                   + f": {len(ps)}/{n_checked} sessions" for name, ps in factor_rank]
         lines += [f"Driver fact '{label}': {len(ps)}/{n_checked} sessions" for label, ps in fact_hits]
         lines += [f"Wake-cause category {name}: {len(ps)}/{n_checked} sessions" for name, ps in ranked]
-        lines += [f"Sleep Study verdict {k}: {v}/{n_checked}" for k, v in agree_counts.items()]
+        lines += [f"Sleep Study verdict {k}: {v}/{n_checked}" for k, v in agree_counts.items() if k != NOT_FLAGGED]
+        if agree_counts.get(NOT_FLAGGED):
+            lines.append(f"Sessions the caller asked for, not flagged by Sleep Study: {agree_counts[NOT_FLAGGED]}/"
+                         f"{n_checked}. Sleep Study raised no cause for them: do not call it confirmed or refuted.")
         for p in points:
+            flagged = report_flagged(p)
             line = (f"Session {p['session_id']} SW DRIPS {_pct(p['sw_drip_pct'])}; Sleep Study: "
-                    f"{p.get('html_verdict', '')}; ")
+                    + (f"{p.get('html_verdict', '')}; " if flagged else "not flagged (asked for by the caller); "))
             if p["index"] in findings:
                 line += f"driver log: {_short_detail(findings[p['index']], 320)}"
             else:
@@ -2070,12 +3412,16 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         conclusion = "No driver logs were checked; this report reflects the Sleep Study evidence only."
 
     # ── Header ──
+    drains = [p["standby_context"]["drain"]["mw"] for p in points
+              if (p.get("standby_context") or {}).get("drain", {}).get("status") == "ok"]
+    drain_stat = ((f"{sum(drains) / len(drains):,.0f} mW", f"avg drain per hour · {len(drains)} battery session(s)")
+                  if drains else ("n/a", "avg drain per hour · not measurable (on AC, or simulated battery)"))
     if all_system:
         worst = [g["worst_sw"] for g in sessions["groups"] if g.get("worst_sw") is not None]
         stats = [("Not needed", "driver log check"),
                  (_pct(min(worst)) if worst else "N/A", "lowest SW DRIPS"),
                  (_short_detail(top_group["blocker"], 40) if top_group else "—", "leading blocker"),
-                 (sessions["system"], "system sessions")]
+                 (sessions["system"], "system sessions"), drain_stat]
         kicker, subtitle = ("MODERN STANDBY · PLATFORM ISSUE",
                             "No wireless session to explain: every bad session is blocked outside the wireless driver.")
     else:
@@ -2088,16 +3434,22 @@ def summarize_run(source: str, points: list[dict], findings: dict,
             lead_label = f"leading cause · {len(lead_ps)}/{n_checked} sessions"
         else:
             lead_name, lead_label = "—", "top root cause"
-        judged = sum(v for k, v in agree_counts.items() if k != "unclear")
+        judged = sum(v for k, v in agree_counts.items() if k not in ("unclear", NOT_FLAGGED))
         held = agree_counts.get("confirmed", 0) + agree_counts.get("partly", 0)
+        held_stat = ((f"{held} / {judged}", "Sleep Study cause held (fully or partly)") if judged else
+                     ("—", "No report cause to verify") if unflagged else
+                     ("—", "Sleep Study cause held (fully or partly)"))
         stats = [(lead_name, lead_label),
                  (f"{n_checked} / {len(points)}", "sessions checked"),
-                 (f"{held} / {judged}" if judged else "—", "Sleep Study cause held (fully or partly)"),
+                 held_stat,
                  (sessions["system"], "system sessions") if sessions["system"]
-                 else (len(factor_rank), "driver-level causes found")]
+                 else (len(factor_rank), "driver-level causes found"),
+                 drain_stat]
         kicker = "MODERN STANDBY · DRIVER LOG CORRELATION"
-        subtitle = (f"{sessions['bad_total']} bad session(s) on battery · {len(points)} wireless analysed · "
-                    f"{sessions['system']} system")
+        subtitle = (f"{sessions['bad_total']} bad session(s) on battery · {len(points)} wireless analysed"
+                    + (f" · {unflagged} caller-selected session{'s' if unflagged != 1 else ''}"
+                       if unflagged else "")
+                    + f" · {sessions['system']} system")
     out = ['<section class="ss-report">',
            '  <header class="ss-report-hero">',
            f'    <div class="ss-report-kicker">{kicker}</div>',
@@ -2165,7 +3517,10 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         out += ['  <section class="ss-report-section">',
                 heading("CROSS-CHECK", "Sleep Study vs driver log", "what each one can see")]
         for hyp, ps in sorted(hypotheses.items(), key=lambda kv: -len(kv[1])):
-            saw = [f'Suspected <b>{esc(hyp or "no clear cause")}</b> in {len(ps)}/{len(points)} session(s)']
+            saw = ([f'<b>Did not flag</b> {len(ps)}/{len(points)} session(s): the caller asked for them '
+                    '(a forced session, an issue time or a window), so there is no Sleep Study cause to check']
+                   if hyp == NOT_FLAGGED else
+                   [f'Suspected <b>{esc(hyp or "no clear cause")}</b> in {len(ps)}/{len(points)} session(s)'])
             shares = [re.search(r"(\d+)% of ([a-z ]+)\)", str(p.get("html_verdict") or "")) for p in ps]
             shares = [m for m in shares if m]
             app = re.search(r"\(([^)]+)\)", hyp or "")
@@ -2196,12 +3551,13 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                     if here:
                         adds.append(f'{esc(label)} · {len(here)}/{len(judged_here)}')
                 counts = {k: sum(1 for p in judged_here if agree_of[p["index"]] == k)
-                          for k in ("confirmed", "partly", "refuted", "unclear")}
+                          for k in ("confirmed", "partly", "refuted", "unclear", NOT_FLAGGED)}
                 verdict = ('<div class="ss-compare-chips">'
                            + chip("Confirmed", "aligned", counts["confirmed"])
                            + chip("Partly", "review", counts["partly"])
                            + chip("Refuted", "review", counts["refuted"])
-                           + chip("Unclear", "pending", counts["unclear"]) + '</div>')
+                           + chip("Unclear", "pending", counts["unclear"])
+                           + chip("Not flagged", "pending", counts[NOT_FLAGGED]) + '</div>')
                 right = ("<ul>" + "".join(f"<li>{a}</li>" for a in adds) + "</ul>" if adds
                          else '<p class="ss-muted">No driver-level cause isolated.</p>') + verdict
             else:
@@ -2252,6 +3608,8 @@ def summarize_run(source: str, points: list[dict], findings: dict,
             if p["index"] in findings:
                 agree = agree_of[p["index"]]
                 cls = {"confirmed": "aligned", "partly": "review", "refuted": "review"}.get(agree, "pending")
+                if agree == NOT_FLAGGED:
+                    agree = "not flagged (asked for)"
                 named = factors_of[p["index"]] or [cause_of[p["index"]]]
                 cause_cell = " ".join(f'<span class="ss-cause-pill">{esc(n)}</span>' for n in named[:3])
                 agree_cell = f'<span class="ss-state-pill {cls}">{esc(agree)}</span>'

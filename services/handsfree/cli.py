@@ -7,6 +7,9 @@ Examples:
     python -m services.handsfree.cli --sso-login
     python -m services.handsfree.cli --sso-check
     python -m services.handsfree.cli --sso-refresh
+    python -m services.handsfree.cli --status        (any PC: is the server working?)
+    python -m services.handsfree.cli --report-failure "sign-in failed"
+                                                     (the scheduled wrapper: a round that could not start)
 
 This starts the application services needed by the analysis pipeline, but it
 never starts Flask, Socket.IO, a browser, or the Handsfree UI. Each owner's
@@ -21,6 +24,7 @@ import argparse
 import os
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -32,6 +36,7 @@ _SSO_REFRESH_WAIT_S = 120
 # Exit code of an owner / list-view round that stepped aside because the
 # Beacon page schedules the rounds on this machine (see main()).
 EXIT_SCHEDULED_IN_APP = 3
+EXIT_NOT_THE_SERVER = 5      # --schedule-check: another machine is the registered server
 
 
 def _configure_output() -> None:
@@ -82,7 +87,22 @@ def _build_parser() -> argparse.ArgumentParser:
     targets.add_argument(
         "--schedule-check",
         action="store_true",
-        help="Only read the shared settings: exit 3 when the Beacon page schedules the rounds on this machine (a CLI round must then not start, not even its sign-in check), else 0.",
+        help="Only read the shared settings: exit 3 when the Beacon page schedules the rounds on this machine, exit 5 when another machine is the registered Beacon server (a CLI round must then not start, not even its sign-in check), else 0.",
+    )
+    targets.add_argument(
+        "--claim-server",
+        action="store_true",
+        help="Make THIS machine the one Beacon server (shared setting server_host), taking the role over from the machine that holds it; an in-app schedule that is ON on that machine is switched off. Stop Beacon on the old server first.",
+    )
+    targets.add_argument(
+        "--report-failure",
+        metavar="REASON",
+        help="Record in the server's shared status record that a scheduled round could not start (its sign-in check failed, its owners file is gone), so every PC sees it instead of the round before it. Only on the registered Beacon server, and not while the Beacon page schedules the rounds there (exit 5 / 3, nothing written).",
+    )
+    targets.add_argument(
+        "--status",
+        action="store_true",
+        help="Is the Beacon server working? Reads the share only and works on any PC: the registered server, when it was last seen, what it is doing, its last round and the next one. Exit 0 = OK, 1 = needs a look or down.",
     )
     parser.add_argument(
         "--interval",
@@ -104,7 +124,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Persist dry_run=true so posting is disabled if an approve call is made.",
+        help="Persist dry_run=true in the shared settings: the server posts nothing (no auto-posted first response, no approval made on the server). A reviewer's PC has its own dry run (My settings).",
     )
     parser.add_argument(
         "--auto-post-first-response",
@@ -158,16 +178,119 @@ def _schedule_check() -> int:
     scheduled task can ask BEFORE its sign-in check opens the SSO Chrome
     profile that the in-app scheduler is using."""
     from .queue import HandsfreeShareUnavailable
-    from .scheduler import scheduled_in_app_here
+    from .scheduler import auto_scan_refusal, scheduled_in_app_here
     try:
-        reason = scheduled_in_app_here(_store().load_config())
+        cfg = _store().load_config()
     except HandsfreeShareUnavailable as e:
         print(f"[handsfree-cli] {e}", file=sys.stderr)
         return 1
+    refusal = auto_scan_refusal(cfg)
+    if refusal:
+        print(f"[handsfree-cli] round skipped: {refusal}", file=sys.stderr)
+        return EXIT_NOT_THE_SERVER
+    reason = scheduled_in_app_here(cfg)
     if reason:
         print(f"[handsfree-cli] round skipped: {reason}", file=sys.stderr)
         return EXIT_SCHEDULED_IN_APP
     print("[handsfree-cli] the Beacon page does not schedule the rounds on this machine")
+    return 0
+
+
+def _status() -> int:
+    """--status: one verdict line and the facts behind it (server_health).
+    Reads the shared folder only - no services, no Chrome - so it answers in
+    a second on any PC, not only on the server."""
+    from . import server_health
+    from .queue import HandsfreeShareUnavailable
+    try:
+        rep = server_health.report(_store())
+    except (HandsfreeShareUnavailable, OSError) as e:
+        print(f"[handsfree-cli] server status unknown: {e}", file=sys.stderr)
+        return 1
+    mark = {"ok": "OK", "warn": "CHECK", "down": "DOWN"}.get(rep["level"], "CHECK")
+    print(f"[{mark}] {rep['label']}")
+    for line in rep["lines"]:
+        print(f"    {line}")
+    return 0 if rep["level"] == "ok" else 1
+
+
+def _round_not_started(store, reason: str) -> bool:
+    """Record a CLI round that could not start as the server's last round
+    ("failed: <reason>"). The caller has checked that the rounds here are this
+    CLI's. No activity is touched: the round never ran. True when the record
+    holds it."""
+    from . import server_health
+    result = "failed: " + " ".join(str(reason or "the round did not start").split())[:300]
+    try:
+        server_health.round_finished(store, "cli", result, runner="cli")
+        return server_health.read(store).get("round_result") == result
+    except Exception as e:
+        print(f"[handsfree-cli] failed round not recorded: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+
+
+def _report_failure(reason: str) -> int:
+    """--report-failure: a scheduled round that failed before it started (the
+    wrapper's sign-in check, an owners file that is gone) is recorded as the
+    server's last round. Without it only the server's own last_status.txt
+    knows, and every other PC keeps reading the last round that worked as
+    "Server OK" - for up to a day, while no round can run.
+
+    Reads and writes the share only. Nothing is written for a round that
+    stepped aside on purpose: on a machine that is not the registered server
+    (exit 5), or while the Beacon page schedules the rounds here (exit 3)."""
+    import socket
+    from .queue import HandsfreeShareUnavailable
+    from .scheduler import auto_scan_refusal, pinned_server, scheduled_in_app_here
+    try:
+        store = _store()
+        cfg = store.load_config()
+    except (HandsfreeShareUnavailable, OSError) as e:
+        print(f"[handsfree-cli] failed round not recorded: {e}", file=sys.stderr)
+        return 1
+    refusal = auto_scan_refusal(cfg)
+    if not refusal and pinned_server(cfg) != socket.gethostname().casefold():
+        refusal = "this machine is not the registered Beacon server"
+    if refusal:
+        print(f"[handsfree-cli] failed round not recorded: {refusal}", file=sys.stderr)
+        return EXIT_NOT_THE_SERVER
+    in_app = scheduled_in_app_here(cfg)
+    if in_app:
+        print(f"[handsfree-cli] failed round not recorded: {in_app}", file=sys.stderr)
+        return EXIT_SCHEDULED_IN_APP
+    if not _round_not_started(store, reason):
+        return 1
+    print("[handsfree-cli] recorded in the server's status for every PC: the round did not start "
+          f"({' '.join(str(reason).split())[:300]})")
+    return 0
+
+
+def _claim_server() -> int:
+    """--claim-server: this machine becomes the one Beacon server. Reads and
+    writes the shared config only - no services, no Chrome."""
+    import socket
+    from .queue import HandsfreeShareUnavailable
+    from .scheduler import claim_server, pinned_server
+    try:
+        store = _store()
+        before = pinned_server(store.load_config())
+        holder = claim_server(store, take_over=True)
+    except (HandsfreeShareUnavailable, OSError, ValueError) as e:
+        print(f"[handsfree-cli] server role not claimed: {e}", file=sys.stderr)
+        return 1
+    here = socket.gethostname()
+    if holder.casefold() != here.casefold():
+        print(f"[handsfree-cli] server role not claimed: the shared config names {holder}",
+              file=sys.stderr)
+        return 1
+    if before == here.casefold():
+        print(f"[handsfree-cli] {here} already is the Beacon server; nothing changed")
+    elif before:
+        print(f"[handsfree-cli] {here} is now the Beacon server (was {before}). An in-app "
+              f"schedule that was ON on {before} is switched off: press Start on this machine. "
+              f"Beacon on {before} runs as a client from its next request on.")
+    else:
+        print(f"[handsfree-cli] {here} is now the Beacon server (nobody was registered)")
     return 0
 
 
@@ -333,13 +456,30 @@ def _load_list_views(args) -> list[str]:
     return views
 
 
+@contextmanager
+def _round_record():
+    """Report this CLI round in the server's status record on the share
+    (server_health), so every PC sees when the server last ran one."""
+    from . import server_health
+    try:
+        store = _store()
+    except Exception:
+        yield {}
+        return
+    with server_health.round_run(store, "cli", runner="cli") as outcome:
+        yield outcome
+
+
 def _run_owners(owners: list[str]) -> int:
     failures = []
-    for owner in owners:
-        print(f"[handsfree-cli] checking owner {owner!r}")
-        if _run_once(owner) != 0:
-            failures.append(owner)
-    _cleanup()
+    with _round_record() as outcome:
+        for owner in owners:
+            print(f"[handsfree-cli] checking owner {owner!r}")
+            if _run_once(owner) != 0:
+                failures.append(owner)
+        outcome["result"] = (f"failed: owner check(s) of {', '.join(failures)}" if failures
+                             else f"{len(owners)} owner(s) checked")
+        _cleanup()
     if failures:
         print("[handsfree-cli] failed owner check(s): " + ", ".join(failures))
         return 1
@@ -348,8 +488,11 @@ def _run_owners(owners: list[str]) -> int:
 
 def _run_list_views(views: list[str]) -> int:
     print("[handsfree-cli] checking list view(s) " + ", ".join(repr(v) for v in views))
-    rc = _run_once(list_views=views)
-    _cleanup()
+    with _round_record() as outcome:
+        rc = _run_once(list_views=views)
+        outcome["result"] = ("failed: list view scan" if rc else
+                             f"{len(views)} list view(s) checked")
+        _cleanup()
     return rc
 
 
@@ -364,6 +507,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _sso_refresh()
     if args.schedule_check:
         return _schedule_check()
+    if args.claim_server:
+        return _claim_server()
+    if args.status:
+        return _status()
+    if args.report_failure is not None:
+        return _report_failure(args.report_failure)
     if args.interval <= 0:
         print("[handsfree-cli] --interval must be greater than zero", file=sys.stderr)
         return 2
@@ -389,6 +538,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                   else _load_owners(args))
     except ValueError as e:
         print(f"[handsfree-cli] {e}", file=sys.stderr)
+        if args.owners_file is not None:
+            # An owners file that is gone or empty: the scheduled round did
+            # not start, and the other PCs should not read the last one as OK.
+            _report_failure(str(e))
         return 2
 
     # The shared folder first (only the config is read here): a round that
@@ -404,14 +557,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         # while the Beacon page (app.py --handsfree-role server) schedules the
         # rounds on this machine. A single explicit --case-number run is manual
         # and always allowed.
-        from .scheduler import scheduled_in_app_here
-        reason = scheduled_in_app_here(store.load_config())
+        from .scheduler import auto_scan_refusal, claim_server, scheduled_in_app_here
+        # A round is server work: with nobody registered, the machine that
+        # runs it registers (a server that only runs the scheduled task never
+        # starts the app). A registered server keeps the role.
+        claim_server(store)
+        cfg = store.load_config()
+        refusal = auto_scan_refusal(cfg)
+        if refusal:
+            print(f"[handsfree-cli] round refused: {refusal}", file=sys.stderr)
+            return 1
+        reason = scheduled_in_app_here(cfg)
         if reason:
             print(f"[handsfree-cli] round skipped: {reason}", file=sys.stderr)
             return EXIT_SCHEDULED_IN_APP
 
     print("[handsfree-cli] initializing analysis services (no web UI)")
-    _initialize_services()
+    try:
+        _initialize_services()
+    except Exception as e:
+        if args.case_number is None:      # (the role and the schedule were checked above)
+            _round_not_started(store, f"analysis services did not start: {type(e).__name__}: {e}")
+        raise
     updates = {}
     if args.owner is not None:
         updates["owner_name"] = owners[0]
@@ -463,12 +630,13 @@ def _poll(run_round, store, interval: float, *, rounds=None, sleep=time.sleep) -
     schedules the rounds on this machine the round is skipped; the loop keeps
     polling and resumes by itself once that schedule is switched off.
     `rounds` / `sleep` exist for the smoke test."""
-    from .scheduler import scheduled_in_app_here
+    from .scheduler import auto_scan_refusal, scheduled_in_app_here
     ran = turn = 0
     while rounds is None or turn < rounds:
         turn += 1
         try:
-            reason = scheduled_in_app_here(store.load_config())
+            cfg = store.load_config()
+            reason = auto_scan_refusal(cfg) or scheduled_in_app_here(cfg)
             if reason:
                 print(f"[handsfree-cli] {datetime.now():%Y-%m-%d %H:%M} round skipped: {reason}")
             else:

@@ -13,6 +13,7 @@ our own posts and never double-comment a case.
 from __future__ import annotations
 
 import html as _html
+import re
 from typing import Optional
 
 from .runner import CaseAnalysis, IncidentReport
@@ -453,9 +454,75 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
     return parts
 
 
+def _ips_question_text(value: str) -> str:
+    """Convert LLM output to readable plain text that IPS can render safely."""
+    lines: list[str] = []
+    bullet_number = 0
+    for raw in str(value or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if not line:
+            lines.append("")
+            bullet_number = 0
+            continue
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        bullet = re.match(r"^[-*+]\s+(.*)$", line)
+        if bullet:
+            bullet_number += 1
+            line = f"{bullet_number}. {bullet.group(1).strip()}"
+        elif re.match(r"^\d+\.\s+", line):
+            bullet_number = 0
+        line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
+        line = re.sub(r"__(.*?)__", r"\1", line)
+        line = re.sub(r"(?<!\w)[*_`](.*?)[*_`](?!\w)", r"\1", line)
+        line = re.sub(r"\[([^]]+)\]\(([^)]+)\)", r"\1 (\2)", line)
+        lines.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _inside_echo_section(value) -> str:
+    """Customer or AI text as it goes INSIDE the Echo section. The section is
+    cut from a public post by its marker lines (strip_echo_section), so a
+    marker that such text carries itself - a customer who quotes an earlier
+    Beacon draft, an Echo answer that does - must not read as one: it would
+    end the section early and leave the rest of it in the post. The markers
+    are respelled; the reviewer still sees what was written."""
+    text = str(value or "")
+    for marker in (ECHO_SECTION_START, ECHO_SECTION_END):
+        while marker in text:
+            text = text.replace(marker, marker.replace("===", "= = ="))
+    return text
+
+
 def compose_plain(analysis: CaseAnalysis) -> str:
     """Plain-text draft (editable in the review UI)."""
     parts: list[str] = [AI_MARKER, ""]
+
+    if analysis.mode == "question":
+        parts += [
+            "[Answer generated from Echo]",
+            "",
+            "Hello,",
+            "",
+            _ips_question_text(analysis.question_answer) if analysis.question_answer.strip()
+            else ("Beacon could not prepare a customer-facing answer to this question. "
+                  "Manual review is required."),
+            "",
+            "Thank you!",
+            "",
+            ECHO_SECTION_START,
+            "Question classification and raw Echo response. For the reviewer only — "
+            "do NOT copy this section into a reply the customer can see.",
+            "",
+            "Original customer question:",
+            _inside_echo_section(analysis.customer_question).strip() or "(missing)",
+            "",
+            "Raw Echo answer:",
+            _inside_echo_section(analysis.question_echo_answer).strip() or "(no answer returned)",
+        ]
+        if analysis.question_error:
+            parts += ["", "Question-answering error:", _inside_echo_section(analysis.question_error)]
+        parts.append(ECHO_SECTION_END)
+        return "\n".join(parts).strip() + "\n"
 
     if analysis.mode in ("request_logs", "request_info", "first_response"):
         # Customer-facing first-response family: tagged so the approve-time
@@ -608,7 +675,7 @@ def _echo_section_lines(analysis: CaseAnalysis) -> list[str]:
     body: list[str] = []
     adv = getattr(analysis, "echo_advice", None) or {}
     if adv.get("status") == "answered" and adv.get("answer"):
-        ans = str(adv["answer"]).strip()
+        ans = _inside_echo_section(adv["answer"]).strip()
         if len(ans) > 1500:
             ans = ans[:1500] + " …[truncated — full text in analysis details]"
         body += ["Echo knowledge base — suggested next steps (for reference):", ans, ""]
@@ -619,7 +686,7 @@ def _echo_section_lines(analysis: CaseAnalysis) -> list[str]:
         for ins in answered:
             head = (f"Assert {ins.get('code')}" if ins.get("kind") == "assert"
                     else "Yellow bang")
-            answer = str(ins["answer"]).strip()
+            answer = _inside_echo_section(ins["answer"]).strip()
             if len(answer) > 1500:
                 answer = answer[:1500] + " …[truncated — full text in analysis details]"
             body.append(f"[{head}] {answer}")
@@ -635,12 +702,14 @@ def _echo_section_lines(analysis: CaseAnalysis) -> list[str]:
 def strip_echo_section(plain_text: str) -> str:
     """Remove the Echo section (start marker to end marker, or to the end of
     the text when the reviewer deleted the end marker) from a draft body.
-    Applied before anything posts customer-visible."""
+    Applied before anything posts customer-visible. The section ends at the
+    LAST end marker: text inside it that carries the marker (compose respells
+    it, a reviewer may paste it) never leaves internal lines behind."""
     text = str(plain_text or "")
     start = text.find(ECHO_SECTION_START)
     if start < 0:
         return text
-    end = text.find(ECHO_SECTION_END, start)
+    end = text.rfind(ECHO_SECTION_END, start)
     tail = text[end + len(ECHO_SECTION_END):] if end >= 0 else ""
     out = text[:start].rstrip()
     if tail.strip():

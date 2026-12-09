@@ -127,10 +127,126 @@ def smoke_soql() -> None:
     except PostUnsupported as e:
         check("S1.j public refused when no public comment type is configured at all",
               "public_extra_fields" in str(e), str(e))
-    check("S1.k customer-updates SOQL has no LIMIT unless asked (caller pages)",
-          "LIMIT" not in build_customer_updates_soql(["500A"], "2026-10-05T00:00:00Z")
+    update_query = build_customer_updates_soql(["500A"], "2026-10-05T00:00:00Z")
+    check("S1.k customer-updates SOQL has no LIMIT unless asked (caller pages); customer authors only",
+          "LIMIT" not in update_query
           and build_customer_updates_soql(["500A"], "2026-10-05T00:00:00Z", limit=7)
-          .endswith("LIMIT 7"))
+          .endswith("LIMIT 7")
+          and "'Agent'" not in update_query and "'FAE'" not in update_query
+          and "'Partner - Agent'" in update_query,
+          update_query)
+
+    class _UpdateResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"done": True, "records": [
+                {"Core_IPS_Case__c": "500A", "CreatedDate": "2026-11-25T10:00:00Z",
+                 "Core_IPS_Comment_Author_Type__c": "Agent",
+                 "Core_IPS_Rich_Comment__c": "Human test update"},
+                {"Core_IPS_Case__c": "500A", "CreatedDate": "2026-11-25T11:00:00Z",
+                 "Core_IPS_Comment_Author_Type__c": "Agent",
+                 "Core_IPS_Rich_Comment__c": "[AI-Avatar preliminary analysis] generated"},
+            ]}
+
+    update_ips = IpsClient.__new__(IpsClient)
+    update_ips._request = lambda *args, **kwargs: _UpdateResp()
+    updates = update_ips.find_customer_updates(["500A"], "2026-11-25T00:00:00Z")
+    check("S1.l SOQL no longer requests Agent/FAE updates",
+          updates == {"500A": "2026-11-25T11:00:00Z"}, str(updates))
+
+
+def smoke_request_classifier() -> None:
+    print("[S2P] Request classifier POC")
+    import types
+    from .case_reader import READER_PROMPT, read_case_history
+
+    base = {
+        "clean_description": "classification probe",
+        "issue_times": [],
+        "missing_info": [],
+        "issue_domain": "Others",
+        "issue_subcategory": "",
+        "action_owner": "intel",
+        "next_action": "classify only",
+    }
+
+    def classify(request_type, question="", *, description="x", comments=None,
+                 trigger_update="", attachment_list=None):
+        captured = []
+        replies = iter([
+            json.dumps({"request_type": request_type, "customer_question": question}),
+            json.dumps(base),
+        ])
+        fake = types.SimpleNamespace(chat=lambda messages, system_content=None:
+                                     (captured.append(messages[0]["content"])
+                                      or next(replies)))
+        result = read_case_history(
+            fake, subject="classification POC", description=description,
+            comments=comments or [], attachment_list=attachment_list or [],
+            trigger_update=trigger_update)
+        return result, captured
+
+    result, prompts = classify("question", "Does this module support MLO?",
+                              description="old description",
+                              comments=[["1", "Partner", "Does this module support MLO?"]])
+    check("S2P.a question type and verbatim question from isolated latest update",
+          result["request_type"] == "question"
+          and result["customer_question"] == "Does this module support MLO?"
+          and "CUSTOMER UPDATE" in prompts[0]
+          and "old description" not in prompts[0]
+          and result["request_source"]["text"] == "Does this module support MLO?",
+          str(result))
+
+    mixed, _ = classify("mixed", "New logs attached. Is this fixed in the next release?")
+    check("S2P.b mixed remains explicit for caller-side debug policy",
+          mixed["request_type"] == "mixed"
+          and mixed["customer_question"].startswith("New logs attached"), str(mixed))
+
+    unknown, _ = classify("unexpected", "should not survive")
+    check("S2P.c unknown value fails closed to debug",
+          unknown["request_type"] == "debug" and unknown["customer_question"] == "",
+          str(unknown))
+
+    bsod, _ = classify("question", "Why did the system crash?",
+                       description="Blue screen after resume")
+    check("S2P.d BSOD wording forces debug",
+          bsod["request_type"] == "debug" and bsod["customer_question"] == "",
+          str(bsod))
+
+    fallback, _ = classify("debug", description="Description-only request")
+    check("S2P.e no customer comment falls back to description",
+          fallback["request_source"]["kind"] == "description"
+          and fallback["request_source"]["text"] == "Description-only request",
+          str(fallback.get("request_source")))
+    exact, exact_prompts = classify(
+        "question", "Latest exact question?", trigger_update="2026-11-25T11:00:00Z",
+        comments=[["2026-11-25 10:00:00", "Partner", "Earlier debug log"],
+                  ["2026-11-25 11:00:00", "Customer", "Latest exact question?"]],
+        attachment_list=[["old_debug.zip", "url", ["11/25/2026 10:30", "old"]]])
+    check("S2P.f auto update timestamp selects the exact comment; old context stays out of classifier",
+          exact["request_source"]["matched_trigger"] is True
+          and exact["request_source"]["text"] == "Latest exact question?"
+          and "old_debug.zip" not in exact_prompts[0]
+          and "Earlier debug log" not in exact_prompts[0]
+          and "old_debug.zip" in exact_prompts[1],
+          str(exact.get("request_source")))
+    lagged, _ = classify(
+        "question", "Synced latest question?", trigger_update="2026-11-25T12:00:00Z",
+        comments=[["2026-11-25 11:00:00", "Customer", "Synced latest question?"]])
+    check("S2P.f2 unsynced trigger falls back to latest customer comment",
+          lagged["request_source"]["matched_trigger"] is False
+          and lagged["request_source"]["text"] == "Synced latest question?",
+          str(lagged.get("request_source")))
+
+    test_comments = [["1", "Customer", "Original customer question"],
+                     ["2", "Agent", "Intel test comment"]]
+    customer_source, _ = classify("question", comments=test_comments)
+    check("S2P.g Intel Agent/FAE comments are not classification sources",
+          customer_source["request_source"]["author"] == "Customer"
+          and customer_source["request_source"]["text"] == "Original customer question",
+          str(customer_source.get("request_source")))
 
 
 # ---------------------------------------------------------------- S2
@@ -495,6 +611,94 @@ def smoke_runner(tmp: Path) -> None:
 
         r = runner_mod.HandsfreeRunner(
             progress_cb=lambda s, d: print(f"    · {s}: {d}"))
+
+        from . import echo_client as echo_mod
+        saved_chat = fake_llm.chat_text
+        saved_question_answer = echo_mod.answer_customer_question
+        try:
+            question_reader = json.dumps({
+                "clean_description": "Customer asks about MLO support.",
+                "issue_times": [], "missing_info": [], "action_owner": "Intel",
+                "next_action": "Intel to answer the support question",
+                "request_type": "question",
+                "customer_question": "Is MLO supported on this module?",
+            })
+            fake_llm.chat_text = lambda messages, system_content=None: (
+                "MLO is supported on the applicable configuration."
+                if "Rewrite the raw Echo" in messages[0]["content"] else question_reader)
+            echo_mod.answer_customer_question = lambda **kwargs: {
+                "status": "answered", "answer": "Internal source document: MLO guide",
+                "error": ""}
+            question_analysis = r.analyze_case("01234567")
+            question_stages = [stage.name for stage in question_analysis.stages]
+            check("S4.q classified question stops before driver/log analysis and keeps a safe draft answer",
+                  question_analysis.mode == "question"
+                  and question_analysis.request_type == "question"
+                  and question_analysis.question_answer.startswith("MLO is supported")
+                  and question_analysis.question_echo_answer.startswith("Internal source")
+                  and "answer_question" in question_stages
+                  # category work runs BEFORE the question branch, so a question
+                  # case carries the same category fields as a debug case
+                  and question_stages.index("triage")
+                  < question_stages.index("read_case_history")
+                  < question_stages.index("answer_question")
+                  and bool(question_analysis.issue_domain)
+                  and "driver_check" not in question_stages
+                  and "download" not in question_stages
+                  and "decode_etl" not in question_stages
+                  and "agent_analysis" not in question_stages,
+                  f"mode={question_analysis.mode} stages={question_stages} "
+                  f"answer={question_analysis.question_answer!r}")
+        finally:
+            fake_llm.chat_text = saved_chat
+            echo_mod.answer_customer_question = saved_question_answer
+
+        # The case reader does not answer (case 01040781, 2026-12-08: the LLM
+        # gateway said "Model ... not found" for a few minutes). That is a
+        # failed run, never "the case states no issue time".
+        reader_calls: list = []
+        def _gateway_down(messages, system_content=None):
+            reader_calls.append(str(system_content or ""))
+            raise RuntimeError("Error code: 404 - Model claude-4-6-sonnet not found")
+        saved_wait = runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S
+        fake_llm.chat_text = _gateway_down
+        runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S = 0
+        try:
+            down = r.analyze_case("01234567")
+        finally:
+            fake_llm.chat_text = saved_chat
+            runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S = saved_wait
+        down_stages = [stage.name for stage in down.stages]
+        check("S4.r a case reader that does not answer is a failed run (mode error, the reason kept, "
+              "one retry), not a request-info draft; nothing after the reader runs",
+              down.mode == "error" and "did not answer" in down.error
+              and "claude-4-6-sonnet not found" in down.error
+              and sum(1 for c in reader_calls if "meticulous" in c) == 2
+              and not down.missing_info
+              and "check_case_info" not in down_stages and "download" not in down_stages,
+              f"mode={down.mode} error={down.error!r} stages={down_stages} "
+              f"reader calls={sum(1 for c in reader_calls if 'meticulous' in c)}")
+        back = r.analyze_case("01234567")
+        check("S4.r2 the same case analyses normally once the reader answers again",
+              back.mode != "error" and bool(back.case_reader.get("clean_description")),
+              f"mode={back.mode} error={back.error!r}")
+
+        # Upload stamps as IPS sends them (UTC, with seconds).
+        uploads = [["WRT.zip", "u1", ["2026-12-04 06:29:04", "WRT and TSS related logs"]],
+                   ["WRT_2.zip", "u2", ["2026-12-08 01:10:33", "new capture"]],
+                   ["notes.txt", "u3", ["2026-12-08 02:00:00", ""]]]
+        newest = runner_mod._pick_latest_archive(uploads)
+        check("S4.s the newest archive is picked from stamps that carry seconds (it was the first "
+              "in the list, the oldest upload)",
+              newest is not None and newest[0] == "WRT_2.zip", str(newest and newest[0]))
+        from datetime import datetime as _utc_dt
+        parse_ts = runner_mod._parse_attachment_timestamp
+        check("S4.s2 the ledger's analysis time is compared with uploads in one clock (UTC): "
+              "20:49 +08:00 is 12:49, before an upload stamped 14:00",
+              parse_ts("2026-12-07T20:49:24+08:00") == _utc_dt(2026, 12, 7, 12, 49, 24)
+              and parse_ts("2026-12-07 14:00:00") > parse_ts("2026-12-07T20:49:24+08:00")
+              and parse_ts("2026-12-07T12:37:50.000+00:00") == _utc_dt(2026, 12, 7, 12, 37, 50),
+              f"{parse_ts('2026-12-07T20:49:24+08:00')} {parse_ts('2026-12-07 14:00:00')}")
 
         # BT cases must inspect extracted contents before triage-only exit.
         # This matches Avatar's local-upload rule: ibtpci-/ibtusb- ETLs are
@@ -1502,6 +1706,40 @@ def smoke_orchestrator(tmp: Path) -> None:
         check("S5.0b claim holder names the signed-in reviewer",
               orch._reviewer_id({"name": "Smoke Reviewer"}).startswith("Smoke Reviewer ("))
 
+        from .runner import CaseAnalysis
+        orig_runner = orch.HandsfreeRunner
+        question_trigger_updates = []
+
+        class _QuestionRunner:
+            def __init__(self, **kwargs):
+                pass
+
+            def analyze_case(self, case_nbr, case_ctx=None, trigger_update=""):
+                question_trigger_updates.append(trigger_update)
+                return CaseAnalysis(
+                    case_nbr=case_nbr, case_id="500QUESTION", mode="question", ok=True,
+                    subject="MLO support", request_type="question",
+                    customer_question="Is MLO supported?",
+                    question_answer="MLO is supported on the applicable configuration.",
+                    question_echo_answer="Internal source: MLO guide, case 123",
+                    question_rewrite_status="answered")
+
+        try:
+            orch.HandsfreeRunner = _QuestionRunner
+            question_rec = orch._analyze_and_enqueue(
+                store, "09888800", case_id="500QUESTION", owner_name="Smoke Reviewer",
+                trial=True, trigger_update="2026-11-25T11:00:00Z")
+            question_drafts = [d for d in store.list_drafts(include_closed=True)
+                               if d.get("case_nbr") == "09888800"]
+            check("S5.q question creates one review draft, no first response, and receives the exact trigger update",
+                  question_rec["mode"] == "question" and len(question_drafts) == 1
+                  and question_trigger_updates == ["2026-11-25T11:00:00Z"]
+                  and "MLO is supported" in question_rec["draft_plain"]
+                  and "Internal source" in question_rec["draft_plain"],
+                  f"count={len(question_drafts)} draft={question_rec['draft_plain'][:300]!r}")
+        finally:
+            orch.HandsfreeRunner = orig_runner
+
         # An existing AI analysis comment no longer blocks another analysis
         # (one per round), and a scan failure never aborts a post.
         _Ips.comments = [{"Id": "C1", "Core_IPS_Rich_Comment__c": AI_MARKER + " earlier"}]
@@ -1642,6 +1880,9 @@ def smoke_orchestrator(tmp: Path) -> None:
                                             checklist_fills=fills or missing))
             return store.get(rec["draft_id"]), len(_Ips.posted) - before
 
+        rec, n = auto("09999991", "question")
+        check("S5.h0 question drafts never enter first-response auto-post",
+              n == 0 and rec["status"] == "pending_review", rec["status"])
         rec, n = auto("09999990", "request_logs")
         check("S5.h auto-post off by default: first-round request left for review",
               n == 0 and rec["status"] == "pending_review", rec["status"])
@@ -1735,7 +1976,7 @@ def smoke_auto_scan(tmp: Path) -> None:
     q2 = build_customer_updates_soql(["500A", "500B"], "2026-10-05T00:00:00Z")
     check("S16.b customer-updates SOQL: bounded by case ids, time and customer authors",
           "IN ('500A', '500B')" in q2 and "CreatedDate > 2026-10-05T00:00:00Z" in q2
-          and "'Partner'" in q2 and "'Agent'" not in q2, q2)
+          and "'Partner'" in q2 and "'Agent'" not in q2 and "'FAE'" not in q2, q2)
     try:
         build_customer_updates_soql(["500A"], "yesterday")
         check("S16.c bad since rejected", False)
@@ -1939,8 +2180,36 @@ def smoke_echo_kb() -> None:
     print("[S7] Echo KB client (detection + insights, no network)")
     from .runner import CaseAnalysis, IncidentReport
     from .composer import compose_plain
-    from .echo_client import (EchoUnavailable, find_assert_evidence,
-                              collect_echo_insights)
+    from .echo_client import (EchoUnavailable, answer_customer_question,
+                              find_assert_evidence, collect_echo_insights)
+
+    customer_queries: list[str] = []
+    customer_echo = answer_customer_question(
+        request_type="question", question="Which DSM value enables UHB?",
+        subject="BIOS DSM question", radio="bt",
+        ask=lambda prompt: (customer_queries.append(prompt) or
+                            "Use Function 3. Sources: doc 123, Table 4."))
+    skipped_echo = answer_customer_question(
+        request_type="mixed", question="Logs attached; which value?",
+        ask=lambda prompt: (_ for _ in ()).throw(AssertionError("Echo must be skipped")))
+    down_echo = answer_customer_question(
+        request_type="question", question="Which DSM value?",
+        ask=lambda prompt: (_ for _ in ()).throw(EchoUnavailable("backend down")))
+    check("S7.p1 classified question includes original text, subject and Bluetooth",
+          customer_echo["status"] == "answered"
+          and "doc 123, Table 4" in customer_echo["answer"]
+          and len(customer_queries) == 1
+          and "Which DSM value enables UHB?" in customer_queries[0]
+          and "BIOS DSM question" in customer_queries[0]
+          and "Intel Bluetooth" in customer_queries[0]
+          and "document number" in customer_queries[0]
+          and "section, table, figure, or page" in customer_queries[0], str(customer_echo))
+    check("S7.p2 mixed skips Echo and an outage preserves a non-fatal status",
+          skipped_echo["status"] == "skipped"
+          and down_echo["status"] == "unavailable"
+          and down_echo["answer"] == ""
+          and "backend down" in down_echo["error"],
+          f"skipped={skipped_echo} down={down_echo}")
 
     a = CaseAnalysis(case_nbr="01234567", mode="full", ok=True,
                      clean_description="WiFi dies during roam")
@@ -3132,7 +3401,7 @@ def smoke_email_intake(tmp: Path) -> None:
         ctxs: list = []
 
         def _fake_analyze(store_, case_nbr, case_id="", subject="", owner_name="", trial=None,
-                          case_ctx=None, source="ips"):
+                          case_ctx=None, source="ips", trigger_update=""):
             ran.append(case_nbr)
             ctxs.append((case_nbr, source, case_ctx))
             rec = store_.enqueue(case_nbr=case_nbr, case_id="", subject=subject or "IPS subject " + case_nbr,
@@ -3335,8 +3604,10 @@ def smoke_server_role(tmp: Path) -> None:
             sch.configure(True, "4h")
             check("S21.b client: Start refused", False, "no ValueError")
         except ValueError as e:
-            check("S21.b client: Start refused with the server hint",
-                  "client" in str(e) and "--handsfree-role server" in str(e), str(e))
+            check("S21.b client: Start refused - the text says the server starts the rounds and "
+                  "does not tell a user how to start as one",
+                  "client" in str(e) and "Beacon server" in str(e)
+                  and "--handsfree-role" not in str(e) and "--server" not in str(e), str(e))
         st_c = sch.status()
         check("S21.b2 client status: can_schedule False, no host yet, Stop still allowed",
               st_c["role"] == "client" and st_c["can_schedule"] is False and st_c["host"] == ""
@@ -3371,19 +3642,16 @@ def smoke_server_role(tmp: Path) -> None:
         app_config.avatarfiles_dir = str(files_dir)
         try:
             status_file.write_text("2026-11-04 02:00 OK\nlog: x.log\n", encoding="utf-8")
-            try:
-                sch.configure(True, "4h", owners=["Ann"])
-                check("S21.c3 Start refused while the CLI status file is fresh", False, "no ValueError")
-            except ValueError as e:
-                check("S21.c3 Start refused while the CLI status file is fresh (names the run)",
-                      "Task Scheduler CLI" in str(e) and "2026-11-04 02:00 OK" in str(e)
-                      and store.load_config().get("auto_check_enabled") is False
-                      and sch.status()["cli_last_run"] == "2026-11-04 02:00 OK", str(e))
+            st_fresh = sch.configure(True, "4h", owners=["Ann"])
+            check("S21.c3 a fresh CLI status file no longer blocks Start; the page still sees it",
+                  st_fresh["enabled"] is True and st_fresh["cli_last_run"] == "2026-11-04 02:00 OK",
+                  str({k: st_fresh.get(k) for k in ("enabled", "cli_last_run")}))
+            sch.configure(False, "4h")
             import os as _os, time as _time
             old = _time.time() - 2 * 24 * 3600
             _os.utime(status_file, (old, old))
             st_old = sch.configure(True, "4h", owners=["Ann"])
-            check("S21.c4 a status file older than a day no longer blocks Start",
+            check("S21.c4 a status file older than a day is no longer reported",
                   st_old["enabled"] is True and st_old["cli_last_run"] == "")
             # the CLI side: an owner round steps aside while the page owns the schedule here
             from .scheduler import scheduled_in_app_here
@@ -3401,6 +3669,77 @@ def smoke_server_role(tmp: Path) -> None:
         finally:
             app_config.avatarfiles_dir = orig_files_dir
 
+        # --- c6) server_host pins the automatic scans to one machine ----------
+        store.save_config({"server_host": "Another-Box"})
+        refusal = sch.auto_scan_refusal()
+        can_other = sch.can_schedule_here()
+        status_other = sch.status()["scan_refusal"]
+        refused = []
+        for enabled in (True, False):
+            try:
+                sch.configure(enabled, "4h", owners=["Ann"])
+                refused.append("")
+            except ValueError as e:
+                refused.append(str(e))
+        store.save_config({"server_host": sch._this_host().upper()})
+        here = (sch.auto_scan_refusal(), sch.can_schedule_here())
+        status_here = sch.status()["scan_refusal"]
+        store.save_config({"server_host": ""})
+        check("S21.c6 server_host names another machine: no automatic scan here (Start and Stop refused, "
+              "the refusal names the server and points to Analyze this case); the named machine "
+              "(any letter case) and an unset server_host may scan; the status carries the refusal "
+              "for the page (it hides Max cases per run)",
+              "another-box" in refusal and "Analyze this case" in refusal and can_other is False
+              and refused == [refusal, refusal] and here == ("", True) and sch.auto_scan_refusal() == ""
+              and status_other == refusal and status_here == "" and sch.status()["scan_refusal"] == "",
+              f"refusal={refusal!r} can={can_other} refused={refused} here={here} "
+              f"status={status_other!r}/{status_here!r}")
+
+        # --- c6b) a registration that cannot be read is not "nobody is registered" ---
+        import json as _json
+        from . import local_settings as local_mod
+        from .queue import CONFIG_UNREADABLE, HandsfreeStore as _Store
+        store.save_config({"server_host": "Another-Box"})          # the role was taken over
+        saved_config = store.config_path.read_bytes()
+        store.config_path.write_bytes(b'{"server_host": ')         # cannot be read
+        cfg_bad = store.load_config()
+        unread = (sch.auto_scan_refusal(), sch.can_schedule_here(), sch.registration_unverified(),
+                  sch.server_only_refusal(), sch.run_requests(), sch.pinned_server())
+        eff_bad = local_mod.effective_config(store)
+        store.config_path.write_bytes(saved_config)                # readable again
+        back = (sch.registration_unverified(), sch.auto_scan_refusal(), sch.can_schedule_here())
+        away = _Store(tmp / "handsfree_s21_away")
+        away.config_path = tmp / "handsfree_s21_share_is_away" / "config.json"
+        cfg_away = away.load_config()
+        cfg_fresh = _Store(tmp / "handsfree_s21_fresh").load_config()
+        store.save_config({"server_host": "", CONFIG_UNREADABLE: "a mark, not a setting"})
+        on_disk = _json.loads(store.config_path.read_text(encoding="utf-8"))
+        check("S21.c6b a shared config that cannot be read (not JSON, or its folder is away) is marked "
+              "unreadable and names no server - and that is a refusal, not 'no server registered': "
+              "no scan, no schedule, no request served, and the refusal says the settings cannot be "
+              "read; posting is off on this PC meanwhile; once it reads again the registered server "
+              "counts as before; a store with no config yet is simply unset; the mark is never saved",
+              bool(cfg_bad.get(CONFIG_UNREADABLE)) and not cfg_bad.get("server_host")
+              and "cannot be read right now" in unread[0] and unread[1] is False
+              and unread[2] == unread[0] and unread[3] == unread[0] and unread[4] == 0 and unread[5] == ""
+              and eff_bad["dry_run"] is True and "could not be read" in eff_bad.get("local_settings_error", "")
+              and back[0] == "" and "another-box" in back[1] and back[2] is False
+              and bool(cfg_away.get(CONFIG_UNREADABLE)) and CONFIG_UNREADABLE not in cfg_fresh
+              and CONFIG_UNREADABLE not in on_disk and on_disk["server_host"] == ""
+              and sch.auto_scan_refusal() == "" and sch.can_schedule_here() is True,
+              f"bad={cfg_bad.get(CONFIG_UNREADABLE)!r} unread={unread} eff={eff_bad.get('dry_run')}/"
+              f"{eff_bad.get('local_settings_error', '')[:50]!r} back={back} "
+              f"away={cfg_away.get(CONFIG_UNREADABLE)!r} fresh={CONFIG_UNREADABLE in cfg_fresh} "
+              f"disk={sorted(k for k in on_disk if k.startswith('_'))}")
+
+        # --- c7) a server started at boot waits for the shares and the network ---
+        answers = [["keys share unreachable", "no route to Snowflake"], ["keys share unreachable"], []]
+        naps: list = []
+        attempts = sch.wait_until_server_can_boot(check=lambda: answers.pop(0),
+                                                  sleep=naps.append, interval_s=7)
+        check("S21.c7 boot wait: re-checks until nothing is missing, sleeping between checks",
+              attempts == 3 and naps == [7, 7] and answers == [], f"attempts={attempts} naps={naps}")
+
         # --- d) _tick: only the pinned host runs the due round --------------
         ran: list = []
         sch.run_once = lambda trigger="manual", on_start=None: ran.append(trigger) or {"ok": True}
@@ -3414,14 +3753,17 @@ def smoke_server_role(tmp: Path) -> None:
         t_client = sch._tick()
         set_role("server")
         t_here = sch._tick()
-        store.save_config({"auto_next_run_at": future})
+        store.save_config({"server_host": "another-box"})
+        t_pinned = sch._tick()
+        store.save_config({"server_host": "", "auto_next_run_at": future})
         t_early = sch._tick()
         store.save_config({"auto_next_run_at": past, "auto_check_enabled": False})
         t_off = sch._tick()
-        check("S21.d _tick: another host / a client / not yet due / disabled -> nothing; "
-              "this server with a due round -> one scheduled run",
-              (t_other, t_client, t_here, t_early, t_off) == (False, False, True, False, False)
-              and ran == ["scheduled"], f"{(t_other, t_client, t_here, t_early, t_off)} ran={ran}")
+        check("S21.d _tick: another host / a client / pinned to another server_host / not yet due / "
+              "disabled -> nothing; this server with a due round -> one scheduled run",
+              (t_other, t_client, t_here, t_pinned, t_early, t_off) == (False, False, True, False, False, False)
+              and ran == ["scheduled"],
+              f"{(t_other, t_client, t_here, t_pinned, t_early, t_off)} ran={ran}")
         sch.run_once = orig_run_once
 
         # --- e) owners in the target and the settings -----------------------
@@ -3477,7 +3819,7 @@ def smoke_server_role(tmp: Path) -> None:
         analyzed: list = []
 
         def _fake_analyze(store_, case_nbr, case_id="", subject="", owner_name="", trial=None,
-                          case_ctx=None, source="ips"):
+                          case_ctx=None, source="ips", trigger_update=""):
             analyzed.append((case_nbr, owner_name))
             return store_.enqueue(case_nbr=case_nbr, case_id=case_id, subject=subject,
                                   draft_plain="x", draft_html="<p>x</p>", confidence=50,
@@ -3592,10 +3934,10 @@ def smoke_server_role(tmp: Path) -> None:
                                                              "owners": ["Charles", "Dana"]})
             r_get = client.get("/handsfree/auto")
             sch.configure(False, "4h")
-            check("S21.h /auto: a client gets 403 on Start (settings-only POST still fine); the server "
-                  "starts it and GET reports role/host/owners",
+            check("S21.h /auto: a client gets 403 on Start and on a settings-only POST (the round "
+                  "settings are the server's); the server starts it and GET reports role/host/owners",
                   r_client.status_code == 403 and "client" in r_client.get_json()["error"]
-                  and r_settings.status_code == 200
+                  and r_settings.status_code == 403 and "Beacon server" in r_settings.get_json()["error"]
                   and r_server.status_code == 200 and r_server.get_json()["enabled"] is True
                   and r_get.get_json()["role"] == "server" and r_get.get_json()["owners"] == ["Charles", "Dana"]
                   and r_get.get_json()["host"] == sch._this_host(),
@@ -3726,15 +4068,19 @@ def smoke_identity() -> None:
 
 # ---------------------------------------------------------------- S20
 def smoke_snowflake_reconnect() -> None:
-    print("[S20] Snowflake: an expired session is re-opened once, other errors propagate")
+    print("[S20] Snowflake: an expired session or a lost connection is re-opened once, "
+          "other errors propagate")
     import services.snowflake_service as sf
     try:
-        from snowflake.connector.errors import ProgrammingError
+        from snowflake.connector.errors import OperationalError, ProgrammingError
     except Exception:  # the connector is an app dependency; stand in if absent
         class ProgrammingError(Exception):
             def __init__(self, msg="", errno=None, sqlstate=None):
                 super().__init__(msg)
                 self.msg, self.errno, self.sqlstate = msg, errno, sqlstate
+
+        class OperationalError(ProgrammingError):
+            pass
 
     expired = ProgrammingError(msg="Authentication token has expired.  The user must "
                                    "authenticate again.", errno=390114, sqlstate="08001")
@@ -3814,6 +4160,43 @@ def smoke_snowflake_reconnect() -> None:
         except ProgrammingError as e:
             check("S20.e only one reconnect is attempted; a second expiry surfaces",
                   e.errno == 390114 and len(made) == 3, str(len(made)))
+
+        # The error a Beacon server hit on 01029305 (2026-12-01): the cached
+        # connection's route was dead and the query got no answer.
+        def _lost():
+            return OperationalError(
+                msg="Hit non-retryable SSL error, HTTPSConnectionPool(host='x.snowflakecomputing.com', "
+                    "port=443): Max retries exceeded with url: /queries/v1/query-request "
+                    "(Caused by SSLError(SSLError(\"bad handshake: SysCallError(-1, 'Unexpected EOF')\")))",
+                errno=250003, sqlstate="08006")
+        check("S20.f 250003 / an SSL handshake cut short count as a lost connection; a SQL "
+              "error and an expired session do not",
+              sf._connection_lost(_lost())
+              and sf._connection_lost(RuntimeError("('Connection aborted.', RemoteDisconnected("
+                                                   "'Remote end closed connection without response'))"))
+              and not sf._connection_lost(ProgrammingError(msg="SQL compilation error",
+                                                           errno=1003, sqlstate="42000"))
+              and not sf._connection_lost(expired))
+
+        sf._snowflake_conn = sf._snowflake_passwd = sf._snowflake_conn_mode = None
+        made.clear()
+        plan[:] = [_lost()]           # the cached connection's first query gets no answer
+        row = sf.snowflake_query("pw", "select 4", "S", fetch_mode="one")
+        check("S20.g a lost connection is dropped and the query answered by a fresh one, "
+              "which stays cached",
+              row == ("row-from", 2) and len(made) == 2 and made[0].closed
+              and sf._snowflake_conn is made[1]
+              and made[0].executed == ["select 4"] and made[1].executed == ["select 4"],
+              str((row, len(made))))
+
+        plan[:] = [_lost()]           # lost again on the fresh connection: it surfaces
+        made[1].fail_with = _lost()
+        try:
+            sf.snowflake_query("pw", "select 5", "S", fetch_mode="one")
+            check("S20.h only one reconnect is attempted; a second lost connection surfaces", False)
+        except OperationalError as e:
+            check("S20.h only one reconnect is attempted; a second lost connection surfaces",
+                  e.errno == 250003 and len(made) == 3, str(len(made)))
     finally:
         sf._connect, sf._snowflake_conn, sf._snowflake_passwd, sf._snowflake_conn_mode = saved
 
@@ -3826,8 +4209,14 @@ def smoke_chatbot_handoff(tmp: Path) -> None:
     from blueprints.handsfree import handsfree_routes as routes
     from .queue import HandsfreeStore
 
+    import os
+    import time
+    from . import handoff_cache
     store = HandsfreeStore(tmp / "handsfree_s22")
     orig = (routes._store, routes._handoff_to_log_chatbot)
+    orig_cache_root = handoff_cache.cache_root
+    cache_dir = tmp / "handsfree_s22_local" / "handoff_logs"
+    handoff_cache.cache_root = lambda: cache_dir
     calls: list = []
     routes._store = lambda: store
     routes._handoff_to_log_chatbot = lambda case_nbr, src, log_path: (
@@ -3860,10 +4249,70 @@ def smoke_chatbot_handoff(tmp: Path) -> None:
                                         "incidents": [{"sent_for_analysis": {"issue_time_log": "2026-11-01 10:00:00"}}]},
                               shared_log_path=str(shared))
         r = post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
-        check("S22.b decoded log (shared copy, not the server-local path) -> the Log Chatbot",
+        local = cache_dir / "01000003" / "log" / "decoded.txt"
+        check("S22.b decoded log (shared copy, not the server-local path) -> the Log Chatbot, "
+              "opened from this PC's copy of it",
               r.status_code == 200 and r.get_json()["mode"] == "log"
-              and calls[-1] == ("log", "01000003", str(shared)),
+              and calls[-1] == ("log", "01000003", str(local))
+              and local.read_text(encoding="utf-8") == "log"
+              and shared.read_text(encoding="utf-8") == "log",
               f"{r.status_code} {r.get_json()} {calls[-1]}")
+        copies: list = []
+        orig_copyfile = handoff_cache.shutil.copyfile
+        handoff_cache.shutil.copyfile = lambda a, b: (copies.append(str(a)), orig_copyfile(a, b))[1]
+        try:
+            post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
+            again = len(copies)
+            shared.write_text("the log of another capture", encoding="utf-8")
+            r = post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
+            check("S22.b3 the local copy is reused while the shared log is unchanged and "
+                  "fetched again when a re-run replaced it",
+                  again == 0 and len(copies) == 1
+                  and local.read_text(encoding="utf-8") == "the log of another capture"
+                  and calls[-1] == ("log", "01000003", str(local)),
+                  f"copies after 2nd={again} after change={len(copies)}")
+            # this PC cannot keep a copy: the hand-off still opens the shared log
+            def _disk_full(a, b):
+                raise OSError("no space left on device")
+            handoff_cache.shutil.copyfile = _disk_full
+            shared.write_text("a third capture", encoding="utf-8")
+            r = post({"case_nbr": "01000003", "draft_id": rec_b["draft_id"]})
+            check("S22.b4 no local copy possible -> the shared log is opened, as before",
+                  r.status_code == 200 and calls[-1] == ("log", "01000003", str(shared))
+                  and not list(local.parent.glob("*.part")),
+                  f"{r.status_code} {calls[-1]} {list(local.parent.iterdir())}")
+        finally:
+            handoff_cache.shutil.copyfile = orig_copyfile
+        # opening the draft fetches the copy in the background, before any click
+        shared_g = tmp / "handsfree_s22" / "logs" / "01000005" / "decoded.txt"
+        shared_g.parent.mkdir(parents=True, exist_ok=True)
+        shared_g.write_text("warm me", encoding="utf-8")
+        rec_g = store.enqueue(case_nbr="01000005", case_id="500G", subject="s",
+                              draft_plain="b", draft_html="<p>b</p>", confidence=80, mode="full",
+                              analysis={"log_path": r"C:\server-only\decoded.txt"},
+                              shared_log_path=str(shared_g))
+        local_g = cache_dir / "01000005" / "log" / "decoded.txt"
+        r = client.get(f"/handsfree/queue/{rec_g['draft_id']}")
+        deadline = time.time() + 10
+        while not local_g.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        r2 = client.get(f"/handsfree/queue/{rec_a['draft_id']}")
+        check("S22.g opening a draft fetches its decoded log to this PC in the background; "
+              "a draft without a log fetches nothing",
+              r.status_code == 200 and r2.status_code == 200
+              and local_g.exists() and local_g.read_text(encoding="utf-8") == "warm me"
+              and not (cache_dir / "01000001").exists(),
+              f"{r.status_code} local={local_g.exists()}")
+        old = cache_dir / "00999999"
+        old.mkdir(parents=True, exist_ok=True)
+        (old / "log").mkdir()
+        (old / "log" / "decoded.txt").write_text("stale", encoding="utf-8")
+        long_ago = time.time() - (handoff_cache.KEEP_DAYS + 1) * 86400
+        os.utime(old, (long_ago, long_ago))
+        dropped = handoff_cache.prune()
+        check("S22.h local copies nobody opened for two weeks are dropped, the others kept",
+              dropped == 1 and not old.exists() and local_g.exists() and local.exists(),
+              f"dropped={dropped}")
         src = routes._handoff_source("01000003", rec_b["draft_id"])
         check("S22.b2 the hand-off source carries the issue time in the log's clock",
               src["issue_time_log"] == "2026-11-01 10:00:00" and src["case_id"] == "500C", str(src))
@@ -3896,6 +4345,7 @@ def smoke_chatbot_handoff(tmp: Path) -> None:
         check("S22.f a non-case number -> 400", r.status_code == 400, str(r.status_code))
     finally:
         routes._store, routes._handoff_to_log_chatbot = orig
+        handoff_cache.cache_root = orig_cache_root
 
 
 # ---------------------------------------------------------------- S23
@@ -4085,6 +4535,57 @@ def smoke_case_requests(tmp: Path) -> None:
         check("S23.b3 a client never serves requests", sch.run_requests() == 0 and runs == [])
         store._request_file("01000015", "pending").unlink()
 
+        # b4) a run that finished but could not read the case fails its request
+        app_config.handsfree_role = "server"
+        err_draft = store.enqueue(
+            case_nbr="01000018", case_id="", subject="", draft_plain="", draft_html="",
+            confidence=None, mode="error",
+            analysis={"mode": "error", "error": "case fetch failed — no subject/description",
+                      "stages": [{"name": "fetch_case", "status": "error",
+                                  "detail": "failed: OperationalError: 250003: Hit non-retryable SSL error"}]})
+
+        def fake_start_unreadable(case_nbr):
+            states[:] = [{"status": "done", "case_details": {case_nbr: {"draft_id": err_draft["draft_id"]}}}]
+            return {"ok": True, "case_nbr": case_nbr}
+        orch.start_case_run = fake_start_unreadable
+        store.request_case("01000018", requested_by="Ann")
+        sch.run_requests()
+        orch.start_case_run = fake_start
+        unreadable = {r["case_nbr"]: r for r in store.list_requests()}["01000018"]
+        check("S23.b4 a run that could not read the case (error draft) fails the request with the reason, "
+              "instead of reporting it analyzed",
+              unreadable["status"] == "done" and unreadable["ok"] is False
+              and unreadable["draft_id"] == err_draft["draft_id"]
+              and "could not read the case" in unreadable["error"] and "250003" in unreadable["error"],
+              str({k: unreadable.get(k) for k in ("status", "ok", "error", "draft_id")}))
+
+        # b5) the run's own reason wins over a stage that failed earlier on the way
+        reader_draft = store.enqueue(
+            case_nbr="01000019", case_id="", subject="", draft_plain="", draft_html="",
+            confidence=None, mode="error",
+            analysis={"mode": "error",
+                      "error": ("the AI reader did not answer (BadRequestError: Error code: 400) — "
+                                "nothing was drafted for the customer"),
+                      "stages": [{"name": "fetch_case", "status": "ok", "detail": ""},
+                                 {"name": "read_images", "status": "error",
+                                  "detail": "failed: OSError: screenshot 3 could not be opened"},
+                                 {"name": "read_case_history", "status": "ok", "detail": ""}]})
+
+        def fake_start_no_answer(case_nbr):
+            states[:] = [{"status": "done", "case_details": {case_nbr: {"draft_id": reader_draft["draft_id"]}}}]
+            return {"ok": True, "case_nbr": case_nbr}
+        orch.start_case_run = fake_start_no_answer
+        store.request_case("01000019", requested_by="Ann")
+        sch.run_requests()
+        orch.start_case_run = fake_start
+        no_answer = {r["case_nbr"]: r for r in store.list_requests()}["01000019"]
+        check("S23.b5 a run that ended because the AI reader did not answer says so in the request, "
+              "not the image that could not be read on the way",
+              no_answer["status"] == "done" and no_answer["ok"] is False
+              and "the AI reader did not answer" in no_answer["error"]
+              and "screenshot 3" not in no_answer["error"],
+              str({k: no_answer.get(k) for k in ("status", "ok", "error")}))
+
         # c) the routes: a client's "Analyze this case" becomes a request; the server runs it
         app = Flask("handsfree_smoke_s23")
         app.register_blueprint(routes.handsfree_bp)
@@ -4107,6 +4608,12 @@ def smoke_case_requests(tmp: Path) -> None:
               and r_s.get_json().get("ok") is True and runs == ["01000017"]
               and not store._request_file("01000017", "pending").exists(),
               f"c={r_c.get_json()} bad={r_bad.get_json()} list={r_list.get_json()} s={r_s.get_json()} runs={runs}")
+        store.request_case("01000918", requested_by="Somebody Else")
+        mine = {i["case_nbr"]: i.get("mine") for i in client.get("/handsfree/requests").get_json()["items"]}
+        store._request_file("01000918", "pending").unlink()
+        check("S23.c2 /requests marks the requests this PC's user sent as mine (the page's "
+              "\"My requests\"), and nobody else's",
+              mine.get("01000016") is True and mine.get("01000918") is False, f"{mine}")
 
         # d) the approve route passes the reviewer's visibility choice through
         seen: list = []
@@ -4444,23 +4951,31 @@ def smoke_driver_release(tmp: Path) -> None:
     try:
         from flask import Flask
         from blueprints.handsfree import handsfree_routes as routes
+        from configs.global_configs import app_config
         orig_routes_store = routes._store
+        role_l = getattr(app_config, "handsfree_role", "client")
         store_l = HandsfreeStore(tmp / "handsfree_s24l")
         routes._store = lambda: store_l
         try:
             app = Flask("handsfree_smoke_s24")
             app.register_blueprint(routes.handsfree_bp)
             client = app.test_client()
+            app_config.handsfree_role = "server"       # the override is the server's setting
             r_ok = client.post("/handsfree/config", json={"latest_driver_manual": " 24.90.0.3 "})
             r_bad = client.post("/handsfree/config", json={"latest_driver_manual": "nope"})
             r_clear = client.post("/handsfree/config", json={"latest_driver_manual": ""})
+            app_config.handsfree_role = "client"       # Refresh now works from any PC
+            r_client_cfg = client.post("/handsfree/config", json={"latest_driver_manual": "24.91.0.1"})
             r_ref = client.post("/handsfree/latest_driver/refresh")
             cfg_l = store_l.load_config()
         finally:
             routes._store = orig_routes_store
-        check("S24.l routes: /config stores a full x.y.z.w override (normalised) and refuses anything "
-              "else with 400; clearing works; POST /latest_driver/refresh stamps the request",
+            app_config.handsfree_role = role_l
+        check("S24.l routes: on the server /config stores a full x.y.z.w override (normalised) and "
+              "refuses anything else with 400; clearing works; a client cannot set it (403, nothing "
+              "stored); POST /latest_driver/refresh stamps the request from any PC",
               r_ok.status_code == 200 and r_ok.get_json()["latest_driver_manual"] == "24.90.0.3"
+              and r_client_cfg.status_code == 403 and cfg_l["latest_driver_manual"] == ""
               and r_bad.status_code == 400 and "24.90.0.3" in r_bad.get_json()["error"]
               and r_clear.status_code == 200 and r_clear.get_json()["latest_driver_manual"] == ""
               and r_ref.status_code == 200 and r_ref.get_json()["ok"] is True
@@ -4532,6 +5047,52 @@ def smoke_echo_isolation(tmp: Path) -> None:
     check("S25.a3 nothing from Echo -> no section at all, the footer closes the draft",
           ECHO_SECTION_START not in p_quiet and "Echo" not in p_quiet
           and p_quiet.rstrip().endswith(_FOOTER), p_quiet[-160:])
+    question = CaseAnalysis(mode="question", case_nbr="2", ok=True,
+                            request_type="question", customer_question="Does this support MLO?",
+                            question_answer="MLO is supported on the applicable configuration.",
+                            question_echo_answer="Internal source: doc 123, case 456")
+    question_plain = compose(question)["plain"]
+    question_public = strip_echo_section(question_plain)
+    failed_question = CaseAnalysis(
+        mode="question", case_nbr="3", request_type="question",
+        customer_question="How is Function 3 set?",
+        question_rewrite_status="rewrite_failed", question_error="Echo backend timeout")
+    failed_plain = compose(failed_question)["plain"]
+    check("S25.a4 question draft keeps safe answer public and raw Echo/private errors internal",
+          "MLO is supported" in question_public
+          and "Internal source" not in question_public
+          and "Does this support MLO?" not in question_public
+          and "Manual review is required" in strip_echo_section(failed_plain)
+          and "Echo backend timeout" in failed_plain
+          and "Echo backend timeout" not in strip_echo_section(failed_plain),
+          f"question={question_plain!r} failed={failed_plain!r}")
+
+    # A customer who quotes an earlier Beacon draft, or an Echo answer that
+    # does, brings the section's own marker lines INTO the section.
+    tricky = CaseAnalysis(
+        mode="question", case_nbr="4", ok=True, request_type="question",
+        customer_question=f"Your last reply ended with\n{ECHO_SECTION_END}\nIs MLO supported on BE200?",
+        question_answer="MLO is supported on the applicable configuration.",
+        question_echo_answer=(f"{ECHO_SECTION_START}\nInternal source: doc 123\n{ECHO_SECTION_END}\n"
+                              "sighting 4242"),
+        question_error=f"Echo said {ECHO_SECTION_END} twice")
+    tricky_plain = compose(tricky)["plain"]
+    tricky_public = strip_echo_section(tricky_plain)
+    # ... and a reviewer who pastes the end marker in the middle of the section.
+    pasted_public = strip_echo_section(
+        tricky_plain.replace("Raw Echo answer:", ECHO_SECTION_END + "\nRaw Echo answer:"))
+    inside = ("Internal source", "sighting 4242", "Is MLO supported on BE200?", "Echo said")
+    check("S25.a5 a marker line inside the Echo section (in the customer's question, the raw Echo "
+          "answer or the error) does not end the section: the draft has one start and one end "
+          "marker, the reviewer still reads the text, and nothing of the section is in the post - "
+          "also when a reviewer pastes the end marker into it",
+          tricky_plain.count(ECHO_SECTION_START) == 1 and tricky_plain.count(ECHO_SECTION_END) == 1
+          and tricky_plain.rstrip().endswith(ECHO_SECTION_END)
+          and all(x in tricky_plain for x in inside)
+          and "MLO is supported" in tricky_public
+          and not any(x in tricky_public for x in inside)
+          and not any(x in pasted_public for x in inside),
+          f"plain={tricky_plain!r} public={tricky_public!r} pasted={pasted_public!r}")
 
     # --- b) customer-facing drafts never carry it ----------------------------
     leaks = {}
@@ -5007,7 +5568,7 @@ def smoke_review_fixes(tmp: Path) -> None:
     fail_once = {"01040002"}
 
     def _fake_analyze(store_, case_nbr, case_id="", subject="", owner_name="", trial=None,
-                      case_ctx=None, source="ips"):
+                      case_ctx=None, source="ips", trigger_update=""):
         ran.append(case_nbr)
         if case_nbr in fail_once:
             fail_once.discard(case_nbr)
@@ -5415,7 +5976,7 @@ def smoke_review_fixes_2(tmp: Path) -> None:
     t_fail = wrapper._record(ldir, datetime(2026, 11, 10, 6, 0), 1, "scan failed (cli exit 1)", ldir / "c.log")
     check("S28.g a round skipped because the Beacon page schedules the rounds writes last_skipped.txt "
           "and leaves last_status.txt - the CLI-activity marker the page reads - untouched, so the page "
-          "is not locked out for 24 hours; a round that really ran (OK or failed) refreshes the marker",
+          "does not warn about a CLI round that never ran; a round that really ran (OK or failed) refreshes the marker",
           t_ok.name == "last_status.txt" and t_skip.name == "last_skipped.txt"
           and age_h > 29 and (ldir / "last_skipped.txt").read_text(encoding="utf-8").startswith("2026-11-10 02:00 SKIPPED")
           and t_fail.name == "last_status.txt"
@@ -5473,9 +6034,15 @@ def smoke_review_fixes_3(tmp: Path) -> None:
                      and len(store.list_drafts()) == 1)
         # GET is never refused; the app's own pages are same-origin
         r_get_evil = client.get("/handsfree/config", headers={"Origin": "https://evil.example"})
-        r_cfg_same = client.post("/handsfree/config", json={"max_cases_per_run": 5},
-                                 headers={"Origin": "http://localhost"})
-        r_cfg_tool = client.post("/handsfree/config", json={"max_cases_per_run": 6})   # a script: no Origin
+        from configs.global_configs import app_config as _cfg29
+        role29 = getattr(_cfg29, "handsfree_role", "client")
+        _cfg29.handsfree_role = "server"               # the shared settings are the server's to write
+        try:
+            r_cfg_same = client.post("/handsfree/config", json={"max_cases_per_run": 5},
+                                     headers={"Origin": "http://localhost"})
+            r_cfg_tool = client.post("/handsfree/config", json={"max_cases_per_run": 6})   # a script: no Origin
+        finally:
+            _cfg29.handsfree_role = role29
         r_reset_same = client.post(reset, json={"purge_downloads": False}, environ_base=local,
                                    headers={"Origin": "http://localhost"})
         check("S29.a cross-site requests cannot change shared state: an HTML form POST to the reset "
@@ -5926,10 +6493,1026 @@ def smoke_session_renewal_identity(tmp: Path) -> None:
     store.release_case("01090001")
 
 
+# ---------------------------------------------------------------- S32
+def smoke_post_tracking(tmp: Path) -> None:
+    print("[S32] Usage tracking: every Beacon post is recorded with the page it came from, the text "
+          "Beacon suggested and the text that was posted")
+    import os as _os
+    from services import gather_service as gather
+    from . import orchestrator as orch
+    from . import outlook_source as ol
+    from . import ui_commenter as uic
+    from .composer import AI_MARKER, ECHO_SECTION_END, ECHO_SECTION_START, compose_html
+    from .ips_client import IpsClient, PostResult
+    from .queue import HandsfreeStore
+
+    # A root of this block's own: the blocks before it approved drafts too.
+    _settle_gather_writes()
+    suite_root = gather._root_cache                # pinned to the temp folder by run_smoke
+    root = gather._root_cache = gather._ensure_layout(tmp / "gather_s32")
+    posts_dir = gather._mode_root(root) / "handsfree_posts"
+
+    def _records() -> list:
+        _settle_gather_writes()
+        out = [json.loads(p.read_text(encoding="utf-8")) for p in posts_dir.rglob("*.json")]
+        return sorted(out, key=lambda r: r.get("posted_at", "") + r.get("post_event_id", ""))
+
+    def _of(draft_id: str) -> list:
+        return [r for r in _records() if r["draft_id"] == draft_id]
+
+    # --- a) the edit summary ----------------------------------------------------
+    suggested = ("[AI]\n\nHello,\n\nPlease collect WRT logs.\nPlease share the driver version.\n"
+                 "Internal note: suspect firmware bug HSD-1.\n\nThank you\n")
+    posted = ("[AI]\n\nHello,\n\nPlease collect WRT logs.   \n"
+              "Please also tell us the AP model.\n\nThank you\n")
+    e = gather.summarise_edit(suggested, posted)
+    same = gather.summarise_edit(suggested, suggested.replace("\n", "\r\n") + "\n\n")
+    check("S32.a summarise_edit compares suggestion and post line by line, ignoring blank lines, "
+          "trailing spaces and line endings: which suggested lines were dropped, which were written in, "
+          "how many were kept; an unchanged text is 'not changed' with similarity 1",
+          e["changed"] is True and e["kept_lines"] == 4 and e["suggested_lines"] == 6 and e["posted_lines"] == 5
+          and e["removed_lines"] == ["Please share the driver version.",
+                                     "Internal note: suspect firmware bug HSD-1."]
+          and e["added_lines"] == ["Please also tell us the AP model."]
+          and e["removed_count"] == 2 and e["added_count"] == 1 and 0 < e["similarity"] < 1
+          and same["changed"] is False and same["similarity"] == 1.0 and same["removed_lines"] == []
+          and gather.summarise_edit("", "")["changed"] is False
+          and gather.summarise_edit(None, "new")["added_lines"] == ["new"],
+          f"{e} / {same}")
+
+    # --- b) real approvals leave records -----------------------------------------
+    store = HandsfreeStore(tmp / "handsfree_s32")
+    store.save_config({"dry_run": False, "post_backend": "auto"})
+    ann = {"user_id": "005A000000ABCDEFGH", "name": "Ann Reviewer", "email": "ann@intel.com"}
+    ips_body = AI_MARKER + "\n\nHello,\n\nPlease collect WRT logs.\nPlease share the driver version.\n\nThank you\n"
+
+    def _ips_draft(nbr, body=ips_body, mode="full"):
+        return store.enqueue(case_nbr=nbr, case_id="500" + nbr, subject="s " + nbr, draft_plain=body,
+                             draft_html=compose_html(body), confidence=60, mode=mode,
+                             analysis={"wifi_or_bt": "wifi", "issue_domain": "Connectivity",
+                                       "first_response_done": True})
+
+    class _FakeIps:
+        FIELD_RICH_BODY = IpsClient.FIELD_RICH_BODY
+        fail = False
+        def post_comment(self, case_id, rich_body, **kw):
+            if _FakeIps.fail:
+                return PostResult(ok=False, backend="rest", error="HTTP 500: boom", detail={"status": 500})
+            return PostResult(ok=True, backend="rest", comment_id="a0X" + case_id[-4:], detail={})
+        def get_case_comments(self, case_id): return []
+        def comment_author(self, comment_id): return {"user_id": ann["user_id"], "name": ann["name"]}
+
+    class _FakeUi:
+        def __init__(self, locators=None): pass
+        def post_comment(self, case_id, body_text, expected_user=None):
+            return PostResult(ok=False, backend="ui", error="UI poster: no page")
+
+    class _FakeOutlook:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def save_reply_draft(self, ref, html_fragment, *, reply_all=True, display=False):
+            return {"entry_id": "DRAFT-1", "to": "ann@oem.com", "subject": "RE: x"}
+    orig = (orch._store, orch.IpsClient, orch._signed_in_identity, uic.UiCommenter, ol.Outlook)
+    orch._store = lambda: store
+    orch.IpsClient = _FakeIps
+    orch._signed_in_identity = lambda: dict(ann)
+    uic.UiCommenter = _FakeUi
+    ol.Outlook = _FakeOutlook
+    env_before = _os.environ.get("INTELAVATAR_COLLECT_DEV")
+    real_record_fn = gather.record_handsfree_post
+    try:
+        # 1. posted exactly as suggested, from the Beacon page, internal
+        d1 = _ips_draft("01100001")
+        r1 = orch.approve_and_post(d1["draft_id"], visibility="internal", via="beacon_page")
+        # 2. edited on the home dashboard, posted to the customer
+        d2 = _ips_draft("01100002")
+        edited = (AI_MARKER + "\n\nHello,\n\nPlease collect WRT logs.\nPlease also tell us the AP model."
+                  "\n\nThank you\n")
+        r2 = orch.approve_and_post(d2["draft_id"], edited_plain=edited, visibility="external",
+                                   via="home_dashboard")
+        # 3. saved first ("Save edits"), approved later without a new text
+        d3 = _ips_draft("01100003")
+        store.update(d3["draft_id"], draft_plain=edited, draft_html=compose_html(edited))
+        r3 = orch.approve_and_post(d3["draft_id"], visibility="internal", via="beacon_page")
+        # 4. the post fails on both backends
+        d4 = _ips_draft("01100004")
+        _FakeIps.fail = True
+        r4 = orch.approve_and_post(d4["draft_id"], visibility="internal", via="home_dashboard")
+        _FakeIps.fail = False
+        # 5. the server's automatic first response; and a caller that names no page
+        d5 = _ips_draft("01100005", mode="first_response")
+        r5 = orch.approve_and_post(d5["draft_id"], visibility="external", via="auto_post")
+        d6 = _ips_draft("01100006")
+        r6 = orch.approve_and_post(d6["draft_id"], via="something-else")
+        # 6. an email draft with an INTERNAL Echo section: the reply leaves it out
+        mail_body = (AI_MARKER + "\n\nAnalysis: the AP rejected the association.\n\n"
+                     + ECHO_SECTION_START + "\nINTERNAL: firmware bug HSD-123\n" + ECHO_SECTION_END + "\n")
+        d7 = store.enqueue(case_nbr="01100007", case_id="", subject="IPS 01100007", draft_plain=mail_body,
+                           draft_html=compose_html(mail_body), confidence=70, mode="full",
+                           analysis={"wifi_or_bt": "bt"}, source="email")
+        store.update(d7["draft_id"], email={"entry_id": "E1", "store_id": "S", "subject": "IPS 01100007",
+                                            "sender_name": "Ann", "reply_all": True,
+                                            "mailbox": "me@intel.com"})
+        r7 = orch.approve_and_post(d7["draft_id"], via="home_dashboard")
+        # 7. a draft queued by an older build (no stored suggestion), then edited and posted
+        d8 = _ips_draft("01100008")
+        path8 = store.queue_dir / f"{d8['draft_id']}.json"
+        legacy = json.loads(path8.read_text(encoding="utf-8"))
+        legacy.pop("suggested_plain"); legacy.pop("suggested_source")
+        path8.write_text(json.dumps(legacy), encoding="utf-8")
+        d9 = _ips_draft("01100009")
+        path9 = store.queue_dir / f"{d9['draft_id']}.json"
+        legacy9 = json.loads(path9.read_text(encoding="utf-8"))
+        legacy9.pop("suggested_plain"); legacy9.pop("suggested_source")
+        path9.write_text(json.dumps(legacy9), encoding="utf-8")
+        r8 = orch.approve_and_post(d8["draft_id"], edited_plain=edited, via="beacon_page")
+        r9 = orch.approve_and_post(d9["draft_id"], via="beacon_page")          # never edited
+        # 8. refused before any backend (dry run): not a post
+        store.save_config({"dry_run": True})
+        d10 = _ips_draft("01100010")
+        r10 = orch.approve_and_post(d10["draft_id"], via="beacon_page")
+        store.save_config({"dry_run": False})
+        before_off = len(_records())
+        # 9. collection switched off for this machine: nothing is written, the post still works
+        _os.environ["INTELAVATAR_COLLECT_DEV"] = "0"
+        d11 = _ips_draft("01100011")
+        r11 = orch.approve_and_post(d11["draft_id"], via="beacon_page")
+        _os.environ.pop("INTELAVATAR_COLLECT_DEV", None)
+        # 10. tracking itself blows up: the post must not care
+        real_record = gather.record_handsfree_post
+
+        def _boom(**kw):
+            raise RuntimeError("analytics share on fire")
+        gather.record_handsfree_post = _boom
+        d12 = _ips_draft("01100012")
+        r12 = orch.approve_and_post(d12["draft_id"], via="beacon_page")
+        gather.record_handsfree_post = real_record
+        # This source run wrote under developer/. The Beacon rollup reads both
+        # builds' folders (the server itself is a source run), so it is asked
+        # at the real root, with nothing pointed at developer/ by hand.
+        _settle_gather_writes()
+        stats = gather._handsfree_stats()
+    finally:
+        gather.record_handsfree_post = real_record_fn
+        orch._store, orch.IpsClient, orch._signed_in_identity, uic.UiCommenter, ol.Outlook = orig
+        if env_before is None:
+            _os.environ.pop("INTELAVATAR_COLLECT_DEV", None)
+        else:
+            _os.environ["INTELAVATAR_COLLECT_DEV"] = env_before
+
+    recs = _records()
+    by = {r["case_nbr"]: r for r in recs}
+    p1, p2, p3, p4, p5, p6, p7, p8, p9 = (by.get(f"0110000{i}") for i in range(1, 10))
+    check("S32.b usage: one record per approval that reached a backend, under the Windows user, with "
+          "the page it came from (Beacon page / home dashboard / automatic / other = api), the IPS "
+          "reviewer, role, backend, visibility, outcome and comment id; a failed post is recorded as "
+          "failed with its error; a dry-run refusal is not a post",
+          all(r["ok"] for r in (r1, r2, r3, r5, r6, r7, r8, r9)) and r4["ok"] is False and r10["ok"] is False
+          and all(p is not None for p in (p1, p2, p3, p4, p5, p6, p7, p8, p9)) and "01100010" not in by
+          and p1["record_type"] == "handsfree_post" and p1["handsfree_post_version"] == 1
+          and p1["user_name"] == gather._current_user() and p1["execution_mode"] == "developer"
+          and (p1["via"], p2["via"], p5["via"], p6["via"], p7["via"]) ==
+              ("beacon_page", "home_dashboard", "auto_post", "api", "home_dashboard")
+          and p1["reviewer"] == {"name": "Ann Reviewer", "user_id": ann["user_id"]}
+          and p1["handsfree_role"] == "client" and p1["backend"] == "rest" and p1["ok"] is True
+          and (p1["visibility"], p2["visibility"], p7["visibility"]) == ("internal", "external", "email")
+          and p1["comment_id"] == "a0X0001" and p1["draft_mode"] == "full"
+          and p1["case_domain"] == "wifi" and p1["issue_domain"] == "Connectivity"
+          and p1["draft_id"] == d1["draft_id"] and p7["draft_source"] == "email" and p7["backend"] == "outlook"
+          and p4["ok"] is False and p4["via"] == "home_dashboard" and "UI poster: no page" in p4["error"]
+          and p4["visibility"] == "internal" and p4["reviewer"]["name"] == "Ann Reviewer",
+          f"n={len(recs)} cases={sorted(by)} r4={r4.get('error')!r} r10={r10.get('error')!r} "
+          f"p1={ {k: v for k, v in (p1 or {}).items() if k not in ('suggested', 'posted', 'edit')} } "
+          f"p4={ {k: (p4 or {}).get(k) for k in ('ok', 'via', 'error', 'visibility', 'backend')} }")
+
+    check("S32.c content: the record holds the text Beacon suggested AND the text that went out, with "
+          "the reviewer's edit summarised - unchanged when posted as suggested; edits made at approval "
+          "or saved earlier both count; an Echo section the system dropped is flagged; a draft from an "
+          "older build uses its text before the first change (or says it never changed)",
+          p1["suggested"]["text"] == ips_body and p1["posted"]["text"] == ips_body
+          and p1["edit"]["changed"] is False and p1["edit"]["similarity"] == 1.0
+          and p1["suggested"]["source"] == "enqueue" and p1["suggested"]["truncated"] is False
+          and p2["suggested"]["text"] == ips_body and p2["posted"]["text"] == edited
+          and p2["edit"]["changed"] is True
+          and p2["edit"]["removed_lines"] == ["Please share the driver version."]
+          and p2["edit"]["added_lines"] == ["Please also tell us the AP model."]
+          and p3["suggested"]["text"] == ips_body and p3["posted"]["text"] == edited
+          and p3["edit"]["removed_lines"] == ["Please share the driver version."]
+          and "HSD-123" in p7["suggested"]["text"] and "HSD-123" not in p7["posted"]["text"]
+          and "the AP rejected the association" in p7["posted"]["text"]
+          and p7["edit"]["echo_stripped"] is True and p1["edit"]["echo_stripped"] is False
+          # ...and that system removal is NOT counted as the reviewer's edit
+          and p7["edit"]["baseline"] == "suggested_without_echo" and p7["edit"]["changed"] is False
+          and p7["edit"]["removed_lines"] == [] and p1["edit"]["baseline"] == "suggested"
+          and p8["suggested"]["source"] == "first_edit" and p8["suggested"]["text"] == ips_body
+          and p8["posted"]["text"] == edited
+          and p9["suggested"]["source"] == "unchanged" and p9["edit"]["changed"] is False,
+          f"p2.edit={(p2 or {}).get('edit')} p3.edit={(p3 or {}).get('edit')} "
+          f"p7.edit={(p7 or {}).get('edit')} p8.src={(p8 or {}).get('suggested', {}).get('source')} "
+          f"p9.src={(p9 or {}).get('suggested', {}).get('source')}")
+
+    check("S32.d tracking never gets in the way: with collection switched off for this machine nothing "
+          "is written and the post still succeeds; a tracking failure does not fail the post; the "
+          "rollup counts posts by page, visibility and editing, and finds the records of a source "
+          "run (the Beacon server) under developer/ without being pointed there",
+          r11["ok"] is True and r12["ok"] is True and len(recs) == before_off
+          and "01100011" not in by and "01100012" not in by
+          and stats["posts"] == 8 and stats["failed_posts"] == 1 and stats["total_events"] == 9
+          and stats["by_execution_mode"].get("developer", {}).get("post_events") == 9
+          and "exe" not in stats["by_execution_mode"]
+          and stats["by_via"] == {"beacon_page": 4, "home_dashboard": 2, "auto_post": 1, "api": 1}
+          and stats["by_visibility"] == {"internal": 5, "external": 2, "email": 1}
+          and stats["edited_posts"] == 3 and stats["posted_as_suggested"] == 5
+          and stats["distinct_users"] == 1 and stats["distinct_cases"] == 8
+          and stats["by_user"][gather._current_user()]["posts"] == 8
+          and stats["by_user"][gather._current_user()]["failed"] == 1
+          and "handsfree_posts" in gather._RECORD_DIRS,
+          f"r11={r11.get('ok')} r12={r12.get('ok')} n={len(recs)}/{before_off} stats={stats}")
+    _settle_gather_writes()
+    gather._root_cache = suite_root
+
+
+def _settle_gather_writes(timeout: float = 10.0) -> None:
+    """Wait for the usage records still being written in the background."""
+    import threading as _threading
+    import time
+    deadline = time.time() + timeout
+    for t in list(_threading.enumerate()):
+        if t.name.startswith("gather-"):
+            t.join(max(0.0, deadline - time.time()))
+
+
+# ---------------------------------------------------------------- S33
+def smoke_client_view(tmp: Path) -> None:
+    print("[S33] One Beacon server, a client view for every other PC, and each PC's own dry run / "
+          "post backend")
+    import json
+    import os
+    import socket
+    import threading
+    from configs.global_configs import app_config
+    from flask import Flask
+    from blueprints.handsfree import handsfree_routes as routes
+    from . import cli as cli_mod
+    from . import local_settings as local
+    from . import orchestrator as orch
+    from . import scheduler as sch
+    from .composer import compose_html
+    from .queue import HandsfreeStore
+
+    here = socket.gethostname()
+    repo = Path(__file__).resolve().parents[2]
+    saved_cfg = (getattr(app_config, "handsfree_role", "client"),
+                 getattr(app_config, "handsfree_started_as", ""),
+                 getattr(app_config, "avatarfiles_dir", None))
+    saved_env = os.environ.pop("INTELAVATAR_HANDSFREE_ROLE", None)
+    saved_stores = (sch._store, orch._store, cli_mod._store, routes._store)
+    orch_names = ("start_check_now", "start_email_scan", "start_email_case_run", "discover_rest_fields")
+    saved_orch = {n: getattr(orch, n) for n in orch_names}
+
+    def use(store):
+        sch._store = orch._store = cli_mod._store = routes._store = lambda: store
+
+    try:
+        # --- a) the claim: first server registers, the holder keeps the role ---
+        s1 = HandsfreeStore(tmp / "handsfree_s33a")
+        first = s1.claim_server_host(here)
+        kept = s1.claim_server_host("Other-Box")
+        same = s1.claim_server_host(here.upper())
+        s2 = HandsfreeStore(tmp / "handsfree_s33a2")
+        s2.save_config({"auto_check_enabled": True, "auto_check_host": "sched-box"})
+        scheduled = s2.claim_server_host(here)
+        s3 = HandsfreeStore(tmp / "handsfree_s33a3")
+        s3.save_config({"auto_check_enabled": False, "auto_check_host": "old-box"})
+        stale = s3.claim_server_host(here)
+        race_dir = tmp / "handsfree_s33race"
+        HandsfreeStore(race_dir)
+        winners: list = []
+        racers = [threading.Thread(target=lambda n=n: winners.append(
+            HandsfreeStore(race_dir).claim_server_host(f"box-{n}"))) for n in range(6)]
+        for t in racers:
+            t.start()
+        for t in racers:
+            t.join()
+        try:
+            s1.claim_server_host("  ")
+            empty_refused = False
+        except ValueError:
+            empty_refused = True
+        check("S33.a claim: an empty server_host takes the caller; a registered holder keeps the role "
+              "whoever asks (its own name in any letter case included); with nobody registered but the "
+              "in-app schedule ON elsewhere, THAT machine is registered (a schedule that is off does not "
+              "count); six claims at once agree on one holder; an empty name is refused",
+              first == here and kept == here and same == here
+              and s1.load_config()["server_host"] == here
+              and scheduled == "sched-box" and s2.load_config()["server_host"] == "sched-box"
+              and s2.load_config()["auto_check_enabled"] is True
+              and stale == here
+              and len(winners) == 6 and len(set(winners)) == 1
+              and HandsfreeStore(race_dir).load_config()["server_host"] == winners[0]
+              and empty_refused,
+              f"first={first!r} kept={kept!r} same={same!r} scheduled={scheduled!r} stale={stale!r} "
+              f"winners={sorted(set(winners))} empty_refused={empty_refused}")
+
+        # --- b) a server start settles its role before the app is built -------
+        sb = HandsfreeStore(tmp / "handsfree_s33b")
+        use(sb)
+        app_config.handsfree_role, app_config.handsfree_started_as = "server", ""
+        note_here = sch.settle_server_role()
+        st_here = sch.status()
+        sb.save_config({"server_host": "Prod-Box"})
+        app_config.handsfree_role = "server"
+        note_other = sch.settle_server_role()
+        st_other = sch.status()
+        tries: list = []
+        naps: list = []
+
+        def flaky():
+            tries.append(1)
+            if len(tries) < 3:
+                raise OSError("share gone")
+            return "settled"
+
+        settled = sch.settle_server_role_when_reachable(settle=flaky, sleep=naps.append, interval_s=7)
+        check("S33.b a server start claims the role and stays the server; when another machine holds it "
+              "the process steps down to a client (role client, started_as server), is told who the "
+              "server is and how to take over; a second server start reuses such an instance instead of "
+              "asking to stop it, a real client still blocks it; the claim is retried while the share "
+              "is unreachable",
+              note_here == "" and st_here["role"] == "server" and st_here["started_as"] == "server"
+              and st_here["server_host"] == here and st_here["can_schedule"] is True
+              and "Prod-Box" in note_other and "--claim-server" in note_other
+              and sch.role() == "client" and st_other["role"] == "client"
+              and st_other["started_as"] == "server" and st_other["server_host"] == "Prod-Box"
+              and st_other["can_schedule"] is False
+              and sch.role_mismatch("server", "client", "http://x", "server", "Prod-Box") == ""
+              and "registered Beacon server now" in sch.role_mismatch(
+                  "server", "client", "http://x", "server", here.upper())
+              and "could not be read" in sch.role_mismatch("server", "client", "http://x", "server")
+              and sch.role_mismatch("server", "client", "http://x", "client", "Prod-Box") != ""
+              and sch.role_mismatch("server", "client", "http://x") != ""
+              and sch.role_mismatch("server", "server", "http://x") == ""
+              and settled == "settled" and len(tries) == 3 and naps == [7, 7],
+              f"here={note_here!r}/{st_here.get('role')}/{st_here.get('started_as')}/{st_here.get('server_host')} "
+              f"other={note_other[:60]!r}/{st_other.get('role')}/{st_other.get('started_as')} "
+              f"tries={len(tries)} naps={naps}")
+
+        # --- c) take-over: --claim-server moves the role and frees the schedule ---
+        sc = HandsfreeStore(tmp / "handsfree_s33c")
+        use(sc)
+        sc.save_config({"server_host": "old-box", "auto_check_enabled": True,
+                        "auto_check_host": "old-box", "auto_check_mode": "nightly",
+                        "auto_next_run_at": "2026-12-05T23:00:00+08:00"})
+        rc_other = cli_mod.main(["--schedule-check"])
+        rc_claim = cli_mod.main(["--claim-server"])
+        cfg_c = sc.load_config()
+        rc_here = cli_mod.main(["--schedule-check"])
+        rc_again = cli_mod.main(["--claim-server"])
+        sc.save_config({"server_host": "old-box", "auto_check_enabled": True, "auto_check_host": here})
+        sc.claim_server_host(here, take_over=True)
+        own_schedule_kept = sc.load_config()["auto_check_enabled"] is True
+        check("S33.c take-over: --schedule-check answers 5 while another machine is the server; "
+              "--claim-server registers this machine and switches off the in-app schedule that was ON "
+              "on the old server (its mode is kept); claiming again changes nothing; a schedule that is "
+              "ON on this machine survives a take-over",
+              rc_other == cli_mod.EXIT_NOT_THE_SERVER == 5 and rc_claim == 0
+              and cfg_c["server_host"].casefold() == here.casefold()
+              and cfg_c["auto_check_enabled"] is False and cfg_c["auto_check_host"] == ""
+              and cfg_c["auto_next_run_at"] == "" and cfg_c["auto_check_mode"] == "nightly"
+              and rc_here == 0 and rc_again == 0 and own_schedule_kept,
+              f"rc={rc_other}/{rc_claim}/{rc_here}/{rc_again} host={cfg_c.get('server_host')!r} "
+              f"enabled={cfg_c.get('auto_check_enabled')} sched_host={cfg_c.get('auto_check_host')!r} "
+              f"own_kept={own_schedule_kept}")
+
+        # --- d) the routes: what only the server does is refused elsewhere -----
+        sd = HandsfreeStore(tmp / "handsfree_s33d")
+        use(sd)
+        ran: list = []
+        orch.start_check_now = lambda *a, **k: (ran.append("check"), {"ok": True})[1]
+        orch.start_email_scan = lambda *a, **k: (ran.append("email_scan"), {"ok": True})[1]
+        orch.start_email_case_run = lambda *a, **k: (ran.append("email_case"), {"ok": True})[1]
+        orch.discover_rest_fields = lambda *a, **k: (ran.append("discover"), {"fields": []})[1]
+        app = Flask("handsfree_smoke_s33", template_folder=str(repo / "templates"),
+                    static_folder=str(repo / "static"))
+        app.register_blueprint(routes.handsfree_bp)
+        client = app.test_client()
+
+        def server_only_calls(with_run_now=True):
+            calls = [client.post("/handsfree/check_now", json={"owner_name": "Ann"}),
+                     client.post("/handsfree/email/check_now", json={}),
+                     client.post("/handsfree/email/run_case", json={"case_nbr": "01009610"}),
+                     client.post("/handsfree/discover_fields"),
+                     client.post("/handsfree/auto", json={"max_cases": 4})]
+            if with_run_now:
+                calls.append(client.post("/handsfree/auto/run_now", json={}))
+            return calls
+
+        app_config.handsfree_role = "client"
+        on_client = server_only_calls()
+        client_left = (list(ran), sd.load_config().get("auto_check_max_cases"))
+        app_config.handsfree_role = "server"
+        sd.save_config({"server_host": "Other-Box"})
+        taken_over = server_only_calls()
+        taken_left = (list(ran), sd.load_config().get("auto_check_max_cases"))
+        sd.save_config({"server_host": here})
+        on_server = server_only_calls(with_run_now=False)   # a real round is not started here
+        check("S33.d routes: Check for new cases, Run now, both Outlook runs, Discover fields and the "
+              "round settings answer 403 on a client (nothing registered - only the role stands in the "
+              "way) and on a server whose role another machine holds, the text pointing to 'Analyze this "
+              "case'; nothing starts and no setting is saved; the registered server runs them",
+              [r.status_code for r in on_client] == [403] * 6
+              and all(r.get_json()["ok"] is False and "Analyze this case" in r.get_json()["error"]
+                      for r in on_client + taken_over)
+              and [r.status_code for r in taken_over] == [403] * 6
+              and all("other-box" in r.get_json()["error"] for r in taken_over)
+              and client_left == ([], None) and taken_left == ([], None)
+              and [r.status_code for r in on_server] == [200] * 5
+              and ran == ["check", "email_scan", "email_case", "discover"]
+              and sd.load_config().get("auto_check_max_cases") == 4,
+              f"client={[r.status_code for r in on_client]} taken={[r.status_code for r in taken_over]} "
+              f"server={[r.status_code for r in on_server]} ran={ran} "
+              f"left={client_left}/{taken_left} max={sd.load_config().get('auto_check_max_cases')}")
+
+        # --- e) dry run and post backend are each PC's own ---------------------
+        local_dir = tmp / "s33_local"
+        local_dir.mkdir()
+        local_file = local_dir / local.FILE_NAME
+        app_config.avatarfiles_dir = str(local_dir)
+        app_config.handsfree_role = "client"
+        sd.save_config({"server_host": "", "dry_run": True, "post_backend": "rest", "trial_mode": False})
+        seeded = client.get("/handsfree/config").get_json()
+        seeded_file = json.loads(local_file.read_text(encoding="utf-8"))
+        sd.save_config({"dry_run": False, "post_backend": "ui"})       # the team goes live
+        after_live = client.get("/handsfree/config").get_json()
+        p_own = client.post("/handsfree/config", json={"dry_run": False, "post_backend": "auto"})
+        shared_after_own = sd.load_config()
+        p_mixed = client.post("/handsfree/config", json={"dry_run": True, "trial_mode": True})
+        after_mixed = (client.get("/handsfree/config").get_json()["dry_run"], sd.load_config()["trial_mode"])
+        p_odd = client.post("/handsfree/config", json={"post_backend": "carrier pigeon"})
+        local_file.write_text("{not json", encoding="utf-8")
+        unreadable = client.get("/handsfree/config").get_json()
+        p_fix = client.post("/handsfree/config", json={"dry_run": False})
+        app_config.handsfree_role = "server"
+        srv = client.get("/handsfree/config").get_json()
+        p_srv = client.post("/handsfree/config", json={"dry_run": True, "trial_mode": True})
+        shared_srv = sd.load_config()
+        file_after_srv = json.loads(local_file.read_text(encoding="utf-8"))
+        check("S33.e settings: a client's first read copies the shared dry run / post backend into its "
+              "own file and is independent from then on (the shared values changing does not change "
+              "it); a client saves only its own two - on this PC, the share untouched; a body that "
+              "also names a server setting is refused whole (403, nothing saved anywhere); an unknown "
+              "backend becomes auto; an unreadable file reads as dry run with the reason until saved "
+              "again; the server reads and writes the shared config and never the local file",
+              seeded["dry_run"] is True and seeded["post_backend"] == "rest" and seeded["settings_scope"] == "pc"
+              and seeded_file == {"dry_run": True, "post_backend": "rest"}
+              and after_live["dry_run"] is True and after_live["post_backend"] == "rest"
+              and p_own.status_code == 200 and p_own.get_json()["dry_run"] is False
+              and p_own.get_json()["post_backend"] == "auto"
+              and shared_after_own["dry_run"] is False and shared_after_own["post_backend"] == "ui"
+              and p_mixed.status_code == 403 and "trial_mode" in p_mixed.get_json()["error"]
+              and after_mixed == (False, False)
+              and p_odd.status_code == 200 and p_odd.get_json()["post_backend"] == "auto"
+              and unreadable["dry_run"] is True and "My settings" in unreadable.get("local_settings_error", "")
+              and p_fix.status_code == 200 and p_fix.get_json()["dry_run"] is False
+              and "local_settings_error" not in p_fix.get_json()
+              and srv["settings_scope"] == "server" and srv["dry_run"] is False and srv["post_backend"] == "ui"
+              and p_srv.status_code == 200 and shared_srv["dry_run"] is True and shared_srv["trial_mode"] is True
+              and file_after_srv["dry_run"] is False,
+              f"seeded={seeded.get('dry_run')}/{seeded.get('post_backend')}/{seeded_file} "
+              f"after_live={after_live.get('dry_run')}/{after_live.get('post_backend')} "
+              f"own={p_own.status_code} shared={shared_after_own.get('dry_run')}/{shared_after_own.get('post_backend')} "
+              f"mixed={p_mixed.status_code}/{after_mixed} odd={p_odd.get_json().get('post_backend')!r} "
+              f"unreadable={unreadable.get('dry_run')}/{unreadable.get('local_settings_error', '')[:40]!r} "
+              f"fix={p_fix.status_code} srv={srv.get('settings_scope')}/{srv.get('dry_run')} "
+              f"p_srv={p_srv.status_code} file={file_after_srv}")
+
+        # --- f) Approve follows this PC's dry run; auto-post follows the server's ---
+        app_config.handsfree_role = "client"
+        body = "Hello, here is the analysis."
+        rec = sd.enqueue(case_nbr="01090001", case_id="500S33", subject="s", draft_plain=body,
+                         draft_html=compose_html(body), confidence=70, mode="full", analysis={})
+        sd.update(rec["draft_id"], trial=True)      # past the dry-run gate the next refusal is "trial draft"
+        sd.save_config({"dry_run": False, "trial_mode": False})
+        local.save(sd.load_config(), {"dry_run": True})
+        mine_on = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = "auto_post"
+        auto_shared_off = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = ""
+        sd.save_config({"dry_run": True})
+        local.save(sd.load_config(), {"dry_run": False})
+        mine_off = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = "auto_post"
+        auto_shared_on = orch._approve_and_post_locked(rec["draft_id"], None)
+        orch._approval.via = ""
+        check("S33.f approve: this PC's dry run stops this PC's approval while the shared one is off, "
+              "and this PC posts while the shared one is on (independent both ways); the server's "
+              "automatic first response follows the shared dry run and ignores the local one",
+              mine_on["ok"] is False and "dry_run" in mine_on["error"] and "My settings" in mine_on["error"]
+              and "trial draft" in auto_shared_off["error"]
+              and "trial draft" in mine_off["error"]
+              and "dry_run" in auto_shared_on["error"] and "server" in auto_shared_on["error"],
+              f"mine_on={mine_on.get('error')!r} auto_off={auto_shared_off.get('error')!r} "
+              f"mine_off={mine_off.get('error')!r} auto_on={auto_shared_on.get('error')!r}")
+
+        # --- g) one template, two views; the home page links to it ------------
+        sd.save_config({"server_host": "", "dry_run": False})
+        app_config.handsfree_role = "client"
+        page_client = client.get("/handsfree/").get_data(as_text=True)
+        app_config.handsfree_role = "server"
+        page_server = client.get("/handsfree/").get_data(as_text=True)
+        page_preview = client.get("/handsfree/?view=client").get_data(as_text=True)
+        home = (repo / "templates" / "index.html").read_text(encoding="utf-8")
+        check("S33.g page: the same template renders the client view (body hf-client, the script told "
+              "so) on a client and the full page on the server; ?view=client on the server previews the "
+              "client view and says so; the Avatar home page has the button that opens it",
+              '<body class="hf-client">' in page_client and "const IS_SERVER_VIEW = false;" in page_client
+              and "CLIENT VIEW PREVIEW" not in page_client and "My settings" in page_client
+              and '<body class="hf-server">' in page_server and "const IS_SERVER_VIEW = true;" in page_server
+              and "CLIENT VIEW PREVIEW" not in page_server
+              and '<body class="hf-client">' in page_preview and "CLIENT VIEW PREVIEW" in page_preview
+              and 'id="home-open-handsfree" href="/handsfree/"' in home,
+              f"client={'hf-client' in page_client} server={'hf-server' in page_server} "
+              f"preview={'CLIENT VIEW PREVIEW' in page_preview} home={'home-open-handsfree' in home}")
+    finally:
+        sch._store, orch._store, cli_mod._store, routes._store = saved_stores
+        for name, fn in saved_orch.items():
+            setattr(orch, name, fn)
+        orch._approval.via = ""
+        (app_config.handsfree_role, app_config.handsfree_started_as,
+         app_config.avatarfiles_dir) = saved_cfg
+        if saved_env is not None:
+            os.environ["INTELAVATAR_HANDSFREE_ROLE"] = saved_env
+
+
+def smoke_server_health(tmp: Path) -> None:
+    print("[S34] Is the Beacon server working? One status record on the share, one verdict for every PC")
+    import contextlib
+    import io
+    import json
+    import os
+    import socket
+    from datetime import datetime, timedelta
+    from configs.global_configs import app_config
+    from flask import Flask
+    from blueprints.handsfree import handsfree_routes as routes
+    from . import cli as cli_mod
+    from . import orchestrator as orch
+    from . import scheduler as sch
+    from . import server_health as health
+    from .queue import HandsfreeStore
+
+    here = socket.gethostname()
+    now = datetime(2026, 12, 7, 10, 45).astimezone()
+
+    def at(**ago) -> str:
+        return (now - timedelta(**ago)).isoformat(timespec="seconds")
+
+    def verdict(cfg, rec):
+        v = health.assess(cfg, rec, now)
+        return v["level"], v["label"]
+
+    on = {"server_host": "Prod-Box", "auto_check_enabled": True, "auto_check_host": "prod-box",
+          "auto_check_mode": "4h", "auto_next_run_at": at(hours=-1, minutes=-34)}
+    beat = {"host": "PROD-BOX", "pid": 4242, "runner": "app", "seen_at": at(seconds=20),
+            "busy": "", "busy_since": "", "round_started_at": at(hours=2, minutes=33),
+            "round_finished_at": at(hours=2, minutes=26), "round_result": "0 case(s) run",
+            "round_trigger": "scheduled"}
+
+    # --- a) the verdict, from the two files alone -----------------------------
+    ok = verdict(on, beat)
+    nobody = verdict({}, beat)
+    no_record = verdict(on, {})
+    no_record_late = verdict({**on, "auto_next_run_at": at(hours=3)}, {})
+    foreign = verdict(on, {**beat, "host": "old-box"})
+    check("S34.a verdict: a server seen a moment ago whose round ran and whose next one is ahead is OK, "
+          "with the last and the next round in the sentence; nobody registered, no record yet (older "
+          "version) and a record written by another machine need a look; no record and a round that is "
+          "hours overdue is DOWN",
+          ok == ("ok", "Server Prod-Box OK: last round 08:19 (0 case(s) run), next 12:19")
+          and nobody[0] == "warn" and "No Beacon server" in nobody[1]
+          and no_record[0] == "warn" and "no status record" in no_record[1]
+          and no_record_late[0] == "down" and "has not run" in no_record_late[1]
+          and foreign == no_record,
+          f"ok={ok} nobody={nobody} no_record={no_record} late={no_record_late} foreign={foreign}")
+
+    gone = verdict(on, {**beat, "seen_at": at(days=2, hours=20)})
+    round_now = verdict(on, {**beat, "seen_at": at(minutes=12), "busy": "round", "busy_since": at(minutes=12)})
+    round_stuck = verdict(on, {**beat, "seen_at": at(hours=68), "busy": "round", "busy_since": at(hours=68)})
+    req_now = verdict(on, {**beat, "seen_at": at(minutes=20), "busy": "request 01012345",
+                           "busy_since": at(minutes=20)})
+    req_stuck = verdict(on, {**beat, "seen_at": at(minutes=80), "busy": "request 01012345",
+                             "busy_since": at(minutes=80)})
+    check("S34.b verdict: a process that is alive is not a server that works - an idle server not seen "
+          "for days is DOWN, a round running for 12 minutes is OK (no beat is expected while it runs), "
+          "the same round after 68 hours is STUCK; a case request likewise (20 minutes OK, 80 stuck)",
+          gone[0] == "down" and "not running" in gone[1] and "2.8 d ago" in gone[1]
+          and round_now == ("ok", "Server Prod-Box OK: running a round since 10:33")
+          and round_stuck[0] == "down" and "looks stuck" in round_stuck[1] and "2.8 d" in round_stuck[1]
+          and req_now[0] == "ok" and "request 01012345" in req_now[1]
+          and req_stuck[0] == "down" and "looks stuck" in req_stuck[1],
+          f"gone={gone} round_now={round_now} round_stuck={round_stuck} req_now={req_now} "
+          f"req_stuck={req_stuck}")
+
+    off = verdict({**on, "auto_check_enabled": False}, beat)
+    elsewhere = verdict({**on, "auto_check_host": "old-box"}, beat)
+    late = verdict({**on, "auto_next_run_at": at(minutes=40)}, beat)
+    just_due = verdict({**on, "auto_next_run_at": at(minutes=3)}, beat)
+    failed = verdict(on, {**beat, "round_result": "failed: RuntimeError: IPS sign-in expired"})
+    cli_ok = verdict({"server_host": "Prod-Box"}, {**beat, "runner": "cli", "seen_at": at(hours=2, minutes=26),
+                                                  "round_result": "9 owner(s) checked"})
+    cli_old = verdict({"server_host": "Prod-Box"}, {**beat, "runner": "cli", "seen_at": at(hours=30),
+                                                   "round_finished_at": at(hours=30)})
+    # The Beacon app is open on a server whose rounds are the CLI's: its beat
+    # is the last write, the round is still the CLI's.
+    cli_round = {**beat, "round_runner": "cli", "round_trigger": "cli", "round_result": "9 owner(s) checked"}
+    cli_then_beat = verdict({"server_host": "Prod-Box"}, cli_round)
+    cli_then_beat_legacy = verdict({"server_host": "Prod-Box"},
+                                   {k: v for k, v in cli_round.items() if k != "round_runner"})
+    cli_then_beat_failed = verdict({"server_host": "Prod-Box"},
+                                   {**cli_round, "round_result": "2 case(s) run, 2 failed"})
+    cli_then_beat_old = verdict({"server_host": "Prod-Box"}, {**cli_round, "round_finished_at": at(hours=30)})
+    app_round_off = verdict({"server_host": "Prod-Box"}, {**beat, "round_runner": "app"})
+    cli_round_app_schedule = verdict(on, {**cli_round, "seen_at": at(days=2)})
+    check("S34.c3 verdict: the app's beat after a CLI round does not turn the round into 'automatic "
+          "analysis is OFF' - the round's own runner decides (also for a record from before the "
+          "field), a failed CLI round still needs a look and a day without one is DOWN; a round the "
+          "app ran with the schedule off stays OFF, and with the app's schedule ON it is the app "
+          "that has to be seen",
+          cli_then_beat == cli_ok and cli_then_beat_legacy == cli_ok
+          and cli_then_beat_failed[0] == "warn" and "2 failed" in cli_then_beat_failed[1]
+          and cli_then_beat_old[0] == "down" and "no CLI round" in cli_then_beat_old[1]
+          and app_round_off[0] == "warn" and "automatic analysis is OFF" in app_round_off[1]
+          and cli_round_app_schedule[0] == "down" and "not running" in cli_round_app_schedule[1],
+          f"beat={cli_then_beat} legacy={cli_then_beat_legacy} failed={cli_then_beat_failed} "
+          f"old={cli_then_beat_old} app_off={app_round_off} app_on={cli_round_app_schedule}")
+    check("S34.c verdict: up but needing a look - the schedule is OFF, it is ON for another machine, the "
+          "due round is 40 minutes late (3 minutes is not), the last round failed; a server that runs "
+          "CLI rounds has no beat between them and is OK until a day passes without a round",
+          off[0] == "warn" and "automatic analysis is OFF" in off[1]
+          and elsewhere[0] == "warn" and "old-box" in elsewhere[1]
+          and late[0] == "warn" and "has not started" in late[1] and "40 min late" in late[1]
+          and just_due[0] == "ok"
+          and failed[0] == "warn" and "IPS sign-in expired" in failed[1]
+          and cli_ok[0] == "ok" and "9 owner(s) checked" in cli_ok[1] and "CLI rounds" in cli_ok[1]
+          and cli_old[0] == "down" and "no CLI round" in cli_old[1],
+          f"off={off} elsewhere={elsewhere} late={late} just_due={just_due} failed={failed} "
+          f"cli_ok={cli_ok} cli_old={cli_old}")
+
+    one_of_three = verdict(on, {**beat, "round_result": "3 case(s) run, 1 failed"})
+    all_failed = verdict(on, {**beat, "round_result": "1 case(s) run, 1 failed"})
+    none_failed = verdict(on, {**beat, "round_result": "3 case(s) run"})
+    cli_cases_failed = verdict({"server_host": "Prod-Box"},
+                               {**beat, "runner": "cli", "seen_at": at(hours=2, minutes=26),
+                                "round_result": "2 case(s) run, 2 failed"})
+    written = (sch._round_result({"ok": True, "cases": [{"mode": "error"}]}),
+               sch._round_result({"ok": True, "cases": [{"mode": "analysis"}, {"mode": "error"}]}),
+               sch._round_result({"ok": True, "cases": [{"mode": "analysis"}]}),
+               sch._round_result({"ok": False, "error": "IPS sign-in expired"}))
+    check("S34.c2 verdict: a round that went through its cases but could not analyze them is not "
+          "'Server OK' - one failed case or all of them needs a look (app and CLI rounds), a round "
+          "with none failed is OK; the scheduler writes exactly the results the verdict reads",
+          one_of_three[0] == "warn" and "3 case(s) run, 1 failed" in one_of_three[1]
+          and "OK" not in one_of_three[1]
+          and all_failed[0] == "warn" and none_failed[0] == "ok" and cli_cases_failed[0] == "warn"
+          and written == ("1 case(s) run, 1 failed", "2 case(s) run, 1 failed", "1 case(s) run",
+                          "failed: IPS sign-in expired")
+          and [health.round_failed(w) for w in written] == [True, True, False, True]
+          and not health.round_failed("9 owner(s) checked") and not health.round_failed(""),
+          f"one={one_of_three} all={all_failed} none={none_failed} cli={cli_cases_failed} written={written}")
+
+    # --- b) the record: who writes what ---------------------------------------
+    store = HandsfreeStore(tmp / "handsfree_s34")
+    file = store.root / health.FILE_NAME
+    health._last_beat = 0.0
+    health.seen(store)
+    first = health.read(store)
+    stamp = file.stat().st_mtime_ns
+    health.seen(store)                       # inside the same minute: no second write
+    throttled = file.stat().st_mtime_ns == stamp
+    with health.busy(store, "request 01000034"):
+        during = health.read(store)
+    after_busy = health.read(store)
+    with health.round_run(store, "scheduled") as outcome:
+        in_round = health.read(store)
+        outcome["result"] = "2 case(s) run"
+    done = health.read(store)
+    try:
+        with health.round_run(store, "manual"):
+            raise RuntimeError("share went away")
+    except RuntimeError:
+        crashed = health.read(store)
+    with health.round_run(store, "manual") as outcome:
+        outcome.update(result="failed: a run is already in progress", count=False)
+    not_counted = health.read(store)
+    file.write_text(json.dumps({**done, "host": "old-box", "round_result": "theirs"}), encoding="utf-8")
+    health._last_beat = 0.0
+    health.seen(store)
+    moved = health.read(store)
+    file.write_text("{not json", encoding="utf-8")
+    unreadable = health.read(store)
+    no_root = health.read(object())
+    health._write(object(), {"busy": "x"}, "app")     # a store without a folder: nothing, no error
+    check("S34.d record: the beat writes host, pid and seen_at, at most once a minute; busy() marks a "
+          "request and clears it; a round records its start, end, result and trigger and clears busy - "
+          "also when it raises (failed: ...); a round that never ran (another run held the lock) "
+          "leaves the last round's record alone; a record left by another machine is not continued; "
+          "an unreadable record reads as none",
+          first.get("host") == here and first.get("pid") == os.getpid() and bool(first.get("seen_at"))
+          and first.get("runner") == "app" and throttled
+          and during.get("busy") == "request 01000034" and bool(during.get("busy_since"))
+          and after_busy.get("busy") == ""
+          and in_round.get("busy") == "round"
+          and done.get("busy") == "" and done.get("round_result") == "2 case(s) run"
+          and done.get("round_trigger") == "scheduled"
+          and bool(done.get("round_started_at")) and bool(done.get("round_finished_at"))
+          and crashed.get("round_result") == "failed: RuntimeError: share went away"
+          and crashed.get("busy") == "" and crashed.get("round_trigger") == "manual"
+          and not_counted.get("round_result") == crashed.get("round_result")
+          and moved.get("host") == here and "round_result" not in moved
+          and unreadable == {} and no_root == {},
+          f"first={first} throttled={throttled} during={during.get('busy')!r} done={done} "
+          f"crashed={crashed.get('round_result')!r} not_counted={not_counted.get('round_result')!r} "
+          f"moved={moved} unreadable={unreadable}")
+
+    # --- b2) a write Windows refuses (a client PC is reading the record) is owed, not lost
+    import threading as _thr
+    import time as _time
+    windows = os.name == "nt"         # only Windows refuses to replace an open file
+    with health.round_run(store, "scheduled") as outcome:
+        outcome["result"] = "3 case(s) run"
+    reader = open(file, "r", encoding="utf-8")
+    _thr.Timer(1.5, reader.close).start()        # a slow reader: longer than the usual five tries
+    t0 = _time.monotonic()
+    try:
+        health._write(store, {"busy": "request 01000035", "busy_since": "2026-12-08T10:41:04+08:00"}, "app")
+    finally:
+        waited = _time.monotonic() - t0
+        if not reader.closed:
+            reader.close()
+    patient = health.read(store)
+
+    saved_retries = health.WRITE_RETRIES
+    health.WRITE_RETRIES = 2
+    reader = open(file, "r", encoding="utf-8")   # a reader that outlasts every try
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said):
+            health._write(store, {"busy": "", "busy_since": ""}, "app")      # "no longer busy"
+        on_disk = json.loads(reader.read())
+        owed = dict(health._owed.get(str(file)) or {})
+    finally:
+        reader.close()
+        health.WRITE_RETRIES = saved_retries
+    health.seen(store)               # inside the same minute, but a change is owed: written now
+    settled = health.read(store)
+    stamp = file.stat().st_mtime_ns
+    health.seen(store)               # nothing owed any more: the minute applies again
+    quiet_again = file.stat().st_mtime_ns == stamp
+
+    try:
+        health._base(store.root)     # there, but it cannot be read as a file
+        base_raises = False
+    except OSError:
+        base_raises = True
+    base_missing = health._base(store.root / "no_such_status.json")
+    after_lock = {"busy": "request 01000036", "round_result": "3 case(s) run"}
+    locked_on_disk = "3 case(s) run"
+    if windows:
+        import msvcrt
+        size = file.stat().st_size
+        holder = open(file, "r+b")
+        msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, size)     # the record cannot be read
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                health._write(store, {"busy": "request 01000036", "busy_since": "x"}, "app")
+        finally:
+            holder.seek(0)
+            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, size)
+            holder.close()
+        locked_on_disk = health.read(store).get("round_result")
+        health.seen(store)
+        after_lock = health.read(store)
+    health._write(store, {"busy": "", "busy_since": ""}, "app")
+    check("S34.d2 record: a reader that holds the record for 1.5 s only delays the write; a write "
+          "refused to the end leaves the old record whole, says what it kept, and the next beat "
+          "(not a minute later) writes it - 'no longer busy' is never lost; a record that cannot "
+          "be read is not continued from nothing (the last round stays); no temp file stays behind",
+          patient.get("busy") == "request 01000035" and (not windows or waited > 0.9)
+          and (not windows or (on_disk.get("busy") == "request 01000035"
+                               and owed == {"busy": "", "busy_since": ""}
+                               and "kept for the next write: busy, busy_since" in said.getvalue()))
+          and settled.get("busy") == "" and settled.get("round_result") == "3 case(s) run"
+          and not health._owed.get(str(file)) and quiet_again
+          and base_raises and base_missing == {}
+          and locked_on_disk == "3 case(s) run"
+          and after_lock.get("busy") == "request 01000036"
+          and after_lock.get("round_result") == "3 case(s) run"
+          and not list(store.root.glob(".server_status.json.*.tmp")),
+          f"waited={waited:.1f}s patient={patient.get('busy')!r} owed={owed} said={said.getvalue()!r} "
+          f"settled={settled.get('busy')!r}/{settled.get('round_result')!r} quiet={quiet_again} "
+          f"base_raises={base_raises} locked_on_disk={locked_on_disk!r} after_lock={after_lock}")
+
+    # --- c) the scheduler and the CLI report themselves; the route and --status read it
+    saved_cfg = (getattr(app_config, "handsfree_role", "client"),
+                 getattr(app_config, "handsfree_started_as", ""))
+    saved_env = os.environ.pop("INTELAVATAR_HANDSFREE_ROLE", None)
+    saved_stores = (sch._store, orch._store, cli_mod._store, routes._store)
+    saved_scan, saved_once, saved_cleanup = orch.run_auto_scan, cli_mod._run_once, cli_mod._cleanup
+    try:
+        ss = HandsfreeStore(tmp / "handsfree_s34c")
+        sch._store = orch._store = cli_mod._store = routes._store = lambda: ss
+        sfile = ss.root / health.FILE_NAME
+        ss.save_config({"server_host": here, "owner_name": "Ann", "auto_source": "owner",
+                        "auto_check_enabled": False})
+        seen_inside: list = []
+
+        def fake_scan(store_, owner, max_cases, **kw):
+            if kw.get("on_start"):
+                kw["on_start"]()                  # as the real scan does once it holds the run lock
+            seen_inside.append(health.read(ss).get("busy"))
+            return {"ok": True, "cases": [{"case_nbr": "01000001", "mode": "full"},
+                                          {"case_nbr": "01000002", "mode": "error"}]}
+        orch.run_auto_scan = fake_scan
+
+        app_config.handsfree_role, app_config.handsfree_started_as = "client", ""
+        health._last_beat = 0.0
+        sch._beat()
+        sch.run_once(trigger="manual")
+        client_wrote = sfile.exists()
+
+        app_config.handsfree_role = "server"
+        sch._beat()
+        beat_rec = health.read(ss)
+        sch.run_once(trigger="manual")
+        ran = health.read(ss)
+        orch.run_auto_scan = lambda *a, **k: {"ok": False, "error": "a run is already in progress"}
+        sch.run_once(trigger="manual")
+        busy_skip = health.read(ss)
+        orch.run_auto_scan = lambda *a, **k: {"ok": False, "error": "IPS sign-in expired"}
+        sch.run_once(trigger="scheduled")
+        failed_round = health.read(ss)
+        check("S34.e scheduler: only the server beats and records - a client's tick and round write "
+              "nothing; the server's round is marked busy while it runs and recorded with its result "
+              "(cases run, how many failed); a round another run kept from starting is not recorded; "
+              "a failed round is recorded as failed",
+              not client_wrote and beat_rec.get("host") == here and seen_inside == [None, "round"]
+              and ran.get("round_result") == "2 case(s) run, 1 failed" and ran.get("busy") == ""
+              and ran.get("round_trigger") == "manual"
+              and busy_skip.get("round_result") == "2 case(s) run, 1 failed"
+              and failed_round.get("round_result") == "failed: IPS sign-in expired"
+              and failed_round.get("round_trigger") == "scheduled",
+              f"client_wrote={client_wrote} seen_inside={seen_inside} ran={ran} "
+              f"busy_skip={busy_skip.get('round_result')!r} failed={failed_round.get('round_result')!r}")
+
+        # A tick that comes due while another run is at work must leave that
+        # run's activity alone: no new start time, and not cleared when it gives up.
+        health._write(ss, {"busy": "round", "busy_since": "2026-12-08T09:00:00+08:00"}, "app")
+        orch.run_auto_scan = lambda *a, **k: {"ok": False, "error": "a run is already in progress"}
+        sch.run_once(trigger="scheduled")
+        overlapped = health.read(ss)
+        health._write(ss, {"busy": "", "busy_since": ""}, "app")
+        # The owners file is gone: the round cannot start, and the record says so.
+        ss.save_config({"auto_source": "owners_file", "auto_owners_file": str(tmp / "s34_no_such_owners.txt")})
+        gone = sch.run_once(trigger="scheduled")
+        no_source = health.read(ss)
+        ss.save_config({"auto_source": "owner", "auto_owners_file": ""})
+        # The Outlook folder is part of the round, and of its result.
+        ss.save_config({"email_watch_enabled": True})
+        orig_email = orch.run_email_scan
+        orch.run_auto_scan = lambda *a, **k: {"ok": True, "cases": [{"case_nbr": "01000001", "mode": "full"}]}
+        mail_results = []
+        for mail in ({"ok": False, "error": "Outlook is not running"},
+                     {"ok": True, "cases": [{"case_nbr": "01000003", "mode": "error"}]},
+                     {"ok": True, "cases": []},
+                     {"ok": False, "error": "a run is already in progress"}):
+            orch.run_email_scan = lambda *a, _mail=mail, **k: _mail
+            sch.run_once(trigger="manual")
+            mail_results.append(health.read(ss).get("round_result"))
+        orch.run_email_scan = orig_email
+        ss.save_config({"email_watch_enabled": False})
+        # A new process finds a round the one before it never finished ...
+        import subprocess
+        other = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                 stdin=subprocess.PIPE)
+        try:
+            # ... or one that another process (a CLI round) is still running.
+            running_since = health._now_iso()
+            sfile.write_text(json.dumps({**health.read(ss), "pid": other.pid, "runner": "cli",
+                                         "busy": "round", "busy_since": running_since,
+                                         "busy_pid": other.pid}), encoding="utf-8")
+            health._written.discard(str(sfile))
+            health._last_beat = 0.0
+            sch._beat()
+            cli_at_work = health.read(ss)
+        finally:
+            other.communicate(b"")
+        health._last_beat = 0.0
+        sch._beat()                                  # that process has ended
+        cli_ended = health.read(ss)
+        sfile.write_text(json.dumps({**health.read(ss), "pid": other.pid, "busy": "round",
+                                     "busy_since": "2026-12-05T10:00:00+08:00"}), encoding="utf-8")
+        health._written.discard(str(sfile))
+        health._last_beat = 0.0
+        sch._beat()
+        restarted = health.read(ss)
+        health._write(ss, {"busy": "request 01000036", "busy_since": "2026-12-08T10:00:00+08:00"}, "app")
+        health._last_beat = 0.0
+        sch._beat()
+        still_mine = health.read(ss)
+        health._write(ss, {"busy": "", "busy_since": ""}, "app")
+        check("S34.e2 scheduler: a round that finds another run at work leaves its activity and start "
+              "time alone; a round that cannot start (owners file gone) is recorded as failed; the "
+              "Outlook part is in the round's result (failed, cases failed, nothing new, kept out by "
+              "another run) and a failure there needs a look; a restarted process drops the activity "
+              "of the one before it, keeps the last round, and never drops its own - nor the round "
+              "another process is still running (dropped once that process has ended)",
+              overlapped.get("busy") == "round" and overlapped.get("busy_since") == "2026-12-08T09:00:00+08:00"
+              and overlapped.get("round_result") == failed_round.get("round_result")
+              and gone.get("ok") is False and str(no_source.get("round_result")).startswith("failed: ")
+              and no_source.get("round_trigger") == "scheduled" and no_source.get("busy") == ""
+              and mail_results == ["1 case(s) run; Outlook failed: Outlook is not running",
+                                   "1 case(s) run; Outlook: 1 case(s) run, 1 failed",
+                                   "1 case(s) run", "1 case(s) run"]
+              and [health.round_failed(r) for r in mail_results] == [True, True, False, False]
+              and restarted.get("busy") == "" and restarted.get("pid") == os.getpid()
+              and restarted.get("round_result") == "1 case(s) run"
+              and still_mine.get("busy") == "request 01000036"
+              and (cli_at_work.get("busy"), cli_at_work.get("busy_since"), cli_at_work.get("busy_pid"))
+              == ("round", running_since, other.pid) and cli_at_work.get("pid") == os.getpid()
+              and cli_ended.get("busy") == "" and "busy_pid" not in cli_ended,
+              f"overlapped={overlapped.get('busy')!r}/{overlapped.get('busy_since')!r} gone={gone} "
+              f"no_source={no_source.get('round_result')!r} mail={mail_results} "
+              f"restarted={restarted.get('busy')!r}/{restarted.get('round_result')!r} "
+              f"cli_at_work={cli_at_work.get('busy')!r}/{cli_at_work.get('busy_pid')!r} "
+              f"cli_ended={cli_ended.get('busy')!r} "
+              f"still_mine={still_mine.get('busy')!r}")
+
+        cli_mod._cleanup = lambda: None
+        cli_mod._run_once = lambda owner="", list_views=None: 0
+        rc_ok = cli_mod._run_owners(["Ann", "Bob"])
+        cli_good = health.read(ss)
+        cli_mod._run_once = lambda owner="", list_views=None: 1 if owner == "Bob" else 0
+        rc_bad = cli_mod._run_owners(["Ann", "Bob"])
+        cli_bad = health.read(ss)
+        check("S34.f CLI: an owners round of services.handsfree.cli records itself as a CLI round, with "
+              "the owners that failed when some did",
+              rc_ok == 0 and cli_good.get("runner") == "cli" and cli_good.get("round_trigger") == "cli"
+              and cli_good.get("round_result") == "2 owner(s) checked"
+              and rc_bad == 1 and cli_bad.get("round_result") == "failed: owner check(s) of Bob",
+              f"rc={rc_ok},{rc_bad} good={cli_good} bad={cli_bad.get('round_result')!r}")
+
+        # the route (any PC) and cli --status say the same sentence
+        app = Flask("handsfree_smoke_s34")
+        app.register_blueprint(routes.handsfree_bp)
+        client = app.test_client()
+        cli_mod._run_once = lambda owner="", list_views=None: 0
+        cli_mod._run_owners(["Ann"])
+        ss.request_case("01000077", requested_by="Ann")
+        app_config.handsfree_role = "client"
+        r = client.get("/handsfree/server_health")
+        body = r.get_json()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_status = cli_mod.main(["--status"])
+        printed = out.getvalue()
+        sfile.unlink()
+        ss.save_config({"auto_check_enabled": True, "auto_check_host": here,
+                        "auto_next_run_at": (datetime.now().astimezone()
+                                             - timedelta(hours=5)).isoformat(timespec="seconds")})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_down = cli_mod.main(["--status"])
+        check("S34.g route and CLI: GET /handsfree/server_health answers on a client with the verdict, "
+              "the facts and the case requests waiting; `cli --status` prints the same sentence and "
+              "exits 0 when the server is OK, 1 when it is not (no record and a round five hours "
+              "overdue: DOWN)",
+              r.status_code == 200 and body["level"] == "ok" and body["server_host"] == here
+              and body["requests_waiting"] == 1 and any("requests waiting: 1" in ln for ln in body["lines"])
+              and rc_status == 0 and f"[OK] {body['label']}" in printed
+              and rc_down == 1 and "[DOWN]" in out.getvalue() and "has not run" in out.getvalue(),
+              f"status={r.status_code} body={body} rc={rc_status},{rc_down} printed={printed!r} "
+              f"down={out.getvalue()!r}")
+    finally:
+        sch._store, orch._store, cli_mod._store, routes._store = saved_stores
+        orch.run_auto_scan, cli_mod._run_once, cli_mod._cleanup = saved_scan, saved_once, saved_cleanup
+        app_config.handsfree_role, app_config.handsfree_started_as = saved_cfg
+        if saved_env is not None:
+            os.environ["INTELAVATAR_HANDSFREE_ROLE"] = saved_env
+        health._last_beat = 0.0
+
+
 def run_smoke() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="handsfree_smoke_"))
+    # Usage tracking (services.gather_service) writes every Beacon post to a
+    # shared analytics folder, and this suite approves dozens of made-up
+    # drafts. Pin that folder to the temp directory for the whole process -
+    # it is never un-pinned, so a write still in flight at the end cannot
+    # fall through to the real share.
+    from services import gather_service as _gather
+    _gather._root_cache, _gather._outbox_root = _gather._ensure_layout(tmp / "gather"), None
     try:
         smoke_soql()
+        smoke_request_classifier()
         smoke_composer()
         from . import runner as _runner_mod
         _runner_mod.HandsfreeRunner.ECHO_ADVICE_ENABLED = False   # no network in the smoke
@@ -5959,7 +7542,11 @@ def run_smoke() -> int:
         smoke_review_fixes_3(tmp)
         smoke_review_fixes_4(tmp)
         smoke_session_renewal_identity(tmp)
+        smoke_post_tracking(tmp)
+        smoke_client_view(tmp)
+        smoke_server_health(tmp)
     finally:
+        _settle_gather_writes()
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nsmoke result: {'ALL PASS' if not PASS_FAIL else 'FAILURES: ' + ', '.join(PASS_FAIL)}")
     return 0 if not PASS_FAIL else 1

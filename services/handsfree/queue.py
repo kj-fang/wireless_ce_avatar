@@ -43,6 +43,12 @@ VALID_STATUSES = {"pending_review", "approved", "posted", "rejected", "post_fail
 
 _LOCK = threading.Lock()
 
+# HandsfreeStore.load_config puts the reason under this key when config.json
+# is there (or its folder is not reachable) but could not be read. The values
+# next to it are then the defaults, and say nothing about the real settings -
+# above all not who the Beacon server is. Never written to the file.
+CONFIG_UNREADABLE = "_unreadable"
+
 
 class HandsfreeShareUnavailable(RuntimeError):
     """The shared Handsfree folder cannot be reached or written."""
@@ -128,19 +134,21 @@ _SHARE_RETRIES = 5          # a reader on another PC holds the file open for ~1 
 _SHARE_RETRY_DELAY_S = 0.2
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _atomic_write(path: Path, text: str, *, retries: int = 0) -> None:
     # Unique temp name: two machines replacing the same file must not share a temp.
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(text, encoding="utf-8")
     # Windows refuses to replace a file another process has open (a client's
     # page reading it over SMB: WinError 5/32). Such a reader is gone within
     # a second, so retry briefly; the temp file never stays behind.
-    for attempt in range(_SHARE_RETRIES):
+    # `retries`: more patience for a file many PCs read all the time.
+    tries = retries or _SHARE_RETRIES
+    for attempt in range(tries):
         try:
             os.replace(tmp, path)
             return
         except PermissionError:
-            if attempt == _SHARE_RETRIES - 1:
+            if attempt == tries - 1:
                 tmp.unlink(missing_ok=True)
                 raise
             time.sleep(_SHARE_RETRY_DELAY_S)
@@ -339,22 +347,50 @@ class HandsfreeStore:
 
     def load_config(self) -> dict:
         """Defaults overlaid with config.json, re-read only when the file's
-        mtime/size changed (a stat is far cheaper than a read on the share)."""
+        mtime/size changed (a stat is far cheaper than a read on the share).
+
+        No config.json in a store that is there: the defaults (nothing was
+        saved yet). A config that could not be read - the share is away, the
+        file is held or is not JSON: the defaults too, marked with
+        CONFIG_UNREADABLE and the reason, so a caller that decides something
+        on a setting (who the server is, dry run) can tell "not set" from
+        "not known"."""
         cfg = dict(self.DEFAULT_CONFIG)
+
+        def unreadable(what: str, e: Exception) -> dict:
+            print(f"[handsfree.queue] config {what} failed: {e}")
+            cfg[CONFIG_UNREADABLE] = f"{type(e).__name__}: {e}"
+            return cfg
+
         try:
             st = os.stat(self.config_path)
-        except FileNotFoundError:
-            return cfg
+        except FileNotFoundError as e:
+            # A share that is away raises this too (the network path was not
+            # found): only a store folder that answers has "no config yet".
+            if self.config_path.parent.is_dir():
+                return cfg
+            return unreadable("stat", e)
         except OSError as e:
-            print(f"[handsfree.queue] config stat failed: {e}")
-            return cfg
+            return unreadable("stat", e)
         key = (st.st_mtime_ns, st.st_size)
         if self._config_cache is None or self._config_cache[0] != key:
+            last: Optional[Exception] = None
+            for _attempt in range(3):
+                # Another PC replacing the file refuses a read for a moment.
+                try:
+                    text = self.config_path.read_text(encoding="utf-8")
+                    break
+                except OSError as e:
+                    last = e
+                    time.sleep(_SHARE_RETRY_DELAY_S)
+            else:
+                return unreadable("read", last)
             try:
-                data = json.loads(self.config_path.read_text(encoding="utf-8"))
-            except Exception as e:
-                print(f"[handsfree.queue] config read failed: {e}")
-                return cfg
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    raise ValueError("not a JSON object")
+            except ValueError as e:
+                return unreadable("read", e)
             self._config_cache = (key, data)
         cfg.update(copy.deepcopy(self._config_cache[1]))
         return cfg
@@ -371,18 +407,62 @@ class HandsfreeStore:
         # cannot be read is never replaced by the defaults plus one field.
         with _LOCK, shared_file_lock(self.config_path):
             current = read_json_for_update(self.config_path, what="shared config")
-            merged = {**copy.deepcopy(self.DEFAULT_CONFIG), **current, **(cfg or {})}
-            _atomic_write(self.config_path, json.dumps(merged, indent=2))
-            # Prime the read cache with what was just written: two writes
-            # inside one mtime tick with equal sizes would otherwise look
-            # unchanged to load_config and the second merge would start
-            # from the first's stale snapshot.
-            try:
-                st = os.stat(self.config_path)
-                self._config_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(merged))
-            except OSError:
-                self._config_cache = None
+            return self._write_config(current, cfg or {})
+
+    def _write_config(self, current: dict, updates: dict) -> dict:
+        """Write current + updates over the defaults. The caller holds _LOCK
+        and the shared file lock and has read `current` inside them."""
+        merged = {**copy.deepcopy(self.DEFAULT_CONFIG), **current, **updates}
+        merged.pop(CONFIG_UNREADABLE, None)      # load_config's mark, not a setting
+        _atomic_write(self.config_path, json.dumps(merged, indent=2))
+        # Prime the read cache with what was just written: two writes
+        # inside one mtime tick with equal sizes would otherwise look
+        # unchanged to load_config and the second merge would start
+        # from the first's stale snapshot.
+        try:
+            st = os.stat(self.config_path)
+            self._config_cache = ((st.st_mtime_ns, st.st_size), copy.deepcopy(merged))
+        except OSError:
+            self._config_cache = None
         return merged
+
+    def claim_server_host(self, host: str, take_over: bool = False) -> str:
+        """Register `host` as the one Beacon server (shared config key
+        server_host) and return the machine that holds the role afterwards.
+
+        Compare-and-set under the same locks as save_config, so two servers
+        starting at once agree on one holder:
+          - a holder is already registered: it keeps the role (returned
+            unchanged) unless take_over;
+          - nobody is registered, but the in-app schedule is ON on another
+            machine: that machine is the server in use - it is registered,
+            not the caller, so an upgrade never takes the rounds away from
+            the machine that runs them;
+          - otherwise the caller is registered.
+        A take-over from another machine also switches the in-app schedule
+        off: it is bound to the machine that pressed Start (auto_check_host)
+        and would otherwise stay "ON" on a machine that may no longer run it.
+        """
+        host = str(host or "").strip()
+        if not host:
+            raise ValueError("claim_server_host: empty host name")
+        with _LOCK, shared_file_lock(self.config_path):
+            current = read_json_for_update(self.config_path, what="shared config")
+            holder = str(current.get("server_host") or "").strip()
+            if holder and (not take_over or holder.casefold() == host.casefold()):
+                return holder
+            updates: dict = {"server_host": host}
+            scheduled_on = str(current.get("auto_check_host") or "").strip()
+            schedule_elsewhere = bool(current.get("auto_check_enabled") and scheduled_on
+                                      and scheduled_on.casefold() != host.casefold())
+            if take_over:
+                if schedule_elsewhere:
+                    updates.update({"auto_check_enabled": False, "auto_check_host": "",
+                                    "auto_next_run_at": ""})
+            elif schedule_elsewhere:
+                updates["server_host"] = scheduled_on
+            self._write_config(current, updates)
+            return updates["server_host"]
 
     # ------------------------------------------------------------------
     # ledger (one file per case)
@@ -653,6 +733,12 @@ class HandsfreeStore:
             "confidence": confidence,
             "draft_plain": draft_plain,
             "draft_html": draft_html,
+            # What Beacon SUGGESTED, kept as it was generated: draft_plain is
+            # rewritten by the reviewer's edits and by what finally posts, and
+            # usage tracking compares the two (gather_service.record_handsfree_post)
+            # to learn which parts reviewers really pass on.
+            "suggested_plain": draft_plain,
+            "suggested_source": "enqueue",
             "post_result": None,
             "shared_log_path": shared_log_path,
             "analysis": analysis,              # full CaseAnalysis dump for the UI
@@ -729,6 +815,12 @@ class HandsfreeStore:
             status = fields.get("status")
             if status is not None and status not in VALID_STATUSES:
                 raise ValueError(f"invalid status: {status}")
+            if "draft_plain" in fields and "suggested_plain" not in rec:
+                # A draft queued before suggestions were kept: the text it
+                # holds right before its first change is the best original
+                # there is (it may already carry edits - hence the source).
+                rec["suggested_plain"] = rec.get("draft_plain") or ""
+                rec["suggested_source"] = "first_edit"
             rec.update(fields)
             rec["updated_at"] = _now_iso()
             p = self.queue_dir / f"{draft_id}.json"

@@ -31,9 +31,18 @@ On the page
   - The queue shows only the cases IPS lists under your name. Tick
     "everyone's cases" to see all owners.
   - "Analyze this case": type a case number and the request goes to the
-    Beacon server, which runs the analysis. The line under the button
-    follows the request (pending / running / done) and the draft appears
-    in your queue when it is finished.
+    Beacon server, which runs the analysis. "My requests" under the
+    button follows each case you sent: waiting (and why: the server is in
+    a round, cases ahead of yours, the server is down), analyzing, then
+    ready with "Open draft", or failed with the reason and "Try again".
+    It is still there after you reload or reopen the page; a result stays
+    listed for a day or until you press Dismiss.
+    When a case finishes while the page is open you are told: a message
+    on the page, a mark in the window title and, once you allowed it in
+    the browser (asked the first time you send a case), a Windows
+    notification you can click to open the draft. With the page closed
+    there is no notification; the result is in "My requests" when you
+    open it again.
   - Open a draft and edit the text if needed. Under the text, "Post as"
     decides who sees the comment: "Internal to Intel" is preselected on
     every draft; pick "External to customer" only when the reply is meant
@@ -43,8 +52,20 @@ On the page
   - "Open in Avatar analysis" opens the Avatar chatbot with the case's
     decoded log preloaded and the issue filled in. It is greyed out with
     "no log to analysis" when the server analysed the case without a log.
-  - "Start automatic analysis" shows the server's schedule read-only
-    (host, next round, last result). Start/Stop exist only on the server.
+    The log is copied from the share to this PC first (started as soon as
+    you open the draft), because the chatbot is slow on a log it has to
+    read over the network; the copies are under
+    IntelAvatar_files\handsfree\handoff_logs and removed after two weeks
+    without use.
+  - A request that ends as "failed: the AI reader did not answer" means
+    the AI service did not respond while the server read the case. Nothing
+    was drafted for the customer; press "Try again" a few minutes later.
+  - "My settings" holds the two settings of THIS PC: dry run (Approve
+    posts nothing while it is on) and Post backend. They apply only to
+    the drafts you approve here. Everything else, and the automatic
+    analysis itself, is set and started on the Beacon server.
+  - From the Avatar home page, "Open Handsfree" on the Handsfree
+    dashboard opens this page.
 
 Where things are
   Logs and local data: %USERPROFILE%\Downloads\IntelAvatar_files\logs

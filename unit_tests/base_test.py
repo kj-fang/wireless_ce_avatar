@@ -93,6 +93,21 @@ class BaseTestCase(unittest.TestCase):
             side_effect=handsfree_queue.HandsfreeShareUnavailable(
                 "unit tests never open the shared Handsfree folder")))
 
+        # A PC's own Beacon settings (dry run, post backend) live in a local
+        # file under avatarfiles_dir. No test writes one into the fixture
+        # folder: with no path the values are simply the shared config's. A
+        # test of local_settings itself patches the path to a temp folder.
+        import services.handsfree.local_settings as handsfree_local
+        cls._start_patch(patch.object(handsfree_local, "path", return_value=None))
+
+        # Same reasoning for the Gather (usage analytics) share: a route test
+        # that reaches a real gather_service call would file test traffic
+        # next to the team's real usage records. Collection is switched off
+        # for every test; a test of the Gather writers themselves pins the
+        # root to a temp folder and patches this back on.
+        import services.gather_service as gather_service
+        cls._start_patch(patch.object(gather_service, "_collection_enabled", return_value=False))
+
     @classmethod
     def tearDownClass(cls):
         for patcher in reversed(cls._patchers):

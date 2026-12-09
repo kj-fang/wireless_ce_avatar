@@ -4,7 +4,7 @@ import shutil
 from typing import Optional
 
 from configs.path_configs import (
-    KEY_PATH_prim, KEY_PATH_bkup, CLASSIFY_PATH,
+    get_key_path, get_classify_path,
     LOG_PARSER_DATA_DIR_prim, LOG_PARSER_DATA_DIR_bkup,
     LOCAL_LOG_PARSER_DATA_DIR,
     SKILLS_CONFIG_DIR_prim, SKILLS_CONFIG_DIR_bkup, SKILLS_YAML_FILENAME,
@@ -224,7 +224,7 @@ def configure_llm_personal_token(llm_helper, key_module, avatarfiles_dir: str) -
         print(f"🔑 [LLM] personal gnaigpt token for user '{login}' "
               f"(then falls back to {len(deduped)} shared/common tokens on 429)")
         llm_helper.set_up(
-            personal_token, key_module.gnaigpt_url, key_module.gnaigpt_model, CLASSIFY_PATH,
+            personal_token, key_module.gnaigpt_url, key_module.gnaigpt_model, get_classify_path(),
             token_pool=combined_pool,
             personal_token=personal_token,
             on_personal_token_expired=_make_personal_token_expired_hook(login),
@@ -236,13 +236,20 @@ def configure_llm_personal_token(llm_helper, key_module, avatarfiles_dir: str) -
     # with everyone else — without randomizing the starting pick, everyone
     # would always open on the same first-listed entry until it dies.
     llm_helper.set_up(
-        fallback_pool[0][1], key_module.gnaigpt_url, key_module.gnaigpt_model, CLASSIFY_PATH,
+        fallback_pool[0][1], key_module.gnaigpt_url, key_module.gnaigpt_model, get_classify_path(),
         token_pool=fallback_pool,
         random_start=True,
     )
     return None
 
-def set_up(socketio):
+def set_up(socketio, prewarm: bool = True):
+    """
+    Configure the app: folders, keys, the LLM and every chatbot agent.
+
+    `prewarm=False` is for the command-line tools (services/sleepstudy_cli):
+    they need the LLM and the agents, not the ChromeDriver set-up or the
+    Snowflake / Salesforce sessions warmed for the web pages' first request.
+    """
     # download dir
     avatarfiles_dir, driver_dir, prompt_dir = helpers.init_download_dir()
     app_config.set_avatarfiles_dir(avatarfiles_dir)
@@ -251,6 +258,32 @@ def set_up(socketio):
 
     # project root
     app_config.set_project_root(str(Path(__file__).parent.parent.absolute()))
+
+    # KEY_PATH / CLASSIFY_PATH / SKILLS_CONFIG_DIR don't depend on each other,
+    # so probe all three concurrently instead of one after another — total
+    # wait is then bounded by the slowest share instead of their sum. Results
+    # are collected later, at the point each is actually needed; by then the
+    # thread has often already finished, so blocking on it there is free.
+    _boot_warm: dict = {}
+
+    def _warm_key_path():
+        _boot_warm["key_path"] = get_key_path()
+
+    def _warm_skills_refresh():
+        try:
+            _boot_warm["skills_refresh"] = refresh_local_cloud_baseline()
+        except Exception as e:
+            print(f"⚠️  Cloud baseline refresh failed: {e}")
+            _boot_warm["skills_refresh"] = (None, None)
+
+    key_thread = Thread(target=_warm_key_path, name="boot-warm-key", daemon=True)
+    key_thread.start()
+    skills_thread = Thread(target=_warm_skills_refresh, name="boot-warm-skills-config", daemon=True)
+    skills_thread.start()
+    # classify_path has no result to collect here: it is cached under its own
+    # key (get_load_path_cached), so the later get_classify_path() call inside
+    # configure_llm_personal_token() just reuses whatever this warms.
+    Thread(target=get_classify_path, name="boot-warm-classify", daemon=True).start()
 
     # Pre-warm the feedback sidecar's share probe now that
     # avatarfiles_dir is set — running this earlier (e.g. at module
@@ -261,7 +294,8 @@ def set_up(socketio):
 
 
     # key
-    key_path = helpers.get_load_path(KEY_PATH_prim, KEY_PATH_bkup)
+    key_thread.join()
+    key_path = _boot_warm.get("key_path")
     if key_path != None:
         key = helpers.load_module(key_path, "key_moudle")
         app_config.set_key(key)
@@ -271,13 +305,14 @@ def set_up(socketio):
     # This is the single initialization point — do not re-create it elsewhere
     # (a second DriverManager would re-run ChromeDriver setup on the same dir
     # and could overwrite this reference while the prewarm thread uses it).
-    from services.driver_manage_service import DriverManager
-    if app_config.driver_manager is None:
-        app_config.set_driver_manager(DriverManager(app_config.avatarfiles_dir))
+    if prewarm:
+        from services.driver_manage_service import DriverManager
+        if app_config.driver_manager is None:
+            app_config.set_driver_manager(DriverManager(app_config.avatarfiles_dir))
 
-    # Pre-warm Snowflake + Salesforce VF session in background so first user request is fast
-    if key_path is not None:
-        Thread(target=_prewarm_connections, args=(key.snowflake_passwd,), daemon=True).start()
+        # Pre-warm Snowflake + Salesforce VF session in background so first user request is fast
+        if key_path is not None:
+            Thread(target=_prewarm_connections, args=(key.snowflake_passwd,), daemon=True).start()
 
     # Mirror the shared Speclets (per-profile agent prompt + report format) in
     # the background. Deliberately not awaited: the share probe alone can take
@@ -318,16 +353,14 @@ def set_up(socketio):
     skills_loaded = False
     share_reachable = False   # reused below so NW does not probe the share again
     set_active_source("cloud")
-    try:
-        refreshed_path, refreshed_date = refresh_local_cloud_baseline()
-        share_reachable = refreshed_path is not None
-        if refreshed_path is not None:
-            print(f"📥 Refreshed local cloud baseline → {refreshed_path} "
-                  f"(date={refreshed_date})")
-        else:
-            print("ℹ️  Cloud baseline refresh skipped — share folder unreachable.")
-    except Exception as e:
-        print(f"⚠️  Cloud baseline refresh failed: {e}")
+    skills_thread.join()
+    refreshed_path, refreshed_date = _boot_warm.get("skills_refresh", (None, None))
+    share_reachable = refreshed_path is not None
+    if refreshed_path is not None:
+        print(f"📥 Refreshed local cloud baseline → {refreshed_path} "
+              f"(date={refreshed_date})")
+    else:
+        print("ℹ️  Cloud baseline refresh skipped — share folder unreachable.")
 
     chosen_yaml, chosen_date, chosen_source = current_active_yaml()
     if chosen_yaml is not None and chosen_yaml.exists():

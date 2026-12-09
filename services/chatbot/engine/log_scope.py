@@ -843,6 +843,89 @@ class LogScopeMixin:
 
         return "[" + " | ".join(header) + "]\n" + body
 
+    SKILL_FOCUS_CHUNKS = 8
+
+    def _spread_focus_lines(self, lines: list) -> list:
+        """
+        A skill's matched lines as contiguous chunks spread evenly over the
+        whole window (the first at its start, the last at its end), sized so
+        they fit the payload's character budget. Every part of a long window
+        is seen, and each chunk keeps a sequence (a suspend and the resume
+        after it, a scan and its roam) together; an omitted-lines marker sits
+        between chunks. Lines are never cut from the tail by the character
+        limit. Opt-in: SKILL_FOCUS_SAMPLING = "spread".
+        """
+        budget = int(self.MAX_SKILL_FOCUS_CHARS * 0.85)     # room for headers and cross-skill hints
+        max_lines = self.MAX_SKILL_FOCUS_LINES
+        n = len(lines)
+        size = [len(l) + 1 for l in lines]
+        if n <= max_lines and sum(size) <= budget:
+            return lines
+        chosen: set = set()
+        used = 0
+
+        def take(i: int) -> bool:
+            nonlocal used
+            if i in chosen or i >= n:
+                return True
+            if used + size[i] > budget or len(chosen) >= max_lines:
+                return False
+            chosen.add(i)
+            used += size[i]
+            return True
+
+        # 1. Anchors (SKILL_FOCUS_ANCHORS, a regex: e.g. suspend / resume / wake
+        #    lines) with the line after each, up to 40% of the budget, evenly
+        #    sampled when there are more.
+        #    A list of regexes is taken tier by tier, the first tier first.
+        tiers = getattr(self, "SKILL_FOCUS_ANCHORS", None) or []
+        if isinstance(tiers, str):
+            tiers = [tiers]
+        cap = int(budget * 0.4)
+        for pattern in tiers:
+            room = cap - used
+            if room <= 0:
+                break                   # the anchors' share is spent
+            rx = re.compile(pattern)
+            anchors = [i for i, l in enumerate(lines) if rx.search(l) and i not in chosen]
+            if not anchors:
+                continue                # nothing of this tier in the log: the next tier may match
+            cost = sum(size[i] + (size[i + 1] if i + 1 < n else 0) for i in anchors)
+            if cost > room:
+                keep = max(1, int(len(anchors) * room / cost))
+                anchors = [anchors[round(j * (len(anchors) - 1) / max(keep - 1, 1))] for j in range(keep)]
+            for i in anchors:
+                if not (take(i) and take(i + 1)):
+                    break
+
+        # 2. Contiguous chunks spread evenly over the window with what is left.
+        chunks = max(2, int(self.SKILL_FOCUS_CHUNKS))
+        left = budget - used
+        per_chars = max(1, left // chunks)
+        per_lines = max(1, (max_lines - len(chosen)) // chunks)
+        avg = max(1, sum(size) // n)
+        k = max(1, min(per_lines, per_chars // avg))
+        for c in range(chunks):
+            start = round(c * (n - k) / (chunks - 1))
+            spent, i = 0, start
+            while i < n and i - start < per_lines and spent + size[i] <= per_chars:
+                if i not in chosen:
+                    if not take(i):
+                        break
+                    spent += size[i]
+                i += 1
+
+        # 3. In log order, with a marker where lines were left out.
+        out, prev = [], -1
+        for i in sorted(chosen):
+            if i > prev + 1:
+                out.append(f"... ({i - prev - 1} lines omitted) ...")
+            out.append(lines[i] if size[i] <= per_chars * 4 else lines[i][:per_chars * 4])
+            prev = i
+        if prev < n - 1:
+            out.append(f"... ({n - 1 - prev} lines omitted) ...")
+        return out
+
     def _build_skill_focus_payload(self, skill_name: str, new_added: int, total_count: int) -> str:
         """
         Build a compact, token-efficient payload for current skill analysis.
@@ -852,9 +935,13 @@ class LogScopeMixin:
         lines = list(cached.get("lines", []) or [])
         line_count = len(lines)
 
-        # Keep head+tail to preserve both early and latest evidence in this skill.
+        # Keep head+tail to preserve both early and latest evidence in this skill;
+        # an agent that opts in ("spread", the Sleep Study analysis) samples the
+        # whole window instead.
         focus_lines = lines
-        if line_count > self.MAX_SKILL_FOCUS_LINES:
+        if getattr(self, "SKILL_FOCUS_SAMPLING", "head_tail") == "spread":
+            focus_lines = self._spread_focus_lines(lines)
+        elif line_count > self.MAX_SKILL_FOCUS_LINES:
             head_n = self.MAX_SKILL_FOCUS_LINES // 2
             tail_n = self.MAX_SKILL_FOCUS_LINES - head_n
             focus_lines = lines[:head_n] + [

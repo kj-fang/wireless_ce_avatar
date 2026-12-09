@@ -1,4 +1,4 @@
-# version sleepstudy_driver_skills_2026-11-13 features:
+# version sleepstudy_driver_skills_2026-12-02 features:
 #   name: skill name
 #   description: a brief description of the skill
 #   keywords: use "-" to represent each keyword
@@ -21,11 +21,13 @@ modern_standby_wake:
     - "OS issued D0 Exit"
     - "RESUME FLOW STARTED"
     - "RESUME FLOW FINISHED"
-    - "Need to reload FW"
+    - "--> Need to reload FW"
     - "WITH reloading image"
+    - "WITHOUT reloading image"
+    - "Got Set Power State cmd from OS"
     - "SUSPEND FLOW STARTED"
     - "SUSPEND FLOW FINISHED"
-    - "Wakeup due to:"
+    - "Wakeup due to"
     - "WakeupReason"
     - "WAKEUP_BY_"
     - "eWakeReason"
@@ -49,10 +51,10 @@ modern_standby_wake:
          12:22:54:763 [OSC] OS issued D0 Entry Post Interrupts Enabled with PreviousState=<4>
          12:32:05:989 [OSC] OS issued D0 Exit Pre Interrupts Disabled with TargetState=<4>
          -> D0 for 9 min 11 s
-       Older and WDI (WinT) driver logs mark the same moments with "************************ SUSPEND ************************" and "************************ RESUME  ************************"; use them when the "OS issued" lines are absent.
+       Older and WDI (WinT) driver logs mark the same moments with "************************ SUSPEND ************************" and "************************ RESUME  ************************"; use them when the "OS issued" lines are absent. WDI logs also carry the OS request itself: "Got Set Power State cmd from OS, with power state value = 4" (to D3) and "... value = 1" (back to D0).
        Also give the Dx dwell (D0 Exit to the next D0 Entry) and the number of windows. Healthy connected standby wakes every several to tens of minutes and returns to Dx within about 1-3 s; a Dx dwell of seconds or less, repeating, is a loop (Standby Suspend/Resume Loop Signatures).
 
-    2. Wake reason. Read "Wakeup due to: <REASON>", "WakeupReason" (also in "mhiffDumpWowlanStatusesData: WakeupReason 0x........"), "eWakeReason" and "report wake reason" right after each D0 Entry.
+    2. Wake reason. Read "Wakeup due to: <REASON>" (some reasons carry a label before the colon, for example "Wakeup due to Ipv4 wildcard: WAKEUP_BY_PATTERN_IPV4_TCP_SYN_WILDCARD"; count every form), "WakeupReason" (also in "mhiffDumpWowlanStatusesData: WakeupReason 0x........"), "eWakeReason" and "report wake reason" right after each D0 Entry.
        WakeupReason is a bit mask (driver enum WOWLAN_WAKE_UP_REASON_API_E_VER_2): decode every set bit and name each one; 0x0 means no bit is set. A bit not listed below (for example 0x2000): quote the raw value, do not guess its meaning.
        Map each reason to a verdict category (step 7), and use the skill named for it to explain it:
        - NDIS / OS request: the Wi-Fi device did not wake the system.
@@ -76,7 +78,7 @@ modern_standby_wake:
          [UTIL] mhiffDumpWowlanStatusesData: WakeupReason              0x00000000
          [LCM] freqwake - Delta 429929 mSec (TH 90 sec), eWakeReason: 0 => reset.
 
-    3. Resume cost. From "RESUME FLOW STARTED" to "RESUME FLOW FINISHED", give the duration, and say whether the firmware was reloaded ("Consolidated D3 image is not intact --> Need to reload FW", "Starting resume flow WITH reloading image").
+    3. Resume cost. From "RESUME FLOW STARTED" to "RESUME FLOW FINISHED", give the duration, and say whether the firmware was reloaded ("Consolidated D3 image is not intact --> Need to reload FW", "Starting resume flow WITH reloading image") or kept ("Starting resume flow WITHOUT reloading image").
 
     4. OS requests while in D0. Count every "Got Command (M1 Message) <COMMAND>" between D0 Entry and D0 Exit, by command name, with the first and last time and the typical interval. Name the dominant command, how often it came, and whether it was periodic (service polling, a timer) or a one-off flow (a roam: TASK_SCAN -> TASK_CONNECT -> PROP_SET_ADD_CIPHER_KEYS).
 
@@ -114,15 +116,21 @@ standby_wowlan_arming:
     - "PatternNumber"
     - "numOf_GTK_ReKeys"
     - "numOfReceivedBeacons"
-    - "Wakeup due to:"
+    - "Wakeup due to"
     - "WAKEUP_BY_"
-    - "NLO"
+    - "Deactivating NLO"
+    - " NLO"
+    - "NLO_"
     - "OS issued D0 Entry"
     - "OS issued D0 Exit"
     - "* SUSPEND *"
     - "* RESUME "
   exclusive:
     - "qosSeqCounter"
+    - "hD3MgrGetCombinedEnabled"
+    - "ucodePatternNumber"
+    - "staId for"
+    - "prvRfdQueueDispatch"
     - "GTK entry"
     - "iGTK entry"
     - "BiGTK entry"
@@ -180,12 +188,11 @@ d3_resume_firmware_health:
     - "RESUME FLOW FINISHED"
     - "D3 image State"
     - "D3 image Status"
-    - "nicIsAlive"
     - "D3 is ALIVE"
     - "image is intact"
     - "is not intact"
     - "No need to reload FW"
-    - "Need to reload FW"
+    - "--> Need to reload FW"
     - "WITH reloading image"
     - "WITHOUT reloading image"
     - "FW was dead"
@@ -194,7 +201,7 @@ d3_resume_firmware_health:
     - "bIsSuspendFlowFailure"
     - "WAKEUP_BY_UCODE_ERROR"
     - "WakeupReason"
-    - "Wakeup due to:"
+    - "Wakeup due to"
     - "SUSPEND FLOW STARTED"
     - "SUSPEND FLOW FINISHED"
     - "uCode assert was detected"
@@ -245,7 +252,7 @@ standby_os_command_activity:
     - "CCmdPropDeviceServiceCommand"
     - "device service handler returned"
     - "WAKEUP_BY_NON_WIRELESS"
-    - "Wakeup due to:"
+    - "Wakeup due to"
     - "WakeupReason"
     - "OS issued D0 Entry"
     - "OS issued D0 Exit"
@@ -290,7 +297,6 @@ standby_scan_roam:
     - "Got Command (M1 Message) TASK_SCAN"
     - "TASK_SCAN - ScanTrigger"
     - "SCAN_COMPLETE_RESULTS"
-    - "ROAM_DECISION"
     - "Roam reason:"
     - "TASK ROAM"
     - "Got Command (M1 Message) TASK_CONNECT"
@@ -302,7 +308,7 @@ standby_scan_roam:
     - "WAKEUP_BY_11W_UNPROTECTED_DEAUTH_OR_DISASSOC"
     - "WAKEUP_BY_BEACON_FILTERED_IN"
     - "WakeupReason"
-    - "Wakeup due to:"
+    - "Wakeup due to"
     - "Deactivating NLO"
     - "OS issued D0 Entry"
     - "OS issued D0 Exit"
@@ -362,7 +368,7 @@ suspend_resume_ownership_amt:
     - "attempt to take ownership"
     - "RESUME FLOW AMT returned"
     - "Host owns NIC"
-    - "amtDoesHostOwnNicApi"
+    - "Host is NOT the semaphore owner"
     - "NIC ownership is at"
     - "host does not have the NIC ownership semaphore"
     - "SUSPEND FLOW STARTED"
@@ -383,7 +389,7 @@ suspend_resume_ownership_amt:
          [LCM] msysPreResumeOwnershipRegainFlowAPI: [RESUME FLOW] attempt to take ownership
          [LCM]  ### RESUME FLOW finish ownership regain flow. Host owns NIC
 
-    3. Waits: report any "NIC ownership is at ME - WAIT <n> seconds for ME to release ownership" or "host does not have the NIC ownership semaphore", with how long the host waited.
+    3. Waits: report any "NIC ownership is at ME - WAIT <n> seconds for ME to release ownership" "host does not have the NIC ownership semaphore" or "amtDoesHostOwnNicApi : Host is NOT the semaphore owner", with how long the host waited.
 
     4. Verdict: if ME held the NIC or the regain took seconds, say how much it added to each resume and that the delay is in the AMT / ME hand-over; if ME ownership stayed 0 and the regain was immediate, rule AMT out.
 
@@ -398,7 +404,6 @@ standby_device_power_save:
     - "CAM mode"
     - "winPowerMode"
     - "mpmHandleEvSetupConfigureLTR"
-    - "PSM"
     - "OS issued D0 Entry"
     - "OS issued D0 Exit"
     - "* SUSPEND *"
@@ -442,7 +447,7 @@ drips_blame_triage:
     - "RESUME FLOW FINISHED"
     - "OS issued D0 Entry"
     - "OS issued D0 Exit"
-    - "Wakeup due to:"
+    - "Wakeup due to"
     - "WakeupReason"
     - "wake reason is"
     - "drvKeyId"
@@ -476,8 +481,9 @@ drips_blame_triage:
        - Healthy connected standby in these cases: a wake every several to tens of minutes (WIFI-390260: about every 20 min), back to D3 within about 1-3 s. Six wakes in an hour including one missed-beacon wake was judged normal.
        - 80-90% DRIPS usually means many short wakes or a long D0 dwell per wake; 0% means something held the device or the platform for the whole session. Say which shape this session has.
 
-    4. Count the wake reasons, one per resume ("Wakeup due to: <REASON>", "WakeupReason 0x........", "wake reason is '<eWake...>'").
+    4. Count the wake reasons, one per resume ("Wakeup due to: <REASON>", also written with a label before the colon such as "Wakeup due to Ipv4 wildcard: <REASON>", "WakeupReason 0x........", "wake reason is '<eWake...>'").
        - WAKEUP_BY_PATTERN / WakeupReason 0x00000002 / 'eWakeWoWLANBitPatternMatch' (Sleep Study NetWakeReasonTypeBitmapPattern): the NIC did what the OS or an application programmed. Not a driver bug (WIFI-691969, WIFI-457458, WIFI-355296). Owner: application, OS or network traffic.
+       - WAKEUP_BY_PATTERN_IPV4_TCP_SYN, ..._IPV4_TCP_SYN_WILDCARD, ..._IPV6_TCP_SYN, ..._IPV6_TCP_SYN_WILDCARD / WakeupReason 0x00040000, 0x00080000, 0x00100000, 0x00200000: an incoming TCP SYN matched a wake pattern the OS programmed (the wildcard forms match any port). Same class and owner as a pattern wake; Standby WoWLAN & Offload Arming, step 4, has the experiments.
        - WAKEUP_BY_NON_WIRELESS / 0x00000000 / 'eWakeReasonUnknown' (Sleep Study NetWakeReasonTypeDevice or Ndis): this is the firmware's default value. It proves only that no wireless frame woke the device; in no thread did it prove a Wi-Fi fault by itself. The dwell shape decides (step 5, and Standby Suspend/Resume Loop Signatures).
        - WAKEUP_BY_DISCONNECTION_ON_MISSED_BEACON / 0x00000004 / "Connection lost during D3 due to missed beacons": the AP went away. One such wake, then an NLO wake and a reconnect, is expected (WIFI-398135). Owner: AP or RF environment if it repeats.
        - "uCode assert was detected", "FATAL_ERROR: uCode ASSERT(", "[RESUME FLOW] FW is dead, resetting NIC": the assert is a Wi-Fi firmware defect; quote rtStatus (WIFI-390260: 0x10028B2; WIFI-415192: 0x20100391). Use D3 Resume & Firmware Health, step 5.
@@ -510,7 +516,7 @@ standby_wake_loop_signatures:
     - "RESUME FLOW STARTED"
     - "OS issued D0 Entry"
     - "OS issued D0 Exit"
-    - "Wakeup due to:"
+    - "Wakeup due to"
     - "WakeupReason"
     - "wake reason is"
     - "WDI_GET_PM_PROTOCOL_OFFLOAD"

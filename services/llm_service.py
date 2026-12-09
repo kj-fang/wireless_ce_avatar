@@ -77,6 +77,33 @@ class _AnthropicResponseAdapter:
         self.usage = _AnthropicUsageAdapter(response.usage)
 
 
+_MODEL_VERSION_RE = re.compile(r"(?<!\d)(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)")
+
+
+def _model_version(model):
+    """(major, minor) parsed from a Claude model id, or None.
+
+    Handles "claude-sonnet-5-5" and the gateway's "claude-5-5-sonnet" shapes,
+    and ignores date suffixes such as "-20260514".
+    """
+    m = _MODEL_VERSION_RE.search(str(model or "").lower())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
+def _supports_sampling_params(model):
+    """False for Claude >= 4.7 / 5.x, which reject temperature/top_p/top_k with a 400."""
+    version = _model_version(model)
+    return version is None or version < (4, 7)
+
+
+def _supports_forced_tool_choice(model):
+    """False for Claude 5.x, which 400s on tool_choice type "tool" / "any"."""
+    version = _model_version(model)
+    return version is None or version < (5, 0)
+
+
 def _to_anthropic_tool_choice(tool_choice):
     """Convert OpenAI tool_choice value to Anthropic format."""
     if tool_choice is None or tool_choice == "none":
@@ -207,19 +234,26 @@ class _AnthropicCompletions:
                         "input_schema": fn["parameters"],
                     })
 
-        # Anthropic rejects requests that specify both temperature and top_p.
-        # Prefer temperature when it differs from the default; otherwise use top_p.
         params = dict(model=model, messages=filtered, max_tokens=max_tokens)
-        if top_p != 1.0:
-            params["top_p"] = top_p
-        else:
-            params["temperature"] = temperature
+        if _supports_sampling_params(model):
+            # Older models reject temperature and top_p together; prefer top_p when customised.
+            if top_p != 1.0:
+                params["top_p"] = top_p
+            else:
+                params["temperature"] = temperature
         if system:
             params["system"] = system
         if anthropic_tools:
             params["tools"] = anthropic_tools
         if tool_choice is not None:
             tc = _to_anthropic_tool_choice(tool_choice)
+            if tc is not None and tc["type"] != "auto" and not _supports_forced_tool_choice(model):
+                # Forced choice is rejected; fall back to auto and ask for the tool in the prompt.
+                target = tc.get("name")
+                hint = (f"You must respond by calling the `{target}` tool." if target
+                        else "You must respond by calling one of the provided tools.")
+                params["system"] = f"{params['system']}\n\n{hint}" if "system" in params else hint
+                tc = {"type": "auto"}
             if tc is not None:
                 params["tool_choice"] = tc
 
@@ -533,7 +567,7 @@ class LLM_helper:
             )
         self.model = model
         self.classifitation_path  = None
-        if Path(classifitation_path).exists():
+        if classifitation_path and Path(classifitation_path).exists():
             self.classifitation_path = classifitation_path
         print("classifitation_path", classifitation_path, self.classifitation_path)
 
@@ -685,14 +719,14 @@ class LLM_helper:
                 top_p=0.85,
                 frequency_penalty=0.1,
                 presence_penalty=0,
-                max_tokens=1500,
+                max_tokens=3000,
                 #stop=None
             )
             self.accumulate_usage(operation_usage, getattr(response, "usage", None))
             
             raw_output = response.choices[0].message.content
             print("raw_output:", raw_output)
-            json_match = re.search(r'\{.*\}', raw_output, re.DOTALL)
+            json_match = re.search(r'\{.*\}|\{.*', raw_output, re.DOTALL)
             if json_match:
                 json_str = json_match.group(0)
                 result = json.loads(json_str)

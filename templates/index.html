@@ -1389,19 +1389,19 @@
             --action-shadow: rgba(78, 119, 115, .22);
         }
         .chatbot-log-analysis-grid .shortcut-action-bluetooth {
-            --action-bg: #756b82;
-            --action-hover: #5d5368;
-            --action-shadow: rgba(117, 107, 130, .22);
+            --action-bg: #566f8d;
+            --action-hover: #445a73;
+            --action-shadow: rgba(86, 111, 141, .22);
         }
         .chatbot-log-analysis-grid .shortcut-action-linux {
-            --action-bg: #966957;
-            --action-hover: #794f40;
-            --action-shadow: rgba(150, 105, 87, .22);
+            --action-bg: #91656c;
+            --action-hover: #754d54;
+            --action-shadow: rgba(145, 101, 108, .22);
         }
         .chatbot-log-analysis-grid .shortcut-action-generic {
-            --action-bg: #68785e;
-            --action-hover: #4d5c47;
-            --action-shadow: rgba(104, 120, 94, .22);
+            --action-bg: #696d7a;
+            --action-hover: #505561;
+            --action-shadow: rgba(105, 109, 122, .22);
         }
         .chatbot-log-analysis-grid .chatbot-tech-btn {
             border-color: var(--action-hover);
@@ -1503,6 +1503,8 @@
                     <img src="{{ url_for('static', filename='handsfree_logo.svg') }}" alt="" aria-hidden="true">
                     <span>Powered by Handsfree</span>
                 </div>
+                <a class="btn btn-sm btn-outline-primary" id="home-open-handsfree" href="/handsfree/"
+                   title="Open the Handsfree page: send an IPS case to the Handsfree server for analysis, review its draft, and set how this PC posts">Open Handsfree</a>
                 <button type="button" class="btn btn-sm btn-outline-secondary" id="home-refresh" title="Refresh review queue">&#8635; Refresh</button>
             </div>
         </div>
@@ -1546,7 +1548,7 @@
             <div id="form-box">
         <form id="mainForm" method="post" onsubmit="handleSubmit(event)">
             <div style="display: flex; gap: 0; margin-top: 20px; margin-bottom: 35px; position: relative;">
-                <input type="text" class="form-control" id="case_number" name="case_number" placeholder="IPS case number (e.g., 00997200)" value="" required style="border-radius: 25px; padding: 12px 150px 12px 20px; flex: 1; font-family:'Inter', sans-serif;">
+                <input type="text" class="form-control" id="case_number" name="case_number" placeholder="IPS case number (e.g., 00997200)" value="" required inputmode="numeric" maxlength="8" pattern="\d{1,8}" autocomplete="off" style="border-radius: 25px; padding: 12px 150px 12px 20px; flex: 1; font-family:'Inter', sans-serif;">
                 <div class="action-icons">
                     <button id="case-submit-btn" type="button" class="icon-action-btn search" aria-label="Submit" title="Submit" onclick="handleSubmit(event, 'submit')" disabled>
                         Submit
@@ -2076,6 +2078,9 @@
                 return;
             }
 
+            // Keep only digits, max 8 characters
+            const sanitizeCaseNumber = (text) => text.replace(/\D/g, '').slice(0, 8);
+
             const updateCaseSubmitButtonColor = () => {
                 if (!caseSubmitBtn) {
                     return;
@@ -2111,13 +2116,8 @@
             input.addEventListener("paste", (e) => {
                 e.preventDefault();
                 const pastedText = (e.clipboardData || window.clipboardData).getData('text');
-                const trimmed = pastedText.trim();
-                
-                if (/^\d{1,8}$/.test(trimmed)) {
-                    input.value = trimmed.padStart(8, '0');
-                } else {
-                    input.value = trimmed;
-                }
+                const digits = sanitizeCaseNumber(pastedText);
+                input.value = digits ? digits.padStart(8, '0') : '';
                 updateCaseSubmitButtonColor();
             });
 
@@ -2141,7 +2141,13 @@
                 }
             });
 
-            input.addEventListener('input', updateCaseSubmitButtonColor);
+            input.addEventListener('input', () => {
+                const cleaned = sanitizeCaseNumber(input.value);
+                if (cleaned !== input.value) {
+                    input.value = cleaned;
+                }
+                updateCaseSubmitButtonColor();
+            });
             updateCaseSubmitButtonColor();
         });
         // Tab Switching

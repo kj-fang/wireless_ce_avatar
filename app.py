@@ -2,9 +2,34 @@ from flask import Flask
 from flask_socketio import SocketIO
 import argparse
 import json
+import logging
 import os
 import sys
 import webbrowser
+
+# Command-line tools for other teams start before anything below prints to
+# stdout or starts the web app: their stdout is a result (one JSON line) or,
+# for `sleepstudy-mcp`, the MCP protocol channel.
+#   IntelAvatar.exe sleepstudy-analyze ...   analyse (services/sleepstudy_cli.py)
+#   IntelAvatar.exe sleepstudy-collect ...   collect the Wi-Fi driver log only
+#   IntelAvatar.exe sleepstudy-mcs ...       MCS Analyzer run folder or plan (services/sleepstudy_bridge.py)
+#   IntelAvatar.exe sleepstudy-mcs-etw ...   MCS Analyzer live ETW capture (its etl-findings)
+#   IntelAvatar.exe sleepstudy-mcp           MCP server over stdio
+# `sleepstudy-bridge from-mcs | from-mcs-etw | mcp` is the older spelling of the last three.
+_SLEEPSTUDY_BRIDGE = {"sleepstudy-mcs": "from-mcs", "sleepstudy-mcs-etw": "from-mcs-etw", "sleepstudy-mcp": "mcp"}
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in (
+        "sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-bridge", *_SLEEPSTUDY_BRIDGE):
+    _argv = sys.argv[2:]
+    if sys.argv[1] in _SLEEPSTUDY_BRIDGE:
+        from services.sleepstudy_bridge import main as _tool
+        _argv = [_SLEEPSTUDY_BRIDGE[sys.argv[1]]] + _argv
+    elif sys.argv[1] == "sleepstudy-bridge":
+        from services.sleepstudy_bridge import main as _tool
+    elif sys.argv[1] == "sleepstudy-collect":
+        from services.sleepstudy_cli import collect_main as _tool
+    else:
+        from services.sleepstudy_cli import main as _tool
+    sys.exit(_tool(_argv, flat=True) if sys.argv[1] in _SLEEPSTUDY_BRIDGE else _tool(_argv))
 
 # Force UTF-8 stdout/stderr so emoji print() calls don't crash on Windows
 # cp1252 consoles (this is undone by cachelib/flask-session locale init).
@@ -22,6 +47,10 @@ if '--tray-mode' not in sys.argv:
     _log_path = _setup_file_logging()
     if _log_path:
         print(f"📝 Log file: {_log_path}")
+
+# Shared "avatar" logger — writes straight to avatar.log, bypassing the noisy
+# print()/_TeeStream path, for any debug-level detail that shouldn't echo to terminal.
+_logger = logging.getLogger("avatar")
 
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
@@ -255,9 +284,13 @@ def create_app():
     blueprints.automation.automation_routes.register_socketio_handlers(socketio)
     blueprints.llm.llm_routes.register_socketio_handlers(socketio)
 
-    print("📋 Registered routes:")
-    for rule in app.url_map.iter_rules():
-        print(f"  {rule.endpoint}: {rule.rule}")
+    rules = list(app.url_map.iter_rules())
+    print(f"📋 Registered routes: {len(rules)} routes")
+    # Full per-route detail is noisy for the terminal; keep it in avatar.log only.
+    # Guard skips the loop + f-string formatting entirely when DEBUG isn't enabled.
+    if _logger.isEnabledFor(logging.DEBUG):
+        for rule in rules:
+            _logger.debug(f"  {rule.endpoint}: {rule.rule}")
 
     return app, socketio
 
@@ -308,9 +341,14 @@ if __name__ == "__main__":
         if handsfree_role == 'server':
             # The instance that is running must BE a server: opening a client's
             # page and exiting would leave the requests and rounds unserved.
-            from services.handsfree.scheduler import role_mismatch, running_role
-            problem = role_mismatch('server', running_role(existing.get('url') or ''),
-                                    existing.get('url') or '')
+            from services.handsfree.scheduler import role_mismatch, running_info, stepped_down_message
+            running = running_info(existing.get('url') or '')
+            problem = role_mismatch('server', running['role'], existing.get('url') or '',
+                                    running['started_as'], running['server_host'])
+            if not problem and running['role'] != 'server':
+                # It was started as the server too and stepped down: another
+                # machine is the registered server. Starting again changes nothing.
+                print(f"ℹ️ {stepped_down_message(running['server_host'] or 'another machine')}")
             if problem:
                 print(f"❌ {problem}", file=sys.stderr)
                 if getattr(sys, 'frozen', False):
@@ -333,6 +371,29 @@ if __name__ == "__main__":
         if existing:
             _reuse_existing_avatar(existing['url'], existing['pid'], startup_path)
         sys.exit(0)    
+    if handsfree_role == 'server':
+        # Task Scheduler starts the server at boot, possibly before Wi-Fi/VPN:
+        # the keys are read once, so booting without them breaks it until a restart.
+        from services.handsfree.scheduler import settle_server_role_when_reachable, wait_until_server_can_boot
+        wait_until_server_can_boot()
+        # One Beacon server: register this machine in the shared config when
+        # nobody is; when another machine holds the role this process runs as
+        # a client (app_config.handsfree_role is switched before create_app()).
+        notice = settle_server_role_when_reachable()
+        if notice:
+            handsfree_role = 'client'
+            print(f"⚠️ {notice}", file=sys.stderr)
+            if getattr(sys, 'frozen', False):
+                # A packaged build has no console to read that on. Not modal
+                # for the start: an unattended machine must still come up.
+                def _tell(text=notice):
+                    try:
+                        import ctypes
+                        ctypes.windll.user32.MessageBoxW(0, text, "Beacon", 0x40)
+                    except Exception:
+                        pass
+                import threading
+                threading.Thread(target=_tell, daemon=True).start()
     # Create / refresh the Windows Startup shortcut so the app auto-starts on login
     ensure_startup_shortcut()
 

@@ -7,6 +7,9 @@ Config (HandsfreeStore config.json):
     auto_check_host      str                        machine that pressed Start: the
                                                     config is shared, only that
                                                     machine runs the rounds
+    server_host          str                        the one machine allowed to run
+                                                    automatic scans and serve case
+                                                    requests; empty = any server role
     auto_check_max_cases int                        cases per round (newest first)
     auto_source          "owner" | "list_view" | "owners_file"
                                                     what a round scans (default owner)
@@ -124,42 +127,257 @@ def bundled_role(base: Optional[str] = None) -> str:
     return value if value in ROLES else ""
 
 
-def running_role(instance_url: str, timeout: float = 5.0) -> str:
-    """The Beacon role of the Avatar already running at instance_url, asked
-    over its own /handsfree/auto: "server", "client", or "" when it cannot
-    be asked (an older build without roles, or still starting)."""
+def started_as() -> str:
+    """The role this process was STARTED with. It differs from role() only
+    for a server start on a machine that is not the registered server
+    (settle_server_role): that process runs as a client."""
+    try:
+        from configs.global_configs import app_config
+        value = str(getattr(app_config, "handsfree_started_as", "") or "").strip().lower()
+    except Exception:
+        value = ""
+    return value if value in ROLES else role()
+
+
+def running_info(instance_url: str, timeout: float = 5.0) -> dict:
+    """What the Avatar already running at instance_url says about itself over
+    its own /handsfree/auto: {"role", "started_as", "server_host"}, each ""
+    when it cannot be asked (an older build, or still starting)."""
     import json
     from urllib.request import ProxyHandler, Request, build_opener
+    info = {"role": "", "started_as": "", "server_host": ""}
     try:
         req = Request(str(instance_url).rstrip("/") + "/handsfree/auto")
         with build_opener(ProxyHandler({})).open(req, timeout=timeout) as r:
-            value = str(json.loads(r.read().decode("utf-8")).get("role") or "").strip().lower()
+            data = json.loads(r.read().decode("utf-8"))
     except Exception:
-        return ""
-    return value if value in ROLES else ""
+        return info
+    for key in ("role", "started_as"):
+        value = str(data.get(key) or "").strip().lower()
+        info[key] = value if value in ROLES else ""
+    info["server_host"] = str(data.get("server_host") or "").strip()
+    return info
 
 
-def role_mismatch(wanted: str, running: str, instance_url: str = "") -> str:
+def running_role(instance_url: str, timeout: float = 5.0) -> str:
+    """The Beacon role of the Avatar already running at instance_url:
+    "server", "client", or "" when it cannot be asked (running_info)."""
+    return running_info(instance_url, timeout)["role"]
+
+
+def role_mismatch(wanted: str, running: str, instance_url: str = "",
+                  running_started_as: str = "", registered_server: str = "") -> str:
     """Why the Avatar that is already running cannot stand in for the one
     being started, or "" when it can. The role is fixed per process, and
     only a SERVER serves the clients' case requests and runs the scheduled
     rounds — so starting the Beacon Server while a client (or an older
     build) is running must not just open that instance's page and exit:
-    nothing would be served. A client start is content with any instance."""
+    nothing would be served. A client start is content with any instance.
+    So is a server start when the running instance was itself started as the
+    server and stepped down (running_started_as == "server") AND another
+    machine still is the registered server (registered_server, as that
+    instance reads it from the shared config): starting it again changes
+    nothing. Once this PC is the registered server (--claim-server), or when
+    the registration cannot be told, the instance that stepped down is a
+    client like any other: it must be stopped, or nothing would be served."""
     if str(wanted or "").lower() != "server" or str(running or "").lower() == "server":
         return ""
+    where = f" at {instance_url}" if instance_url else ""
+    if str(running_started_as or "").lower() == "server":
+        holder = str(registered_server or "").strip()
+        if holder and holder.casefold() != _this_host():
+            return ""
+        why = ("this PC is the registered Beacon server now" if holder else
+               "which machine is the registered Beacon server could not be read")
+        return (f"Avatar is already running{where}. It was started as the Beacon server and "
+                f"stepped down to a client, and {why} - but the role is fixed per process, so "
+                "it still serves no case requests and runs no rounds. The Beacon SERVER was "
+                "not started: stop that Avatar first (its tray icon > Exit, or close its "
+                "console window), then start the Beacon Server again.")
     what = (f"as the Beacon {str(running).upper()}" if running
             else "without the Beacon server role (an older build, or still starting)")
-    where = f" at {instance_url}" if instance_url else ""
     return (f"Avatar is already running{where} {what}, so the Beacon SERVER was not started: "
             "case requests and scheduled rounds would stay unserved. The role is fixed per "
             "process - stop that Avatar first (its tray icon > Exit, or close its console "
             "window), then start the Beacon Server again.")
 
 
-def can_schedule_here() -> bool:
-    """Only the server role may start the schedule (and run its rounds)."""
-    return role() == "server"
+def _shared_config(cfg: Optional[dict] = None) -> dict:
+    """The shared config: the one handed in, or read now. One that could not
+    be read carries queue.CONFIG_UNREADABLE (the reason) next to the defaults."""
+    if cfg is not None:
+        return cfg
+    from .queue import CONFIG_UNREADABLE
+    try:
+        return _store().load_config()
+    except Exception as e:
+        return {CONFIG_UNREADABLE: f"{type(e).__name__}: {e}"}
+
+
+def registration_unverified(cfg: Optional[dict] = None) -> str:
+    """Why nobody can tell right now which machine is the Beacon server, or
+    "" when the shared config was read. The defaults that stand in for a
+    config that could not be read name no server, and that is not "no server
+    is registered": a server whose role was taken over would take it for
+    leave to go on. Every tick and every request reads the config again."""
+    from .queue import CONFIG_UNREADABLE
+    why = str(_shared_config(cfg).get(CONFIG_UNREADABLE) or "")
+    if not why:
+        return ""
+    return (f"the shared Beacon settings cannot be read right now ({why}), so which machine "
+            "is the Beacon server cannot be confirmed. Nothing that only the server does "
+            "runs on this PC until they can be read again.")
+
+
+def pinned_server(cfg: Optional[dict] = None) -> str:
+    """The shared config's server_host (casefolded), "" when unset - and ""
+    for a config that could not be read: registration_unverified() tells the
+    two apart."""
+    return str(_shared_config(cfg).get("server_host") or "").strip().casefold()
+
+
+def auto_scan_refusal(cfg: Optional[dict] = None) -> str:
+    """Why this machine may not run an automatic scan (Start/Stop, Run now,
+    round settings, a CLI round), or "" when it may. A registration that
+    cannot be read is a refusal, not a leave."""
+    cfg = _shared_config(cfg)
+    unverified = registration_unverified(cfg)
+    if unverified:
+        return unverified
+    pinned = pinned_server(cfg)
+    if not pinned or pinned == _this_host():
+        return ""
+    return (f"automatic scans run only on the Beacon server ({pinned}). On this PC use "
+            "'Analyze this case': the server analyzes the case and the draft shows in the queue.")
+
+
+def can_schedule_here(cfg: Optional[dict] = None) -> bool:
+    """Only the server role may start the schedule, run its rounds and serve
+    the case requests - and only on server_host when one is set."""
+    return role() == "server" and not auto_scan_refusal(cfg)
+
+
+def server_only_refusal(cfg: Optional[dict] = None) -> str:
+    """Why this PC may not do what only the Beacon server does (run a scan,
+    change the shared settings), or "" when it is the server. Covers a
+    client, a server start that stepped down, and a server whose role was
+    taken over while it runs - and a server that cannot read who the server
+    is right now."""
+    cfg = _shared_config(cfg)
+    if can_schedule_here(cfg):
+        return ""
+    if role() == "server" and registration_unverified(cfg):
+        return registration_unverified(cfg)
+    return (f"only the Beacon server{_other_server(cfg)} does this. On this PC use "
+            "'Analyze this case': the server analyzes the case and the draft shows in the "
+            "review queue.")
+
+
+def server_setting_refusal(cfg: Optional[dict] = None) -> str:
+    """Why this PC may not save a setting that belongs to the Beacon server,
+    or "" when it is the server. The caller names the settings in front."""
+    cfg = _shared_config(cfg)
+    if can_schedule_here(cfg):
+        return ""
+    if role() == "server" and registration_unverified(cfg):
+        return "not saved: " + registration_unverified(cfg)
+    return (f"set on the Beacon server{_other_server(cfg)}, not on this PC. Here you can "
+            "change dry run and Post backend.")
+
+
+def _other_server(cfg: Optional[dict] = None) -> str:
+    """' (host)' when another machine is the registered server, else ''."""
+    pinned = pinned_server(cfg)
+    return f" ({pinned})" if pinned and pinned != _this_host() else ""
+
+
+def claim_server(store=None, take_over: bool = False) -> str:
+    """Register this machine as the Beacon server in the shared config when
+    nobody is (HandsfreeStore.claim_server_host); returns the machine that
+    holds the role afterwards, as registered."""
+    import socket
+    store = store if store is not None else _store()
+    return store.claim_server_host(socket.gethostname(), take_over=take_over)
+
+
+def stepped_down_message(holder: str) -> str:
+    return (f"The Beacon server is {holder}. This PC was started with the server role but "
+            "is not that machine, so it runs as a Beacon client: it reviews drafts and sends "
+            "'Analyze this case' requests to the server, and runs no scans of its own. "
+            f"To move the server role to this PC, stop Beacon on {holder} and run "
+            "'python -m services.handsfree.cli --claim-server' here.")
+
+
+def settle_server_role(store=None) -> str:
+    """For a process started with the server role, before the app is built:
+    claim the role, and step down to a client when another machine holds it.
+    Returns "" when this machine is the server, else the notice to show.
+    Raises what the store raises when the share cannot be read or written -
+    the caller retries: a server never continues unregistered."""
+    from configs.global_configs import app_config
+    app_config.handsfree_started_as = "server"
+    holder = claim_server(store)
+    if holder.casefold() == _this_host():
+        return ""
+    app_config.handsfree_role = "client"
+    return stepped_down_message(holder)
+
+
+def settle_server_role_when_reachable(settle=settle_server_role, sleep=time.sleep,
+                                      interval_s: float = 30) -> str:
+    """settle_server_role(), retried until the shared config answers: the
+    share can drop between the boot check and the claim, and a server that
+    went on without registering could become a second one."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return settle()
+        except Exception as e:
+            print(f"[handsfree.server] server role not settled yet (try {attempt}): "
+                  f"{type(e).__name__}: {e} - next try in {interval_s:g}s")
+            sleep(interval_s)
+
+
+_BOOT_RETRY_S = 30
+
+
+def server_boot_problems() -> list[str]:
+    """What a Beacon server cannot work without yet: the keys share (read once
+    at boot for Snowflake and the LLM), the Handsfree shared folder and a
+    network route to Snowflake. [] when all of them answer."""
+    from configs.path_configs import KEY_PATH_bkup, KEY_PATH_prim, KEY_SHARE_TIMEOUT_SEC
+    from services.snowflake_service import route_problem
+    from utils.helpers import get_load_path
+    from .queue import HandsfreeShareUnavailable, handsfree_root
+    problems = []
+    if not get_load_path(KEY_PATH_prim, KEY_PATH_bkup, timeout_sec=KEY_SHARE_TIMEOUT_SEC, label="key"):
+        problems.append("keys share unreachable")
+    try:
+        handsfree_root()
+    except HandsfreeShareUnavailable as e:
+        problems.append(str(e))
+    route = route_problem()
+    if route:
+        problems.append(route)
+    return problems
+
+
+def wait_until_server_can_boot(check=server_boot_problems, sleep=time.sleep,
+                               interval_s: float = _BOOT_RETRY_S) -> int:
+    """Block until check() reports nothing missing; returns the checks made.
+    No time limit: a server started at boot before Wi-Fi/VPN is up starts
+    the moment the network is, instead of booting without its keys."""
+    attempt = 0
+    while True:
+        attempt += 1
+        problems = check()
+        if not problems:
+            print(f"[handsfree.server] shares and network ready (check {attempt})")
+            return attempt
+        print(f"[handsfree.server] not starting yet (check {attempt}): " + "; ".join(problems)
+              + f" - next check in {interval_s:g}s")
+        sleep(interval_s)
 
 
 def _this_host() -> str:
@@ -345,7 +563,15 @@ def status(cfg: Optional[dict] = None) -> dict:
         # Where the schedule runs: this machine's role, the machine that
         # pressed Start, and whether that is this one.
         "role": role(),
-        "can_schedule": can_schedule_here(),
+        # A server start that stepped down reports role "client" and
+        # started_as "server"; server_host is the registered server.
+        "started_as": started_as(),
+        "server_host": str(cfg.get("server_host") or "").strip(),
+        "can_schedule": can_schedule_here(cfg),
+        # Why this PC may not scan at all (server_host names another machine),
+        # "" when it may: the page hides the settings that only matter to a
+        # PC that scans (Max cases per run).
+        "scan_refusal": auto_scan_refusal(cfg),
         "host": cfg.get("auto_check_host") or "",
         "runs_here": _runs_here(cfg),
         "cli_last_run": cli_last_run(),
@@ -369,13 +595,6 @@ def _refresh_pending(cfg: dict) -> bool:
 
 
 _CLI_STATUS_MAX_AGE_S = 24 * 3600
-
-
-def cli_running_message(last_status: str) -> str:
-    """Why Start is refused while the Task Scheduler CLI is still active here."""
-    return (f"the Task Scheduler CLI (tools/handsfree_server_run.py) ran on this server "
-            f"in the last 24 hours ({last_status}): disable that scheduled task first, "
-            "then start the schedule here — one scheduler per server")
 
 
 def scheduled_in_app_here(cfg: dict) -> str:
@@ -454,25 +673,24 @@ def save_settings(max_cases=None, source=None, list_view=None, list_views=None,
 
 
 CLIENT_CANNOT_SCHEDULE = ("this PC runs Beacon as a client: scheduled rounds are started "
-                          "on the Handsfree server (start Beacon there with --server / "
-                          "app.py --handsfree-role server)")
+                          "and stopped on the Beacon server")
 
 
 def configure(enabled: bool, mode: str, max_cases: Optional[int] = None,
               source=None, list_view=None, list_views=None, owners=None,
               owners_file=None, **email) -> dict:
     """Start / stop / re-cadence from the UI. Returns the new status.
-    Raises ValueError for an unknown mode, for Start on a client machine, or,
-    when starting, an unconfigured source (no owner name / no list view)."""
+    Raises ValueError for an unknown mode, on a machine other than server_host,
+    for Start on a client machine, or, when starting, an unconfigured source
+    (no owner name / no list view)."""
     store = _store()
     if mode not in MODES:
         raise ValueError(f"unknown mode: {mode}")
+    refusal = auto_scan_refusal()
+    if refusal:
+        raise ValueError(refusal)
     if enabled and not can_schedule_here():
         raise ValueError(CLIENT_CANNOT_SCHEDULE)
-    if enabled:
-        recent = cli_last_run()
-        if recent:
-            raise ValueError(cli_running_message(recent))
     updates: dict = {"auto_check_enabled": bool(enabled), "auto_check_mode": mode}
     updates.update(_settings_updates(max_cases, source, list_view, list_views, owners,
                                      owners_file, **email))
@@ -508,23 +726,56 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
                 cfg.get("auto_check_mode") or "nightly",
                 datetime.now().astimezone()).isoformat(timespec="seconds")
         store.save_config(updates)
+        if can_schedule_here(cfg):
+            # A round that could not even start is the server's last round all
+            # the same: with only the beat and an older good round on the
+            # share, every PC would go on reading "Server OK".
+            from . import server_health
+            server_health.round_finished(store, trigger, f"failed: {target['error']}")
         return {"ok": False, "error": target["error"]}
+    from . import server_health
+    # The round reports itself on the share (server_health): every PC then
+    # sees when the server's last round ran, and a round that never ends
+    # shows as stuck instead of as a process that is "running". It reports
+    # itself as running only once it holds the run lock (run_auto_scan calls
+    # on_start then): a round that finds another run in its way must not
+    # write over that run's activity, nor clear it when it gives up.
+    records = can_schedule_here(cfg)
+    began: dict = {}
+
+    def started() -> None:
+        if records:
+            began["at"] = server_health.round_started(store, trigger)
+        if on_start is not None:
+            on_start()
+
     _running.set()
+    busy = False
     try:
-        res = run_auto_scan(store, target["owner"],
-                            int(cfg.get("auto_check_max_cases") or 10),
-                            trigger=trigger, list_views=target["list_views"],
-                            owners=target["owners"], on_start=on_start)
-        # The Outlook folder is an ADDITIONAL source of the same round.
-        if res.get("ok") and cfg.get("email_watch_enabled"):
-            res["email"] = run_email_scan(store, trigger=trigger, **email_settings(cfg))
-        # Like the CLI after its owners round: retention housekeeping, but
-        # only for the schedule's own rounds (Run now leaves the queue alone).
-        if res.get("ok") and trigger == "scheduled":
-            res["cleanup"] = _cleanup_after_round(store)
+        try:
+            res = run_auto_scan(store, target["owner"],
+                                int(cfg.get("auto_check_max_cases") or 10),
+                                trigger=trigger, list_views=target["list_views"],
+                                owners=target["owners"], on_start=started)
+            busy = not res.get("ok") and "already in progress" in str(res.get("error", ""))
+            # The Outlook folder is an ADDITIONAL source of the same round.
+            if res.get("ok") and cfg.get("email_watch_enabled"):
+                res["email"] = run_email_scan(store, trigger=trigger, **email_settings(cfg))
+            # Like the CLI after its owners round: retention housekeeping, but
+            # only for the schedule's own rounds (Run now leaves the queue alone).
+            if res.get("ok") and trigger == "scheduled":
+                res["cleanup"] = _cleanup_after_round(store)
+        except BaseException as e:
+            if records and began:
+                server_health.round_finished(store, trigger, f"failed: {type(e).__name__}: {e}",
+                                             began["at"])
+            raise
+        # Another run held the lock: no round ran, so none is recorded. The
+        # result is taken at the end, with the Outlook part in it.
+        if records and not busy:
+            server_health.round_finished(store, trigger, _round_result(res), began.get("at") or "")
     finally:
         _running.clear()
-    busy = not res.get("ok") and "already in progress" in str(res.get("error", ""))
     if cfg.get("auto_check_enabled") and not busy:
         # (when another run held the lock the due time stays, so the next
         # tick retries instead of skipping a whole cadence)
@@ -532,6 +783,33 @@ def run_once(trigger: str = "manual", on_start=None) -> dict:
             cfg.get("auto_check_mode") or "nightly",
             datetime.now().astimezone()).isoformat(timespec="seconds")})
     return res
+
+
+def _round_result(res: dict) -> str:
+    """One round's outcome in the words of auto_last_result, for the server's
+    status record: "<n> case(s) run[, <m> failed]" or "failed: <why>", and
+    after it the Outlook folder's part when the round had one and it did
+    something: "; Outlook: <n> case(s) run[, <m> failed]" or "; Outlook
+    failed: <why>". server_health.round_failed reads the failures in it as a
+    round that needs a look."""
+    if not res.get("ok"):
+        return f"failed: {res.get('error') or 'unknown error'}"
+
+    def ran(cases: list) -> str:
+        errors = sum(1 for c in cases if c.get("mode") == "error")
+        return f"{len(cases)} case(s) run" + (f", {errors} failed" if errors else "")
+
+    text = ran(res.get("cases") or [])
+    email = res.get("email")
+    if isinstance(email, dict):
+        if not email.get("ok"):
+            # (a run that slipped in between the two parts is not a failure:
+            # the folder is read again next round)
+            if "already in progress" not in str(email.get("error") or ""):
+                text += f"; Outlook failed: {email.get('error') or 'unknown error'}"
+        elif email.get("cases"):
+            text += "; Outlook: " + ran(email["cases"])
+    return text
 
 
 def _cleanup_after_round(store) -> dict:
@@ -560,7 +838,7 @@ def run_requests() -> int:
     pending for the next tick."""
     if not can_schedule_here():
         return 0
-    from . import orchestrator
+    from . import orchestrator, server_health
     store = _store()
     ran = 0
     for req in store.pending_requests():
@@ -576,20 +854,38 @@ def run_requests() -> int:
             store.finish_request(case_nbr, ok=False, error=str(res.get("error") or "could not start"))
             continue
         deadline = time.time() + _REQUEST_RUN_TIMEOUT_S
-        state = orchestrator.get_run_state()
-        while state.get("status") == "running" and time.time() < deadline:
-            time.sleep(1)
+        # This thread serves nothing else until the case is done: say so on
+        # the share, or the missing beat would read as a server that is down.
+        with server_health.busy(store, f"request {case_nbr}"):
             state = orchestrator.get_run_state()
+            while state.get("status") == "running" and time.time() < deadline:
+                time.sleep(1)
+                state = orchestrator.get_run_state()
         details = (state.get("case_details") or {}).get(case_nbr) or {}
+        draft_id = str(details.get("draft_id") or "")
         ok = state.get("status") == "done"
-        store.finish_request(case_nbr, ok=ok,
-                             error="" if ok else str(state.get("error") or
-                                                     ("still running after an hour"
-                                                      if state.get("status") == "running"
-                                                      else state.get("status") or "failed")),
-                             draft_id=str(details.get("draft_id") or ""))
+        error = "" if ok else str(state.get("error") or
+                                  ("still running after an hour"
+                                   if state.get("status") == "running"
+                                   else state.get("status") or "failed"))
+        rec = store.get(draft_id) if ok and draft_id else None
+        if rec and rec.get("mode") == "error":
+            # The run finished, but the case itself could not be read (IPS/Snowflake
+            # sign-in or network): the requester must not be told it was analyzed.
+            analysis = rec.get("analysis") or {}
+            # The run's own last word is the reason (the AI reader did not
+            # answer, ...): a stage that failed earlier on the way, an image
+            # that could not be read, is not why the case ended as an error.
+            # Only the fetch failure says nothing by itself ("no subject/
+            # description"): there the failed stage's detail is the reason.
+            why = str(analysis.get("error") or "")
+            if not why or why.startswith("case fetch failed"):
+                why = next((str(s.get("detail")) for s in reversed(analysis.get("stages") or [])
+                            if s.get("detail")), "") or why or "case fetch failed"
+            ok, error = False, f"the server could not read the case: {why}"
+        store.finish_request(case_nbr, ok=ok, error=error, draft_id=draft_id)
         print(f"[handsfree.scheduler] request {case_nbr} from {req.get('requested_by') or '?'}: "
-              + ("done" if ok else f"failed: {state.get('error')}"))
+              + ("done" if ok else f"failed: {error}"))
         ran += 1
     return ran
 
@@ -633,13 +929,23 @@ def _tick(now: Optional[datetime] = None) -> bool:
     maybe_refresh_latest_driver(now)       # housekeeping: not a "run"
     cfg = _store().load_config()
     if not (cfg.get("auto_check_enabled") and cfg.get("auto_next_run_at")
-            and can_schedule_here() and _runs_here(cfg)):
+            and can_schedule_here(cfg) and _runs_here(cfg)):
         return ran
     due = datetime.fromisoformat(cfg["auto_next_run_at"])
     if (now or datetime.now().astimezone()) < due:
         return ran
     run_once(trigger="scheduled")
     return True
+
+
+def _beat() -> None:
+    """Tell the share that this server's scheduler thread is alive (at most
+    one small write a minute, server_health.seen). Only the server beats: a
+    client, a server that stepped down or one whose role was taken over
+    leaves the record to the machine that holds the role."""
+    if can_schedule_here():
+        from . import server_health
+        server_health.seen(_store())
 
 
 def _loop() -> None:
@@ -649,6 +955,7 @@ def _loop() -> None:
             if not getattr(app_config, "avatarfiles_dir", None):
                 time.sleep(_TICK_S)      # app still booting (set_up not run yet)
                 continue
+            _beat()
             _tick()
         except Exception:
             print(f"[handsfree.scheduler] tick failed:\n{traceback.format_exc()}")

@@ -11,6 +11,10 @@ One scheduled Handsfree round on the server (run it from Task Scheduler).
    with nobody typing. If that fails too, a person must fix the sign-in.
 3. One scan of the owners' new cases / new customer comments (--once).
 
+A run that fails before its round starts (2 sign-in, 3 owners file) is also
+recorded in the server's status record on the share (cli --report-failure),
+so the other PCs do not go on reading the last round that worked as "OK".
+
 Each run writes <avatarfiles_dir>/logs/handsfree_server/<timestamp>.log and
 overwrites last_status.txt there (a skipped run, exit 4, writes
 last_skipped.txt instead: it ran no round and must not count as CLI
@@ -21,10 +25,10 @@ Exit code: 0 ok, 1 scan failed, 2 sign-in failed, 3 bad owners file,
 Alternative: the Beacon page itself schedules the rounds when the app runs
 as the Handsfree server (tools/handsfree_start.py --server, i.e. app.py
 --handsfree-role server) — every setting in "Start automatic analysis" and
-the live panel are then available. One scheduler per server, enforced both
-ways: while that in-app schedule is ON for this machine, the round here is
-skipped (exit 4, status "SKIPPED …"), and the page refuses Start while
-this script wrote last_status.txt in the last 24 hours. Disable the Task
+the live panel are then available. One scheduler per server: while that
+in-app schedule is ON for this machine, the round here is skipped (exit 4,
+status "SKIPPED …"), and the page warns when this script also wrote
+last_status.txt in the last 24 hours. Disable the Task
 Scheduler job for this script when the page takes over (both use the same
 saved Chrome sign-in profile, and the rounds would otherwise run twice).
 """
@@ -76,6 +80,24 @@ _SKIPPED = (4, "SKIPPED - the Beacon page schedules the rounds on this server; "
                "disable this scheduled task while that is ON")
 
 
+_NOT_THE_SERVER = (5, "SKIPPED - another machine is the registered Beacon server; disable this "
+                      "scheduled task here, or run 'python -m services.handsfree.cli "
+                      "--claim-server' to make this machine the server")
+
+
+def _shared_failure(code: int, status: str) -> str:
+    """What the other PCs are told about a run that failed before its round
+    started, "" for a run with nothing to tell: one that ran its round (the
+    round records itself), and one that stepped aside on purpose (exit 4, 5).
+    The server's log is not theirs to read, so the text says what to do."""
+    if code == 2:
+        return ("Salesforce/esft sign-in did not complete on the server "
+                "(a person must run --sso-login there)")
+    if code == 3:
+        return status
+    return ""
+
+
 def _round(owners_file: Path, log) -> tuple[int, str]:
     # Ask FIRST, before any Chrome starts: the sign-in check below opens the
     # saved SSO Chrome profile, which the in-app scheduler of the Beacon page
@@ -85,6 +107,8 @@ def _round(owners_file: Path, log) -> tuple[int, str]:
     rc = _cli(log, "--schedule-check")
     if rc == 3:          # services.handsfree.cli.EXIT_SCHEDULED_IN_APP
         return _SKIPPED
+    if rc == 5:          # services.handsfree.cli.EXIT_NOT_THE_SERVER
+        return _NOT_THE_SERVER
     if rc != 0:
         return 1, f"shared settings unreadable - round not started (cli exit {rc})"
     if _cli(log, "--sso-check") != 0:
@@ -115,6 +139,11 @@ def main(argv: list[str] | None = None) -> int:
             code, status = 3, f"owners file not found: {owners_file}"
         else:
             code, status = _round(owners_file, log)
+        shared = _shared_failure(code, status)
+        if shared:
+            # (it checks the role itself: nothing is written on a machine
+            # that is not the server, or whose rounds the Beacon page runs)
+            _cli(log, "--report-failure", shared)
         _note(log, f"finished: {status}")
 
     _record(log_dir, started, code, status, log_path)
@@ -126,11 +155,10 @@ def _record(log_dir: Path, started: datetime, code: int, status: str, log_path: 
     """Write the one-line result of this run and return the file written.
 
     last_status.txt is the CLI-ACTIVITY marker: the Beacon page reads it
-    (scheduler.cli_last_run) and, while it is younger than 24 hours, refuses
-    to start its own schedule and warns that both schedulers ran. A run that
+    (scheduler.cli_last_run) and, while it is younger than 24 hours, warns
+    that both schedulers ran. A run that
     was skipped because the page schedules the rounds (exit 4) ran no round,
-    so it must not refresh that marker — otherwise the page stayed locked
-    out for a day after its schedule was stopped. The skip is recorded in
+    so it must not refresh that marker. The skip is recorded in
     last_skipped.txt (and in the run's log) instead."""
     name = "last_skipped.txt" if code == _SKIPPED[0] else "last_status.txt"
     target = log_dir / name

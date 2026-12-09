@@ -157,7 +157,7 @@ def parse_identity(data: dict) -> dict:
 
 
 # Comment author types written by the customer side (Snowflake / REST share
-# the picklist): an "update from the customer" is a comment by one of these.
+# the picklist): an update is a comment by one of these author types.
 CUSTOMER_AUTHOR_TYPES = ("Partner", "Customer", "Partner - Agent", "Partner - DFAE")
 
 

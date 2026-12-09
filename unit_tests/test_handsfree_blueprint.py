@@ -32,6 +32,10 @@ from unit_tests.base_test import BaseTestCase
 
 ROUTES = "blueprints.handsfree.handsfree_routes"
 SCHEDULER = "services.handsfree.scheduler"
+LOCAL = "services.handsfree.local_settings"
+
+# What the routes answer on a PC that is not the Beacon server.
+CLIENT_REFUSAL = "only the Beacon server does this."
 
 
 class TestHandsfreeBlueprintStructure(BaseTestCase):
@@ -64,6 +68,8 @@ class TestHandsfreeBlueprintStructure(BaseTestCase):
             "/handsfree/login", "/handsfree/requests", "/handsfree/latest_driver/refresh",
             "/handsfree/email/run_case", "/handsfree/email/check_now",
             "/handsfree/case/<case_nbr>/reset", "/handsfree/chatbot_handoff",
+            # is the Beacon server working? (read by every PC)
+            "/handsfree/server_health",
         })
         self.assertTrue({"GET", "PUT", "POST"}.issubset(rules["/handsfree/queue/<draft_id>"]))
         self.assertNotIn("GET", rules["/handsfree/queue/<draft_id>/approve"])
@@ -112,14 +118,18 @@ class TestHandsfreeShareIsNeverOpened(BaseTestCase):
 class TestHandsfreeIndexAndConfig(BaseTestCase):
     blueprint = handsfree_bp
 
-    @patch(f"{SCHEDULER}.role", return_value="client")
+    @patch(f"{LOCAL}.load", return_value={"dry_run": False, "post_backend": "ui"})
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=False)
     @patch(f"{ROUTES}.render_template", return_value="handsfree-page")
-    def test_index_renders_with_store_config(self, mock_render, _mock_role, mock_store_cls):
-        """The index page renders with the store's config.
+    def test_index_renders_the_client_view_with_this_pcs_settings(
+            self, mock_render, _mock_can, _mock_local, mock_store_cls):
+        """A PC that is not the server gets the client view and its own two settings.
 
-        Input: GET /handsfree/ where the store loads a config dict.
-        Expected: 200; the shared store is opened once and handsfree.html is
-        rendered with the loaded config, no share error and this PC's role.
+        Input: GET /handsfree/ on a client where the shared config says dry_run
+        True and this PC's own settings say dry_run False, post_backend "ui".
+        Expected: 200; handsfree.html is rendered as the client view with the
+        shared config, this PC's dry_run / post_backend laid over it, and
+        settings_scope "pc".
         """
         # Arrange
         mock_store_cls.return_value.load_config.return_value = {"owner_name": "Tester", "dry_run": True}
@@ -132,8 +142,33 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         self.assertEqual(resp.get_data(as_text=True), "handsfree-page")
         mock_store_cls.assert_called_once_with()
         mock_render.assert_called_once_with(
-            "handsfree.html", config={"owner_name": "Tester", "dry_run": True},
-            share_error="", role="client")
+            "handsfree.html",
+            config={"owner_name": "Tester", "dry_run": False, "post_backend": "ui",
+                    "settings_scope": "pc"},
+            share_error="", role="client", preview=False)
+
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    @patch(f"{ROUTES}.render_template", return_value="handsfree-page")
+    def test_index_renders_the_full_page_on_the_server_and_a_client_preview(
+            self, mock_render, _mock_can, mock_store_cls):
+        """The server gets the full page; ?view=client previews the client view.
+
+        Input: GET /handsfree/ and GET /handsfree/?view=client on the server.
+        Expected: role "server" with the shared config (settings_scope
+        "server"), then role "client" with preview True and the same config.
+        """
+        # Arrange
+        mock_store_cls.return_value.load_config.return_value = {"dry_run": True}
+        shared = {"dry_run": True, "settings_scope": "server"}
+
+        # Act
+        self.client.get("/handsfree/")
+        self.client.get("/handsfree/?view=client")
+
+        # Assert
+        self.assertEqual([c.kwargs for c in mock_render.call_args_list], [
+            {"config": shared, "share_error": "", "role": "server", "preview": False},
+            {"config": shared, "share_error": "", "role": "client", "preview": True}])
 
     @patch(f"{SCHEDULER}.role", return_value="server")
     @patch(f"{ROUTES}.render_template", return_value="handsfree-page")
@@ -154,13 +189,15 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         self.assertEqual(resp.status_code, 200)
         mock_render.assert_called_once_with(
             "handsfree.html", config=dict(HandsfreeStore.DEFAULT_CONFIG),
-            share_error="share is down", role="server")
+            share_error="share is down", role="server", preview=False)
 
-    def test_get_config_returns_store_config(self, mock_store_cls):
-        """GET /config returns the stored config.
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_get_config_returns_store_config(self, _mock_can, mock_store_cls):
+        """GET /config on the server returns the shared config.
 
-        Input: GET /handsfree/config.
-        Expected: 200 with the store config; save_config is not called.
+        Input: GET /handsfree/config on the server.
+        Expected: 200 with the store config marked settings_scope "server";
+        save_config is not called.
         """
         # Arrange
         mock_store_cls.return_value.load_config.return_value = {"max_cases_per_run": 3}
@@ -170,11 +207,36 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
 
         # Assert
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json(), {"max_cases_per_run": 3})
+        self.assertEqual(resp.get_json(), {"max_cases_per_run": 3, "settings_scope": "server"})
         mock_store_cls.return_value.save_config.assert_not_called()
 
-    def test_post_config_saves_only_allowed_keys(self, mock_store_cls):
-        """POST /config persists only allow-listed keys.
+    @patch(f"{LOCAL}.load", return_value={"dry_run": True, "post_backend": "rest",
+                                           "error": "settings file unreadable"})
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=False)
+    def test_get_config_on_a_client_lays_this_pcs_settings_over_the_shared_ones(
+            self, _mock_can, _mock_local, mock_store_cls):
+        """GET /config on a client answers with this PC's dry_run / post_backend.
+
+        Input: GET /handsfree/config on a client whose own settings differ from
+        the shared ones and could not be read cleanly.
+        Expected: the shared keys, this PC's two values, settings_scope "pc"
+        and the read error for the page to show.
+        """
+        # Arrange
+        mock_store_cls.return_value.load_config.return_value = {
+            "max_cases_per_run": 3, "dry_run": False, "post_backend": "auto"}
+
+        # Act
+        resp = self.client.get("/handsfree/config")
+
+        # Assert
+        self.assertEqual(resp.get_json(), {
+            "max_cases_per_run": 3, "dry_run": True, "post_backend": "rest",
+            "settings_scope": "pc", "local_settings_error": "settings file unreadable"})
+
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_post_config_saves_only_allowed_keys(self, _mock_can, mock_store_cls):
+        """POST /config on the server persists only allow-listed keys.
 
         Input: POST /handsfree/config with allowed keys plus extra/unknown keys.
         Expected: 200; save_config is called with only the allowed subset
@@ -182,6 +244,7 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         """
         # Arrange
         store = mock_store_cls.return_value
+        store.load_config.return_value = {}
         store.save_config.return_value = {"owner_name": "Tester", "dry_run": True}
 
         # Act
@@ -190,16 +253,76 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
 
         # Assert
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json(), {"owner_name": "Tester", "dry_run": True})
+        self.assertEqual(resp.get_json(), {"owner_name": "Tester", "dry_run": True,
+                                           "settings_scope": "server"})
         store.save_config.assert_called_once_with({"owner_name": "Tester", "dry_run": True})
 
-    def test_post_config_without_json_saves_empty_update(self, mock_store_cls):
+    @patch(f"{LOCAL}.load", return_value={"dry_run": True, "post_backend": "ui"})
+    @patch(f"{LOCAL}.save")
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=False)
+    def test_post_config_on_a_client_saves_its_own_two_settings_locally(
+            self, _mock_can, mock_save, _mock_load, mock_store_cls):
+        """A client's dry_run / post_backend go to this PC, never to the share.
+
+        Input: POST /handsfree/config on a client with dry_run and post_backend.
+        Expected: 200; local_settings.save gets the shared config and the two
+        values, the shared config is not written, and the answer is this PC's
+        effective config.
+        """
+        # Arrange
+        store = mock_store_cls.return_value
+        store.load_config.return_value = {"dry_run": False, "post_backend": "auto", "trial_mode": False}
+
+        # Act
+        resp = self.client.post("/handsfree/config", json={"dry_run": True, "post_backend": "ui"})
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        mock_save.assert_called_once_with(
+            {"dry_run": False, "post_backend": "auto", "trial_mode": False},
+            {"dry_run": True, "post_backend": "ui"})
+        store.save_config.assert_not_called()
+        self.assertEqual(resp.get_json(), {"dry_run": True, "post_backend": "ui",
+                                           "trial_mode": False, "settings_scope": "pc"})
+
+    @patch(f"{LOCAL}.save")
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=False)
+    def test_post_config_on_a_client_refuses_the_servers_settings(
+            self, _mock_can, mock_save, mock_store_cls):
+        """A client cannot change a shared setting, alone or mixed with its own.
+
+        Input: POST /handsfree/config on a client with trial_mode and
+        auto_post_first_response, then with dry_run plus max_cases_per_run.
+        Expected: 403 naming the refused keys both times; nothing is saved,
+        neither on the share nor on this PC.
+        """
+        # Arrange
+        store = mock_store_cls.return_value
+        store.load_config.return_value = {"server_host": "server-box"}
+
+        # Act
+        only_server = self.client.post("/handsfree/config", json={
+            "trial_mode": True, "auto_post_first_response": True})
+        mixed = self.client.post("/handsfree/config", json={"dry_run": False, "max_cases_per_run": 9})
+
+        # Assert
+        self.assertEqual((only_server.status_code, mixed.status_code), (403, 403))
+        self.assertIn("auto_post_first_response, trial_mode", only_server.get_json()["error"])
+        self.assertIn("max_cases_per_run", mixed.get_json()["error"])
+        self.assertNotIn("dry_run", mixed.get_json()["error"])
+        self.assertFalse(mixed.get_json()["ok"])
+        store.save_config.assert_not_called()
+        mock_save.assert_not_called()
+
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_post_config_without_json_saves_empty_update(self, _mock_can, mock_store_cls):
         """POST /config with a non-JSON body saves an empty update.
 
-        Input: POST /handsfree/config with a plain-text body.
+        Input: POST /handsfree/config with a plain-text body, on the server.
         Expected: 200; save_config is called with {}.
         """
         # Arrange
+        mock_store_cls.return_value.load_config.return_value = {}
         mock_store_cls.return_value.save_config.return_value = {}
 
         # Act
@@ -209,15 +332,17 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         self.assertEqual(resp.status_code, 200)
         mock_store_cls.return_value.save_config.assert_called_once_with({})
 
-    def test_post_config_normalises_the_latest_driver_override(self, mock_store_cls):
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_post_config_normalises_the_latest_driver_override(self, _mock_can, mock_store_cls):
         """The latest-driver override is stored as a full x.y.z.w, or cleared.
 
         Input: POST /handsfree/config with latest_driver_manual " 24.90.0.3 ",
-        then with "".
+        then with "", on the server.
         Expected: save_config gets "24.90.0.3", then "" (use the report).
         """
         # Arrange
         store = mock_store_cls.return_value
+        store.load_config.return_value = {}
         store.save_config.return_value = {}
 
         # Act
@@ -228,12 +353,17 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         self.assertEqual([c.args[0] for c in store.save_config.call_args_list],
                          [{"latest_driver_manual": "24.90.0.3"}, {"latest_driver_manual": ""}])
 
-    def test_post_config_rejects_a_partial_latest_driver(self, mock_store_cls):
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_post_config_rejects_a_partial_latest_driver(self, _mock_can, mock_store_cls):
         """A branch-only override is refused and nothing is saved.
 
-        Input: POST /handsfree/config with latest_driver_manual "24.90".
+        Input: POST /handsfree/config with latest_driver_manual "24.90", on the
+        server.
         Expected: 400 naming the expected form; save_config is not called.
         """
+        # Arrange
+        mock_store_cls.return_value.load_config.return_value = {}
+
         # Act
         resp = self.client.post("/handsfree/config", json={"latest_driver_manual": "24.90"})
 
@@ -265,15 +395,19 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         self.assertTrue(updates["latest_driver_refresh_requested_at"])
         mock_ensure.assert_not_called()
 
+    @patch(f"{ROUTES}._windows_user", return_value="tester@box")
+    @patch(f"{ROUTES}._signed_in_name", return_value="")
     @patch(f"{SCHEDULER}.role", return_value="client")
-    def test_requests_lists_the_share_requests(self, _mock_role, mock_store_cls):
+    def test_requests_lists_the_share_requests(self, _mock_role, _mock_name, _mock_user, mock_store_cls):
         """GET /requests returns the case requests and this PC's role.
 
-        Input: GET /handsfree/requests where the store lists one request.
-        Expected: 200 with {items, role}.
+        Input: GET /handsfree/requests where the store lists one request
+        that somebody else asked for.
+        Expected: 200 with {items, role}; the request is not marked mine.
         """
         # Arrange
-        mock_store_cls.return_value.list_requests.return_value = [{"case_nbr": "00123456", "status": "pending"}]
+        mock_store_cls.return_value.list_requests.return_value = [
+            {"case_nbr": "00123456", "status": "pending", "requested_by": "Somebody Else"}]
 
         # Act
         resp = self.client.get("/handsfree/requests")
@@ -281,17 +415,49 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         # Assert
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json(), {
-            "items": [{"case_nbr": "00123456", "status": "pending"}], "role": "client"})
+            "items": [{"case_nbr": "00123456", "status": "pending",
+                       "requested_by": "Somebody Else", "mine": False}], "role": "client"})
+
+    @patch(f"{ROUTES}._windows_user", return_value="tester@box")
+    @patch(f"{ROUTES}._signed_in_name", return_value="Reviewer One")
+    @patch(f"{SCHEDULER}.role", return_value="client")
+    def test_requests_marks_the_ones_this_user_asked_for(self, _mock_role, _mock_name, _mock_user,
+                                                         mock_store_cls):
+        """GET /requests marks the requests of this PC's user as mine.
+
+        Input: GET /handsfree/requests signed in as "Reviewer One" on the PC
+        of Windows user tester@box; the share holds a request under the IPS
+        name (other letter case), one under the Windows user (sent before
+        signing in), one of somebody else and one without a requester.
+        Expected: mine is true for the first two only.
+        """
+        # Arrange
+        mock_store_cls.return_value.list_requests.return_value = [
+            {"case_nbr": "01000001", "status": "running", "requested_by": "REVIEWER ONE"},
+            {"case_nbr": "01000002", "status": "done", "requested_by": "tester@box"},
+            {"case_nbr": "01000003", "status": "pending", "requested_by": "Somebody Else"},
+            {"case_nbr": "01000004", "status": "done"}]
+
+        # Act
+        resp = self.client.get("/handsfree/requests")
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([(r["case_nbr"], r["mine"]) for r in resp.get_json()["items"]],
+                         [("01000001", True), ("01000002", True),
+                          ("01000003", False), ("01000004", False)])
 
 
 @patch(f"{ROUTES}.orchestrator")
 class TestHandsfreeRunRoutes(BaseTestCase):
     blueprint = handsfree_bp
 
-    def test_check_now_passes_owner_name(self, mock_orch):
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    @patch(f"{SCHEDULER}.auto_scan_refusal", return_value="")
+    def test_check_now_passes_owner_name(self, _mock_refusal, _mock_can, mock_orch):
         """check_now forwards the owner name to the orchestrator.
 
-        Input: POST /handsfree/check_now with an owner_name.
+        Input: POST /handsfree/check_now with an owner_name, on the server.
         Expected: 200 echoing the orchestrator result; start_check_now is called
         with the owner name.
         """
@@ -306,10 +472,12 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         self.assertEqual(resp.get_json(), {"ok": True, "started": True})
         mock_orch.start_check_now.assert_called_once_with("Tester")
 
-    def test_check_now_without_body_passes_none(self, mock_orch):
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    @patch(f"{SCHEDULER}.auto_scan_refusal", return_value="")
+    def test_check_now_without_body_passes_none(self, _mock_refusal, _mock_can, mock_orch):
         """check_now passes None when no owner name is given.
 
-        Input: POST /handsfree/check_now with no body.
+        Input: POST /handsfree/check_now with no body, on the server.
         Expected: start_check_now is called with None and its error result is
         returned.
         """
@@ -322,6 +490,64 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         # Assert
         self.assertEqual(resp.get_json(), {"ok": False, "error": "owner_name required"})
         mock_orch.start_check_now.assert_called_once_with(None)
+
+    @patch(f"{SCHEDULER}.auto_scan_refusal",
+           return_value="automatic scans run only on the Beacon server (server-box).")
+    def test_automatic_scans_refused_off_the_pinned_server(self, _mock_refusal, mock_orch):
+        """Every automatic-scan action is refused when server_host names another PC.
+
+        Input: POST check_now, auto/run_now, email/check_now and auto (Start and
+        settings-only) while auto_scan_refusal reports another server.
+        Expected: 403 {ok: False, error: the refusal} for each; nothing starts.
+        """
+        # Act
+        responses = [self.client.post("/handsfree/check_now", json={"owner_name": "Tester"}),
+                     self.client.post("/handsfree/auto/run_now", json={}),
+                     self.client.post("/handsfree/email/check_now", json={}),
+                     self.client.post("/handsfree/auto", json={"enabled": True, "mode": "4h"}),
+                     self.client.post("/handsfree/auto", json={"max_cases": 3})]
+
+        # Assert
+        for resp in responses:
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(resp.get_json(), {
+                "ok": False, "error": "automatic scans run only on the Beacon server (server-box)."})
+        mock_orch.start_check_now.assert_not_called()
+        mock_orch.start_email_scan.assert_not_called()
+
+    @patch(f"{SCHEDULER}.save_settings")
+    @patch(f"{SCHEDULER}.pinned_server", return_value="")
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=False)
+    @patch(f"{SCHEDULER}.auto_scan_refusal", return_value="")
+    def test_what_only_the_server_does_is_refused_on_a_client(
+            self, _mock_refusal, _mock_can, _mock_pinned, mock_save_settings, mock_orch):
+        """A PC that is not the server cannot scan or change the round settings.
+
+        Input: on a client with no server registered (so nothing but the role
+        stands in the way), POST check_now, auto/run_now, email/check_now,
+        email/run_case, discover_fields and a settings-only auto.
+        Expected: 403 {ok: False, error} for each, the error pointing to
+        'Analyze this case'; no run starts and no setting is saved.
+        """
+        # Act
+        responses = [self.client.post("/handsfree/check_now", json={"owner_name": "Tester"}),
+                     self.client.post("/handsfree/auto/run_now", json={}),
+                     self.client.post("/handsfree/email/check_now", json={}),
+                     self.client.post("/handsfree/email/run_case", json={"case_nbr": "01009610"}),
+                     self.client.post("/handsfree/discover_fields"),
+                     self.client.post("/handsfree/auto", json={"max_cases": 3})]
+
+        # Assert
+        for resp in responses:
+            self.assertEqual(resp.status_code, 403)
+            self.assertFalse(resp.get_json()["ok"])
+            self.assertTrue(resp.get_json()["error"].startswith(CLIENT_REFUSAL), resp.get_json())
+            self.assertIn("Analyze this case", resp.get_json()["error"])
+        mock_orch.start_check_now.assert_not_called()
+        mock_orch.start_email_scan.assert_not_called()
+        mock_orch.start_email_case_run.assert_not_called()
+        mock_orch.discover_rest_fields.assert_not_called()
+        mock_save_settings.assert_not_called()
 
     @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
     def test_run_case_passes_case_nbr(self, _mock_can, mock_orch):
@@ -421,6 +647,45 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         # Assert
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json(), {"running": False, "events": []})
+
+    @patch("services.handsfree.server_health.report")
+    @patch(f"{ROUTES}._store")
+    def test_server_health_returns_the_verdict(self, mock_store, mock_report, mock_orch):
+        """server_health answers with the verdict read from the share.
+
+        Input: GET /handsfree/server_health with server_health.report mocked.
+        Expected: 200 with that report, built from the route's store; no run
+        is started and nothing is saved (the route only reads).
+        """
+        # Arrange
+        mock_report.return_value = {"level": "down", "label": "Server box is not running",
+                                    "lines": ["server: box"], "requests_waiting": 2}
+
+        # Act
+        resp = self.client.get("/handsfree/server_health")
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), mock_report.return_value)
+        mock_report.assert_called_once_with(mock_store.return_value)
+        mock_store.return_value.save_config.assert_not_called()
+        mock_orch.assert_not_called()
+
+    def test_server_health_without_the_share_is_503(self, mock_orch):
+        """server_health says so when this PC cannot read the share.
+
+        Input: GET /handsfree/server_health with the store not patched (the
+        BaseTestCase guard makes the shared folder unreachable).
+        Expected: 503 {ok: False, error}: the page then shows "status unknown"
+        instead of a verdict it cannot know.
+        """
+        # Act
+        resp = self.client.get("/handsfree/server_health")
+
+        # Assert
+        self.assertEqual(resp.status_code, 503)
+        self.assertFalse(resp.get_json()["ok"])
+        self.assertIn("unit tests never open", resp.get_json()["error"])
 
     def test_approve_passes_edited_plain(self, mock_orch):
         """approve forwards the edited draft text.
@@ -564,10 +829,11 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         # Assert
         mock_orch.reject.assert_called_once_with("d-1", reason="", via="")
 
-    def test_discover_fields_success(self, mock_orch):
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_discover_fields_success(self, _mock_can, mock_orch):
         """discover_fields returns the discovered REST fields.
 
-        Input: POST /handsfree/discover_fields.
+        Input: POST /handsfree/discover_fields on the server.
         Expected: 200 with the fields from discover_rest_fields.
         """
         # Arrange
@@ -580,11 +846,12 @@ class TestHandsfreeRunRoutes(BaseTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json(), {"fields": ["CommentBody"]})
 
-    def test_discover_fields_exception_returns_500(self, mock_orch):
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_discover_fields_exception_returns_500(self, _mock_can, mock_orch):
         """A discover_fields exception returns 500 with the error type.
 
-        Input: POST /handsfree/discover_fields where discovery raises
-        ConnectionError.
+        Input: POST /handsfree/discover_fields on the server where discovery
+        raises ConnectionError.
         Expected: 500 with {"error": "ConnectionError: IPS unreachable"}.
         """
         # Arrange
@@ -877,6 +1144,60 @@ class TestHandsfreeChatbotHandoff(BaseTestCase):
                 self.assertTrue(body["url"].startswith("/log_chatbot/?auto_run=analyze_all"))
                 self.assertEqual(body["mode"], "log")
                 self.assertEqual(self.app_config.last_analyzed_log_path, __file__)
+
+    def test_handoff_hands_over_the_description_the_server_organized(self, mock_store, _mock_log,
+                                                                     _mock_attach):
+        """The chatbot gets the reader's statement and times, so it runs no LLM pass.
+
+        Input: POST /handsfree/chatbot_handoff for a draft whose analysis has a
+        clean_description and issue_times; the session still holds the organizer
+        result of an earlier case.
+        Expected: 200; the session's organizer cache (_issue_ai_quick) now holds
+        this draft's clean description and issue times.
+        """
+        # Arrange
+        with self.client.session_transaction() as sess:
+            sess["_issue_ai_quick"] = {"data": {"clean_description": "another case"}}
+        mock_store.return_value.get.return_value = {
+            "case_nbr": "01009610", "case_id": "500X", "subject": "s",
+            "analysis": {"wifi_or_bt": "wifi", "clean_description": "Wi-Fi drops after unplugging.",
+                         "description": "raw text", "issue_times": ["18:55", "19:03"]}}
+
+        # Act
+        resp = self.client.post("/handsfree/chatbot_handoff",
+                                json={"case_nbr": "01009610", "draft_id": "d-1"})
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        with self.client.session_transaction() as sess:
+            self.assertEqual(sess["_issue_ai_quick"], {"data": {
+                "clean_description": "Wi-Fi drops after unplugging.",
+                "issue_times": ["18:55", "19:03"], "interpretation": ""}})
+
+    def test_handoff_leaves_a_raw_description_to_the_chatbot(self, mock_store, _mock_log,
+                                                             _mock_attach):
+        """A draft whose reader never ran hands over nothing as "organized".
+
+        Input: POST /handsfree/chatbot_handoff for a draft whose analysis only has
+        the raw case description; the session holds an earlier organizer result.
+        Expected: 200; the stale organizer result is dropped and none is put in
+        its place, so the chatbot organizes the raw text itself.
+        """
+        # Arrange
+        with self.client.session_transaction() as sess:
+            sess["_issue_ai_quick"] = {"data": {"clean_description": "another case"}}
+        mock_store.return_value.get.return_value = {
+            "case_nbr": "01009610", "case_id": "500X", "subject": "s",
+            "analysis": {"wifi_or_bt": "wifi", "description": "raw text"}}
+
+        # Act
+        resp = self.client.post("/handsfree/chatbot_handoff",
+                                json={"case_nbr": "01009610", "draft_id": "d-1"})
+
+        # Assert
+        self.assertEqual(resp.status_code, 200)
+        with self.client.session_transaction() as sess:
+            self.assertNotIn("_issue_ai_quick", sess)
 
 
 class TestHandsfreeEnvDetail(unittest.TestCase):

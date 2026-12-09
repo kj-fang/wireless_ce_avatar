@@ -63,14 +63,24 @@ def _file_error(e):
 
 @handsfree_bp.route("/")
 def index():
-    from services.handsfree import scheduler
+    """One page, two views. The Beacon server gets the full page; every other
+    PC gets the client view: review queue, IPS sign-in, 'Analyze this case'
+    and its own two settings. The view only decides what is SHOWN - what a PC
+    may do is decided by the routes (_server_only). ?view=client shows the
+    client view on the server (a preview; the server still acts as one)."""
+    from services.handsfree import local_settings, scheduler
     try:
-        cfg = _store().load_config()
+        store = _store()
+        cfg = local_settings.effective_config(store)
         share_error = ""
+        is_server = scheduler.can_schedule_here(cfg)
     except HandsfreeShareUnavailable as e:
         cfg, share_error = dict(HandsfreeStore.DEFAULT_CONFIG), str(e)
+        is_server = scheduler.role() == "server"
+    preview = is_server and request.args.get("view", "").strip().lower() == "client"
     return render_template("handsfree.html", config=cfg, share_error=share_error,
-                           role=scheduler.role())
+                           role="server" if is_server and not preview else "client",
+                           preview=preview)
 
 
 # ---------- this reviewer: the IPS sign-in of this PC ----------
@@ -125,8 +135,28 @@ def _own_mailbox() -> str:
 
 # ---------- run ----------
 
+def _refuse_auto_scan():
+    """403 when the shared server_host names another machine, else None."""
+    from services.handsfree import scheduler
+    reason = scheduler.auto_scan_refusal()
+    return (jsonify({"ok": False, "error": reason}), 403) if reason else None
+
+
+def _server_only():
+    """403 on every PC but the Beacon server, else None. For what only the
+    server does: running a scan on this machine, changing the round
+    settings and the shared settings. Hiding the buttons on the client view
+    is a convenience; this is the protection."""
+    from services.handsfree import scheduler
+    reason = scheduler.server_only_refusal()
+    return (jsonify({"ok": False, "error": reason}), 403) if reason else None
+
+
 @handsfree_bp.route("/check_now", methods=["POST"])
 def check_now():
+    refused = _refuse_auto_scan() or _server_only()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     return jsonify(orchestrator.start_check_now(body.get("owner_name")))
 
@@ -147,18 +177,36 @@ def run_case():
         return jsonify({"ok": False, "error": (f"{raw!r} is not an IPS case number (six to "
                                                "eight digits, e.g. 01009610)") if raw
                                               else "empty case number"})
-    import socket
-    who = _signed_in_name() or f"{os.environ.get('USERNAME', '?')}@{socket.gethostname()}"
+    who = _signed_in_name() or _windows_user()
     req = _store().request_case(case_nbr, requested_by=who)
     return jsonify({"ok": True, "requested": True, "request": req})
+
+
+def _windows_user() -> str:
+    """Who asks from this PC when nobody is signed in to IPS."""
+    import socket
+    return f"{os.environ.get('USERNAME', '?')}@{socket.gethostname()}"
+
+
+def _requester_names() -> set:
+    """Every name a request sent from this PC can carry (see run_case)."""
+    try:
+        signed_in = _signed_in_name()
+    except Exception:
+        signed_in = ""
+    return {n.casefold() for n in (signed_in, _windows_user()) if n}
 
 
 @handsfree_bp.route("/requests")
 def list_requests():
     """The case requests on the share (pending / running on the server /
-    finished in the last week), for the page's status line."""
+    finished in the last week). `mine` marks the ones this PC's user asked
+    for: the page lists those as "My requests" and says when one is done."""
     from services.handsfree import scheduler
-    return jsonify({"items": _store().list_requests(), "role": scheduler.role()})
+    me = _requester_names()
+    items = [dict(r, mine=str(r.get("requested_by") or "").casefold() in me)
+             for r in _store().list_requests()]
+    return jsonify({"items": items, "role": scheduler.role()})
 
 
 @handsfree_bp.route("/status")
@@ -166,11 +214,22 @@ def status():
     return jsonify(orchestrator.get_run_state())
 
 
+@handsfree_bp.route("/server_health")
+def server_health():
+    """Is the Beacon server working? The verdict every PC shows at the top
+    of the page (services.handsfree.server_health): read from the share, so
+    it answers on a reviewer's PC without logging in to the server."""
+    from services.handsfree import server_health as health
+    return jsonify(health.report(_store()))
+
+
 # ---------- automatic analysis ----------
 # The round settings and the schedule live in the shared config, so every
 # PC sees them; only the SERVER role (app.py --handsfree-role server) may
 # start/stop the schedule and runs its rounds (scheduler.role()). A client
-# keeps the settings and "Run now" (a one-off manual round on that PC).
+# keeps the settings and "Run now" (a one-off manual round on that PC) -
+# unless the shared server_host names one machine: then only that machine
+# runs automatic scans, every other PC only sends "Analyze this case".
 
 @handsfree_bp.record_once
 def _resume_scheduler(_state):
@@ -191,10 +250,17 @@ def auto_check():
     from services.handsfree import scheduler
     if request.method == "GET":
         return jsonify(scheduler.status())
+    refused = _refuse_auto_scan()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     if "enabled" not in body:
         # Settings only (a field edited on the page, e.g. the owners file
         # path): saved and reported back, the schedule itself left alone.
+        # They are the server's round settings: only the server changes them.
+        refused = _server_only()
+        if refused:
+            return refused
         try:
             cfg = scheduler.save_settings(
                 max_cases=body.get("max_cases"), source=body.get("source"),
@@ -233,6 +299,9 @@ def _email_settings_of(body: dict) -> dict:
 @handsfree_bp.route("/email/run_case", methods=["POST"])
 def email_run_case():
     """Manual: the email thread of one typed case number through the pipeline."""
+    refused = _server_only()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     return jsonify(orchestrator.start_email_case_run(body.get("case_nbr")))
 
@@ -242,6 +311,9 @@ def email_check_now():
     """Scan the Outlook folder right away for mail that names an IPS case
     and analyze those cases (the settings from the page are saved first)."""
     from services.handsfree import scheduler
+    refused = _refuse_auto_scan() or _server_only()
+    if refused:
+        return refused
     body = request.get_json(silent=True) or {}
     scheduler.save_settings(**_email_settings_of(body))
     return jsonify(orchestrator.start_email_scan())
@@ -265,6 +337,9 @@ def auto_run_now():
     saved first — the schedule itself is left alone."""
     import threading
     from services.handsfree import scheduler
+    refused = _refuse_auto_scan() or _server_only()
+    if refused:
+        return refused
     if orchestrator._run_lock.locked():
         return jsonify({"ok": False, "error": "a run is already in progress"})
     body = request.get_json(silent=True) or {}
@@ -332,6 +407,9 @@ def get_draft(draft_id: str):
     rec = _store().get(draft_id)
     if rec is None:
         return jsonify({"error": "not found"}), 404
+    # The reviewer is looking at this draft: fetch its decoded log to this
+    # PC now, in the background, so "Open in Avatar analysis" finds it ready.
+    _warm_handoff_log(rec)
     return jsonify(rec)
 
 
@@ -522,12 +600,53 @@ def reset_case(case_nbr: str):
     return jsonify(res)
 
 
+def _is_shared_log(log_path: str) -> bool:
+    """True for a decoded log inside the store's logs/ folder (the copy every
+    reviewer can open, on the Beacon share)."""
+    try:
+        root = os.path.normcase(os.path.abspath(str(_store().logs_dir)))
+        path = os.path.normcase(os.path.abspath(str(log_path)))
+    except Exception:
+        return False
+    return path.startswith(root + os.sep)
+
+
+def _warm_handoff_log(rec: dict) -> None:
+    """Start this PC's copy of the draft's shared log (handoff_cache). Never
+    waits and never fails the request that asked."""
+    try:
+        from services.handsfree import handoff_cache
+        log_path = decoded_log_file(rec)
+        if log_path and _is_shared_log(log_path):
+            handoff_cache.warm(str(rec.get("case_nbr") or ""), log_path)
+    except Exception as e:
+        print(f"[handsfree] hand-off log warm-up skipped: {type(e).__name__}: {e}")
+
+
+def _local_handoff_log(case_nbr: str, log_path: str) -> str:
+    """The log the chatbot should open: this PC's copy of a shared log (the
+    chatbot reads its log many times and searches the folders around it,
+    which took about a minute on the share), the path itself otherwise or
+    when the copy fails."""
+    if not _is_shared_log(log_path):
+        return log_path
+    try:
+        from services.handsfree import handoff_cache
+        return handoff_cache.local_copy(case_nbr, log_path)
+    except Exception as e:
+        print(f"[handsfree] hand-off opens the shared log, no local copy: "
+              f"{type(e).__name__}: {e}")
+        return log_path
+
+
 def _handoff_source(case_nbr: str, draft_id: str) -> dict:
     """What the chatbot needs, from the draft record or (while a run is in
     flight) the run state: log_path, subject, description, ... . The log is
     the shared copy when there is one: the analysis' own path is on the
     machine that ran it (the server, in server mode), which a reviewer's PC
-    cannot open."""
+    cannot open. `organized` says the description is the reader's cleaned-up
+    statement (not the raw case text), and `issue_times` are the times the
+    reader found in the case."""
     store = _store()
     if draft_id:
         rec = store.get(draft_id)
@@ -542,6 +661,8 @@ def _handoff_source(case_nbr: str, draft_id: str) -> dict:
                     "wifi_or_bt": a.get("wifi_or_bt") or "wifi",
                     "issue_type": a.get("issue_type") or "",
                     "description": a.get("clean_description") or a.get("description") or "",
+                    "organized": bool(a.get("clean_description")),
+                    "issue_times": [str(t) for t in (a.get("issue_times") or [])],
                     "issue_time_log": sent.get("issue_time_log") or ""}
     live = (orchestrator.get_run_state().get("case_details") or {}).get(case_nbr) or {}
     sent = (live.get("sent_for_analysis") or [{}])[0]
@@ -549,6 +670,8 @@ def _handoff_source(case_nbr: str, draft_id: str) -> dict:
             "subject": live.get("subject") or "", "wifi_or_bt": live.get("wifi_or_bt") or "wifi",
             "issue_type": live.get("issue_type") or "",
             "description": live.get("clean_description") or "",
+            "organized": bool(live.get("clean_description")),
+            "issue_times": [str(t) for t in (live.get("issue_times") or [])],
             "issue_time_log": sent.get("issue_time_log") or ""}
 
 
@@ -580,6 +703,15 @@ def _handoff_to_log_chatbot(case_nbr: str, src: dict, log_path: str) -> dict:
     # 3. the log + the issue time
     for key in _HANDOFF_STALE_KEYS:
         session.pop(key, None)
+    if src.get("organized"):
+        # The server's reader already turned the case into a clean statement
+        # and its issue times. Handing them over as the chatbot's organizer
+        # result (the session cache it looks in first) saves the page an LLM
+        # pass over the same text - and a second chance for that pass to fail.
+        session["_issue_ai_quick"] = {"data": {
+            "clean_description": src["description"],
+            "issue_times": list(src.get("issue_times") or []),
+            "interpretation": ""}}
     session["chatbot_log_path"] = log_path
     session["_carried_issue_time_present"] = bool(src["issue_time_log"])
     session["_carried_issue_time"] = src["issue_time_log"]
@@ -624,6 +756,7 @@ def chatbot_handoff():
     log_path = src["log_path"]
     if not log_path or not os.path.isfile(log_path):
         return jsonify({"ok": False, "error": NO_LOG_TO_ANALYZE}), 404
+    log_path = _local_handoff_log(case_nbr, log_path)
     try:
         res = _handoff_to_log_chatbot(case_nbr, src, log_path)
     except Exception as e:
@@ -639,14 +772,33 @@ def chatbot_handoff():
 @handsfree_bp.route("/config", methods=["GET", "POST"])
 def config():
     store = _store()
+    # The config as it applies on this PC: the shared (server) settings, and
+    # on every PC but the server this PC's own dry_run / post_backend
+    # (local_settings). A client changes only those two; the rest is the
+    # server's to change.
+    from services.handsfree import local_settings, scheduler
     if request.method == "GET":
-        return jsonify(store.load_config())
+        return jsonify(local_settings.effective_config(store))
     body = request.get_json(silent=True) or {}
     allowed = {"owner_name", "post_backend", "max_cases_per_run",
                "dry_run", "rest_field_map", "ui_locators", "trial_mode",
                "email_reply_all", "email_display_draft", "auto_post_first_response",
                "latest_driver_manual"}
     updates = {k: v for k, v in body.items() if k in allowed}
+    shared = store.load_config()
+    unverified = scheduler.registration_unverified(shared)
+    if unverified:
+        # Whose settings these are (this PC's or the server's) is not known.
+        return jsonify({"ok": False, "error": "Not saved: " + unverified}), 503
+    if local_settings.uses_local(shared):
+        server_keys = sorted(k for k in updates if k not in local_settings.LOCAL_KEYS)
+        if server_keys:
+            # All or nothing: a mixed body changes nothing on this PC either.
+            return jsonify({"ok": False,
+                            "error": f"{', '.join(server_keys)}: "
+                                     + scheduler.server_setting_refusal(shared)}), 403
+        local_settings.save(shared, updates)
+        return jsonify(local_settings.effective_config(store, shared))
     if "latest_driver_manual" in updates:
         # Settings override of the latest released driver: empty (use the
         # report) or a full x.y.z.w, stored normalised.
@@ -660,7 +812,7 @@ def config():
             updates["latest_driver_manual"] = format_version(v)
         else:
             updates["latest_driver_manual"] = ""
-    return jsonify(store.save_config(updates))
+    return jsonify(local_settings.effective_config(store, store.save_config(updates)))
 
 
 @handsfree_bp.route("/latest_driver/refresh", methods=["POST"])
@@ -680,6 +832,9 @@ def latest_driver_refresh():
 
 @handsfree_bp.route("/discover_fields", methods=["POST"])
 def discover_fields():
+    refused = _server_only()
+    if refused:
+        return refused
     try:
         return jsonify(orchestrator.discover_rest_fields())
     except Exception as e:

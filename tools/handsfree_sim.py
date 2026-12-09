@@ -91,6 +91,84 @@ def list_view_cases(list_view_name: str) -> list[dict]:
             for rec in r.json().get("records", [])]
 
 
+def classify_case(case_nbr: str, ask_echo: bool = False, route: bool = False) -> dict:
+    """Classify one case, then optionally route its question or debug path."""
+    from configs.global_configs import app_config
+    from models.models import CaseContext
+    from services.case_info_service import CaseService
+    from services.handsfree.case_reader import read_case_history
+
+    print(f"\n{'#' * 70}\n### CLASSIFY {case_nbr}\n{'#' * 70}", flush=True)
+    t0 = time.time()
+    try:
+        case_ctx = CaseService.process_case(CaseContext(case_nbr=str(case_nbr)))
+        if case_ctx.error_message or not case_ctx.id:
+            return {"case": case_nbr, "request_type": "FETCH_ERROR",
+                    "customer_question": "",
+                    "error": (case_ctx.error_message
+                              or "case fetch returned no IPS id"),
+                    "source": "", "mins": round((time.time() - t0) / 60, 1)}
+        reader = read_case_history(
+            app_config.llm_helper,
+            subject=case_ctx.subject or "",
+            description=case_ctx.description or "",
+            comments=case_ctx.comments or [],
+            attachment_list=case_ctx.attachment_list or [],
+            env_detail=case_ctx.env_detail or {},
+        )
+        if not reader:
+            return {"case": case_nbr, "request_type": "ERROR",
+                    "customer_question": "", "error": "reader failed",
+                    "source": "", "mins": round((time.time() - t0) / 60, 1)}
+        source = reader.get("request_source") or {}
+        request_type = reader.get("request_type") or "debug"
+        echo_status = "skipped"
+        echo_answer = ""
+        echo_error = ""
+        if (ask_echo or route) and request_type == "question":
+            from services.handsfree.echo_client import answer_customer_question
+            echo_result = answer_customer_question(
+                request_type=request_type,
+                question=reader.get("customer_question") or "",
+                subject=case_ctx.subject or "",
+                radio=case_ctx.wifi_or_bt or "")
+            echo_status = echo_result["status"]
+            echo_answer = echo_result["answer"]
+            echo_error = echo_result["error"]
+
+        analysis = None
+        if route and request_type in {"debug", "mixed"}:
+            from services.handsfree.runner import HandsfreeRunner
+
+            print("  routed debug/mixed case to the existing Handsfree log pipeline",
+                  flush=True)
+            runner = HandsfreeRunner(progress_cb=lambda stage, detail:
+                                     print(f"  [{stage}] {detail}", flush=True))
+            analysis = runner.analyze_case(case_nbr, case_ctx=case_ctx)
+
+        return {
+            "case": case_nbr,
+            "request_type": request_type,
+            "customer_question": reader.get("customer_question") or "",
+            "source": source.get("kind") or "",
+            "source_author": source.get("author") or "",
+            "source_text": source.get("text") or "",
+            "echo_status": echo_status,
+            "echo_answer": echo_answer,
+            "echo_error": echo_error,
+            "analysis_mode": analysis.mode if analysis else "",
+            "analysis_error": analysis.error if analysis else "",
+            "failed_stages": ([stage.name for stage in (analysis.stages or [])
+                               if not stage.ok] if analysis else []),
+            "mins": round((time.time() - t0) / 60, 1),
+        }
+    except Exception as e:
+        traceback.print_exc()
+        return {"case": case_nbr, "request_type": "CRASH",
+                "customer_question": "", "error": f"{type(e).__name__}: {e}",
+                "source": "", "mins": round((time.time() - t0) / 60, 1)}
+
+
 def run_case(store, case_nbr: str, show_drafts: bool) -> dict:
     from services.handsfree import orchestrator
     print(f"\n{'#' * 70}\n### CASE {case_nbr}\n{'#' * 70}", flush=True)
@@ -147,7 +225,21 @@ def main() -> int:
                     help="with --list: run every listed case (token cost!)")
     ap.add_argument("--show-drafts", action="store_true",
                     help="print the queued draft texts for each case")
+    ap.add_argument("--classify-only", action="store_true",
+                    help="classify without enqueueing drafts; add --ask-echo or --route "
+                         "to continue into a POC question/debug path")
+    ap.add_argument("--ask-echo", action="store_true",
+                    help="classification-only POC: ask Echo when classified as question")
+    ap.add_argument("--route", action="store_true",
+                    help="POC routing: questions go to Echo; debug/mixed cases run the "
+                         "existing Handsfree log pipeline without enqueueing drafts")
     args = ap.parse_args()
+    if args.ask_echo and not args.classify_only:
+        ap.error("--ask-echo requires --classify-only")
+    if args.route and not args.classify_only:
+        ap.error("--route requires --classify-only")
+    if args.route and args.ask_echo:
+        ap.error("--route already asks Echo for questions; do not also use --ask-echo")
     if not args.cases and not args.list:
         ap.error("give case numbers, or --list <list view name>")
 
@@ -163,6 +255,38 @@ def main() -> int:
             cases += [str(r.get("CaseNumber")) for r in rows
                       if r.get("CaseNumber")]
     if not cases:
+        return 0
+
+    if args.classify_only:
+        results = [classify_case(nbr, args.ask_echo, args.route) for nbr in cases]
+        print(f"\n{'=' * 70}\n=== CLASSIFICATION SUMMARY ===")
+        for result in results:
+            source = str(result.get("source") or "-")
+            if result.get("source_author"):
+                source += f"/{result['source_author']}"
+            question = str(result.get("customer_question") or "-")
+            print(f"  {result['case']}  request_type={str(result.get('request_type')):8s} "
+                  f"source={source:24s} question={question[:100]}  "
+                  f"echo={str(result.get('echo_status', 'skipped')):11s} "
+                  f"({result['mins']}m)")
+            if result.get("error"):
+                print(f"  Error: {result['error']}")
+            if result.get("source_text"):
+                print("  Latest customer update:")
+                print(f"    {result['source_text']}")
+            if result.get("echo_answer"):
+                print("  Echo answer:")
+                for line in str(result["echo_answer"]).splitlines():
+                    print(f"    {line}")
+            elif result.get("echo_error"):
+                print(f"  Echo error: {result['echo_error']}")
+            if result.get("analysis_mode"):
+                print(f"  Analysis mode: {result['analysis_mode']}"
+                      f"  failed_stages={result.get('failed_stages') or []}")
+                if result.get("analysis_error"):
+                    print(f"  Analysis note: {result['analysis_error']}")
+        print("\nPOC completed: question routing uses Echo; debug/mixed routing "
+              "uses analysis without enqueueing or posting drafts.")
         return 0
 
     from services.handsfree.queue import HandsfreeStore

@@ -163,16 +163,39 @@ SLEEPSTUDY_SYSTEM_PROMPT = (
 #  STEP 1 — DATA LOADING
 # ══════════════════════════════════════════════════════════════════════════════
 
+# LocalSprData is a JavaScript object literal, which is JSON except where the
+# report writes something only JavaScript reads. Windows builds up to about
+# 2023 wrote some values in hex ("Value":0x0), and a report that was edited by
+# hand can quote a string with '. Strings are matched first and left alone, so
+# text that merely looks like a number is never rewritten.
+_JS_ONLY_LITERAL = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|'((?:\\.|[^'\\])*)'"
+    r"|(?<![\w.])(0[xX][0-9A-Fa-f]+)\b")
+
+
+def _js_literal_to_json(text: str) -> str:
+    """`text` with its JavaScript-only literals written the JSON way."""
+    def fix(m):
+        if m.group(2) is not None:
+            return str(int(m.group(2), 16))
+        if m.group(1) is not None:
+            return json.dumps(m.group(1).replace("\\'", "'"))
+        return m.group(0)
+    return _JS_ONLY_LITERAL.sub(fix, text)
+
+
 def load_sleepstudy(html_path: str) -> dict:
     """
     Extract the embedded JSON payload from a Windows Sleep Study HTML report.
     Returns the parsed LocalSprData dictionary. An XML report
-    (powercfg /sleepstudy /xml) is read into the same shape.
+    (powercfg /sleepstudy /xml) and the older static HTML report (no data
+    object, the sessions rendered as tables) are read into the same shape.
     """
-    from services import sleepstudy_xml
+    from services import sleepstudy_legacy, sleepstudy_xml
     if sleepstudy_xml.is_sleepstudy_xml(html_path):
         return sleepstudy_xml.load_sleepstudy_xml(html_path)
-    with open(html_path, "r", encoding="utf-8", errors="replace") as fh:
+    with open(html_path, "r", encoding="utf-8-sig", errors="replace") as fh:
         raw = fh.read()
 
     # The entire dataset lives in:  var LocalSprData = { ... };
@@ -183,8 +206,14 @@ def load_sleepstudy(html_path: str) -> dict:
             continue
         start = idx + len("var LocalSprData = ")
         decoder = json.JSONDecoder()
-        data, _ = decoder.raw_decode(script, start)
+        try:
+            data, _ = decoder.raw_decode(script, start)
+        except json.JSONDecodeError:
+            data, _ = decoder.raw_decode(_js_literal_to_json(script[start:]))
         return data
+
+    if sleepstudy_legacy.is_legacy_report_text(raw):
+        return sleepstudy_legacy.parse_legacy_report(raw)
 
     raise ValueError("Could not find LocalSprData JSON payload in the HTML file.")
 
@@ -425,7 +454,8 @@ def extract_wifi_content(session: dict) -> dict:
                     "activity_level": entry.get("ActivityLevel", 0),
                     "activity_label": activity_label(entry.get("ActivityLevel", 0)),
                     "active_time_pct": entry.get("ActiveTimePercent", 0),
-                    "active_time_us": entry.get("ActiveTime", 0),
+                    # Sleep Study ActiveTime is in 100 ns ticks, unlike Duration.
+                    "active_time_us": (entry.get("ActiveTime") or 0) // 10,
                     "metadata": entry.get("Metadata", {}).get("Values", []),
                     "blocking_buckets": entry.get("BlockingTimeBuckets", []),
                 }
@@ -714,7 +744,7 @@ def summarize_blocker(hit: dict) -> dict:
         "device": hit["device"],
         "activity_level": level,
         "activity_label": activity_label(level),
-        "active_time_us": tb.get("ActiveTime") or 0,
+        "active_time_us": (tb.get("ActiveTime") or 0) // 10,
         "active_time_pct": tb.get("ActiveTimePercent") or 0,
     }
 

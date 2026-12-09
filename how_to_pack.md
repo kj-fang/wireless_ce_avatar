@@ -62,6 +62,10 @@ dist/IntelAvatar
 `build_with_version.ps1` can build one package per Beacon role instead of the plain build.
 The role is baked into the package (`_internal/handsfree_role.txt`), so the exe starts in that
 role without any flag; `--handsfree-role` or `INTELAVATAR_HANDSFREE_ROLE` still win when given.
+A server start is not enough to run rounds: the first machine that starts as the server registers
+itself (`server_host` in the shared config) and every later server start on another machine steps
+down to a client. Register the production server before handing out a server package
+(`python -m services.handsfree.cli --claim-server` on that machine; the same command moves the role).
 Each package gets its launcher `.bat` and README from `tools/packaging/<role>/` and is zipped.
 ```powershell
 intel_ava\Scripts\Activate.ps1

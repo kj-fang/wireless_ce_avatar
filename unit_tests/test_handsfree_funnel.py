@@ -284,13 +284,48 @@ class TestHandsfreeEventWriters(unittest.TestCase):
         gather.record_handsfree_event("viewed", draft_id="d-1", case_nbr="01090001",
                                       via="beacon_page", key="v-1")
         _settle()
-        # Readers list the flat (exe) root; a source run writes under developer/.
-        gather._root_cache = gather._mode_root(self.tmp)
+        # A source run writes under developer/; the Beacon rollup reads that
+        # folder too, so nothing has to be pointed at it.
+        self.assertEqual(gather._mode_root(self.tmp), self.tmp / "developer")
         stats = gather._handsfree_stats()
         self.assertEqual(stats["posts"], 0)                       # the existing keys are still there
         self.assertEqual(stats["funnel"]["processed"]["drafts_queued"], 1)
         self.assertEqual(stats["funnel"]["viewed"], 1)
         self.assertEqual(stats["funnel"]["viewed_by_via"], {"beacon_page": 1})
+        self.assertEqual(stats["by_execution_mode"], {"developer": {"post_events": 0, "funnel_records": 2}})
+
+    def test_stats_join_a_source_run_server_with_a_reviewer_on_the_exe(self):
+        """The server runs from source (developer/), a reviewer on the
+        packaged build (flat root): the rollup reads both folders, so the
+        view and the post land on the draft the server processed."""
+        draft = "01090001__20261123T101010_abc123"
+        gather.record_handsfree_event("processed", draft_id=draft, case_nbr="01090001",
+                                      handsfree_role="server",
+                                      details={"outcome": "queued", "mode": "full"})
+        _settle()
+        with patch.object(gather, "_execution_mode", return_value=gather.EXE_MODE):
+            gather.record_handsfree_listed([{"draft_id": draft, "case_nbr": "01090001"}],
+                                           via="home_dashboard", handsfree_role="client")
+            gather.record_handsfree_event("viewed", draft_id=draft, case_nbr="01090001",
+                                          via="home_dashboard", key="v-1", handsfree_role="client")
+            gather.record_handsfree_post(draft_id=draft, case_nbr="01090001", via="home_dashboard",
+                                         ok=True, suggested_plain="hello", posted_plain="hello",
+                                         handsfree_role="client")
+            _settle()
+        self.assertTrue(list((self.tmp / "developer" / "handsfree_events").rglob("*__processed.json")))
+        self.assertEqual(len(list((self.tmp / "handsfree_events").rglob("*.json"))), 2)   # listed + viewed
+        self.assertEqual(len(list((self.tmp / "handsfree_posts").rglob("*.json"))), 1)
+
+        stats = gather._handsfree_stats()
+        funnel = stats["funnel"]
+        self.assertEqual(stats["posts"], 1)
+        self.assertEqual(stats["by_execution_mode"],
+                         {"developer": {"post_events": 0, "funnel_records": 1},
+                          "exe": {"post_events": 1, "funnel_records": 2}})
+        self.assertEqual((funnel["processed"]["drafts_queued"], funnel["reached"], funnel["viewed"],
+                          funnel["posted"], funnel["posted_after_view"], funnel["untracked_drafts"]),
+                         (1, 1, 1, 1, 1, 0))
+        self.assertEqual(funnel["pending"], 0)
 
 
 class TestHandsfreeFunnelMath(unittest.TestCase):

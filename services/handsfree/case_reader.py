@@ -102,7 +102,6 @@ Your tasks:
     given). "Worked before" WITHOUT a version is not a version — return "".
     The version the failure was observed on (task 7) is never the
     last-known-good one. Never invent one.
-
 Output ONLY a valid JSON object (no markdown, no code fences):
 {{
   "clean_description": "<one-paragraph current issue statement>",
@@ -194,6 +193,12 @@ def normalize_action_owner(raw: Any) -> str:
     return ""
 
 
+def normalize_request_type(raw: Any) -> str:
+    """Return question/debug/mixed, failing closed to debug."""
+    value = str(raw or "").strip().lower()
+    return value if value in {"question", "debug", "mixed"} else "debug"
+
+
 def _normalize_comments(comments: Any) -> list[dict]:
     """Coerce case_ctx.comments ([dtm, author_type, text] rows, possibly
     unsorted / stringy) into sorted dicts. Unknown shapes degrade to text."""
@@ -243,12 +248,47 @@ def _format_comments(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+_CUSTOMER_AUTHOR_PREFIXES = ("partner", "customer")
+
+
+def _timestamp_key(raw: Any) -> str:
+    """Comparable ISO timestamp prefix across Salesforce/Snowflake formats."""
+    from datetime import datetime
+    value = str(raw or "").strip().replace("Z", "+00:00")
+    if not value:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.replace(tzinfo=None).isoformat(timespec="seconds")
+    except ValueError:
+        return value[:19].replace(" ", "T")
+
+
+def request_classification_source(description: str, comments: Any,
+                                  trigger_update: str = "") -> dict:
+    """Exact auto-scan comment when synced; otherwise latest customer update."""
+    rows = _normalize_comments(comments)
+    customer_rows = [row for row in rows
+                     if row["author"].strip().lower().startswith(_CUSTOMER_AUTHOR_PREFIXES)]
+    trigger_key = _timestamp_key(trigger_update)
+    matched = next((row for row in reversed(customer_rows)
+                    if trigger_key and _timestamp_key(row["ts"]) == trigger_key), None)
+    row = matched or (customer_rows[-1] if customer_rows else None)
+    if row:
+        return {"kind": "comment", "timestamp": row["ts"],
+                "author": row["author"], "text": row["text"],
+                "trigger_update": str(trigger_update or ""),
+                "matched_trigger": bool(matched)}
+    return {"kind": "description", "timestamp": "", "author": "",
+            "text": str(description or "").strip(),
+            "trigger_update": str(trigger_update or ""), "matched_trigger": False}
+
+
 # Comment author types (CORE_IPS_COMMENT_AUTHOR_TYPE_TXT) written by the
 # customer side: "Partner", "Partner - Agent", "Partner - DFAE", "Customer".
 # Intel-side rows ("Agent", "FAE", "Backend Integration", "System") may be
 # Private-to-Intel — the comment rows carry no visibility flag, so only an
 # allowlisted customer author proves a comment is customer-visible.
-_CUSTOMER_AUTHOR_PREFIXES = ("partner", "customer")
 _MAX_CUSTOMER_COMMENTS = 12
 _MAX_CUSTOMER_COMMENT_CHARS = 400
 
@@ -307,11 +347,49 @@ def _format_attachments(attachment_list: Any) -> str:
     return "\n".join(out) or "(no attachments)"
 
 
+def classify_customer_request(llm, source: dict) -> dict:
+    """Classify only the selected customer update; no old case/log context."""
+    from services.ace.roles import _extract_json
+
+    prompt = """Classify this one customer update as exactly one type.
+
+- question: explanation, status, support statement, or how-to, with no new
+  failure, reproduction time, or log evidence in this update.
+- debug: reports a failure, provides debug evidence, uploads logs, or answers
+  an Intel debug request.
+- mixed: contains both a question and debug information.
+
+Use ONLY the update below. Unknown or ambiguous means debug.
+Return strict JSON only:
+{"request_type":"question | debug | mixed","customer_question":"verbatim question or empty"}
+
+CUSTOMER UPDATE:
+""" + str((source or {}).get("text") or "").strip()[:_MAX_COMMENT_CHARS]
+    try:
+        result = _extract_json(llm.chat(
+            messages=[{"role": "user", "content": prompt}],
+            system_content="Classify only the supplied customer update. Output strict JSON only.",
+        ))
+    except Exception as exc:
+        print(f"[handsfree.case_reader] request classifier failed: {exc}")
+        result = {}
+    request_type = normalize_request_type(result.get("request_type"))
+    return {
+        "request_type": request_type,
+        "customer_question": (str(result.get("customer_question") or "").strip()
+                              if request_type in {"question", "mixed"} else ""),
+    }
+
+
 def read_case_history(llm, *, subject: str, description: str,
                       comments: Any, attachment_list: Any,
-                      env_detail: Any = None) -> Optional[dict]:
-    """One LLM call. Returns the parsed reader dict, or None on any failure
-    (callers fall back to description-only organize_issue_context)."""
+                      env_detail: Any = None,
+                      trigger_update: str = "",
+                      request_classification: Optional[dict] = None,
+                      failure: Optional[dict] = None) -> Optional[dict]:
+    """One LLM call. Returns the parsed reader dict, or None on any failure;
+    the reason then goes into `failure["error"]` when the caller passes a
+    dict, so the run can say why it stopped."""
     from services.ace.roles import _extract_json
 
     from .checklist import load_checklist, resolve_domain
@@ -326,10 +404,16 @@ def read_case_history(llm, *, subject: str, description: str,
             for sub, desc in d["subcategories"].items())
         for name, d in checklist["domains"].items()
         if d.get("subcategories")) or "      (none)"
+    normalized_description = (description or "").strip()[:_MAX_DESC_CHARS] or "(empty)"
+    classification_source = request_classification_source(
+        description, comments, trigger_update=trigger_update)
+    classification = (dict(request_classification)
+                      if request_classification is not None
+                      else classify_customer_request(llm, classification_source))
     prompt = READER_PROMPT.format(
         subject=(subject or "").strip()[:500],
         env_block=_format_env_detail(env_detail),
-        description=(description or "").strip()[:_MAX_DESC_CHARS] or "(empty)",
+        description=normalized_description,
         comments_block=_format_comments(_normalize_comments(comments)),
         attachments_block=_format_attachments(attachment_list),
         domains_block=domains_block,
@@ -344,6 +428,8 @@ def read_case_history(llm, *, subject: str, description: str,
         res = _extract_json(raw)
     except Exception as e:
         print(f"[handsfree.case_reader] reader failed: {e}")
+        if failure is not None:
+            failure["error"] = f"{type(e).__name__}: {e}"
         return None
 
     raw_times = [str(t).strip() for t in (res.get("issue_times") or []) if str(t).strip()]
@@ -369,8 +455,19 @@ def read_case_history(llm, *, subject: str, description: str,
         missing.append({"item": item,
                         "reason": str(entry.get("reason") or "").strip()[:200]})
 
+    request_type = classification["request_type"]
+    classification_text = "\n".join(
+        str(value or "") for value in (subject, description, comments))
+    if re.search(r"(?i)\b(?:bsod|blue[ -]?screen|bugcheck|bug check)\b",
+                 classification_text):
+        request_type = "debug"
+
     return {
         "vague_times": vague,
+        "request_type": request_type,
+        "customer_question": (classification.get("customer_question", "")
+                              if request_type in {"question", "mixed"} else ""),
+        "request_source": classification_source,
         "action_owner": normalize_action_owner(res.get("action_owner")),
         "next_action": re.sub(r"\s+", " ", str(res.get("next_action") or "")).strip()[:300],
         "clean_description": str(res.get("clean_description") or "").strip(),

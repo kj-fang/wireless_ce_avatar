@@ -25,7 +25,9 @@ The simplest use, on the machine that slept:
     (in a checkout: python -m services.sleepstudy_cli <same arguments>)
 
 --report takes the HTML report or the XML one (powercfg /sleepstudy /xml, as
-MCS Analyzer generates it); both are read into the same data. It also takes
+MCS Analyzer generates it); both are read into the same data, and so is the
+older static HTML report (Windows 10 up to about 20H2; local times only, DRIPS
+to the whole percent: report_format "html_static"). It also takes
 a .zip (extracted beside it) or a folder holding exactly one report. Without
 --logs, the driver log beside the report is used; when there is none, the
 report is analysed alone and result.json says missing_driver_log. No report
@@ -52,7 +54,11 @@ Options for the first form:
     --evidence TEXT     a finding of the caller's own (e.g. an ETW trace's
                         "Wi-Fi out of D3 169 s"), for the agent to explain
                         from the driver log (repeatable)
-    --force             analyse the session even if it is not a bad wireless one
+    --include-unflagged analyse the session even if Sleep Study did not flag it
+                        as a bad wireless one (--force, the older name, still works)
+                        --question, --device, --device-id, --evidence and
+                        --include-unflagged apply to each --session-id given;
+                        an issue time or window belongs to one session only
     --window-start/--window-end (or --issue-time) without --session-id
                         analyse that window: the report session it falls in,
                         or the window alone (e.g. another tool's live capture)
@@ -78,8 +84,8 @@ A job file carries the same, for any number of sessions:
       "options": {"dry_run": false, "collect": false}
     }
     ("collect": true replaces "driver_logs" and makes "report" optional.
-     A session is a report session by id -- with "force": true (or a
-     "device") analysed even when it is not a bad wireless session -- or a
+     A session is a report session by id -- with "include_unflagged": true
+     (or "force": true, or a "device") analysed even when it is not a bad wireless session -- or a
      window without an id. Schema 1.0 jobs read the same.)
 
 Output, in --out:
@@ -195,28 +201,35 @@ def job_from_args(args) -> dict:
                        "give --input <job.json>, or --report and/or --logs, or --collect", EXIT_INPUT)
     evidence = list(args.evidence or []) + (read_evidence_file(args.evidence_file) if args.evidence_file else [])
     issue_times = list(args.issue_time or [])
-    timing = any((issue_times, args.window_start, args.window_end, args.question,
-                  args.device, args.device_id, evidence, args.force))
+    # A time or window belongs to one session; the rest applies to each --session-id.
+    timing = any((issue_times, args.window_start, args.window_end))
+    per_session = {"issue_description": args.question, "device": args.device, "device_id": args.device_id,
+                   "evidence": evidence, "force": args.force}
     ids = args.session_id or []
     if len(issue_times) > 1 and (len(ids) > 1 or args.window_start or args.window_end):
         raise JobError("E_INPUT_INVALID",
                        "several --issue-time take at most one --session-id, and no "
                        "--window-start/--window-end (use a job file for other combinations)", EXIT_INPUT)
+    if timing and len(ids) > 1:
+        raise JobError("E_INPUT_INVALID",
+                       "--issue-time and --window-start/--window-end take at most one --session-id "
+                       "(use a job file for a time per session)", EXIT_INPUT)
     # Without --session-id, a window (or an issue time) is analysed on its own.
     window_only = not ids and bool(issue_times or (args.window_start and args.window_end))
-    if timing and len(ids) != 1 and not window_only:
+    if (timing or any(per_session.values())) and not ids and not window_only:
         raise JobError("E_INPUT_INVALID",
                        "--issue-time, --window-start/--window-end, --question, --device, --device-id, "
-                       "--evidence and --force need exactly one --session-id, or a window without one "
-                       "(use a job file for several)", EXIT_INPUT)
+                       "--evidence and --include-unflagged need a --session-id, or a window without one",
+                       EXIT_INPUT)
     sessions = [{"session_id": sid} for sid in ids] or ([{}] if window_only else [])
     if timing:
         # One request per issue time, each with what the other options say.
         sessions = [{**sessions[0], "issue_time": at, "window_start": args.window_start,
-                     "window_end": args.window_end, "issue_description": args.question,
-                     "device": args.device, "device_id": args.device_id,
-                     "evidence": evidence, "force": args.force}
+                     "window_end": args.window_end, **per_session}
                     for at in issue_times or [None]]
+    elif any(per_session.values()):
+        # --device wifi --include-unflagged with several --session-id: each gets them.
+        sessions = [{**s, **per_session} for s in sessions]
     return {"schema_version": SCHEMA_VERSION, "case_id": args.case_id or "", "report": args.report or "",
             "driver_logs": [args.logs] if args.logs else [], "sessions": sessions,
             "options": {"dry_run": bool(args.dry_run), "collect": bool(args.collect),
@@ -272,7 +285,7 @@ def _session_request(s, i: int, warnings: list) -> dict:
     return {"session_id": sid, "issue_time": issue, "window_start": lo, "window_end": hi,
             "question": str(s.get("issue_description") or "").strip(),
             "device": DEVICE_NAMES.get(device, ""), "device_id": str(s.get("device_id") or "").strip(),
-            "evidence": evidence, "force": bool(s.get("force")),
+            "evidence": evidence, "force": bool(s.get("force") or s.get("include_unflagged")),
             "issue_times": [], "issue_only": issue_only}
 
 
@@ -570,7 +583,9 @@ def session_entry(p: dict) -> dict:
             "cause_category": cause,
             "summary": detail or sp._first_causal_sentence(text),
             "scenario": sp.verdict_scenario(text),
-            "sleep_study_agreement": sp.sleepstudy_agreement(text) or "unclear",
+            # "not flagged": Sleep Study raised no cause for this session (the caller asked for it).
+            "sleep_study_agreement": (sp.NOT_FLAGGED if not sp.report_flagged(p)
+                                      else sp.sleepstudy_agreement(text) or "unclear"),
             "contributing_factors": sp.contributing_factors(text),
             "root_cause_summary": summary,
             "report": p.get("agent_report") or "",
@@ -580,6 +595,8 @@ def session_entry(p: dict) -> dict:
         "device": p.get("device"),
         "device_id": p.get("device_id") or "",
         "selection": p.get("selection") or "report",
+        # Whether Sleep Study flagged the session, whichever way it was selected.
+        "report_flagged": sp.report_flagged(p),
         "caller_evidence": p.get("caller_evidence") or [],
         "status": status,
         "code": code,
@@ -608,6 +625,10 @@ def session_entry(p: dict) -> dict:
             # the apps that drew network power; and the same as text, as the
             # agent read it.
             "details": p.get("wake_evidence") or {},
+            # What ended the standby, time per PDC phase (XML reports), drain
+            # per hour, phase offenders, activators, HW-DRIPS (SoC) blockers,
+            # settings; a value the report does not carry says why.
+            "context": p.get("standby_context") or {},
             "summary": p.get("sleep_summary") or "",
         },
         "driver_log": {
@@ -618,6 +639,9 @@ def session_entry(p: dict) -> dict:
             "etl_decode_errors": p.get("etl_decode_errors") or [],
             "excerpt": p.get("excerpt_path") or "",
             "excerpt_lines": p.get("excerpt_lines") or 0,
+            # Counts over the whole excerpt (driver_log_stats): suspend/resume
+            # pairs, D3 time, wake reasons, OS command cadence, roams, scans.
+            "stats": p.get("log_stats") or {},
         },
         "finding": finding,
     }
@@ -652,7 +676,60 @@ def _report_html(markdown: str) -> str:
             "<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:1000px;margin:24px auto;"
             "padding:0 16px;line-height:1.5;color:#1f2937}table{border-collapse:collapse}"
             "td,th{border:1px solid #d1d5db;padding:4px 8px}pre,code{background:#f3f4f6}"
-            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}</style>" + body)
+            "pre{padding:8px;overflow-x:auto;white-space:pre-wrap}" + _CARD_CSS + _context_css() + _summary_css()
+            + "</style>"
+            "<div class='has-sleepstudy'>" + _session_cards(body) + "</div>")
+
+
+# Each session's section of report.html as a card, like the page's session
+# cards: title, coverage, Sleep Study evidence and counts folded, analysis.
+_CARD_CSS = (
+    "body{background:#f6f8fb}"
+    ".ss-session-card{background:#fff;border:1px solid #dbe3ef;border-radius:12px;padding:14px 20px;"
+    "margin:20px 0;box-shadow:0 1px 3px rgba(15,23,42,.06)}"
+    ".ss-session-card>h2:first-child{margin:2px 0 8px;color:#0b5cad;font-size:1.3rem;"
+    "border-bottom:1px solid #e5e7eb;padding-bottom:8px}"
+    ".ss-session-card h1{font-size:1.15rem;margin:18px 0 6px;color:#1f2937}"
+    ".ss-session-card h2:not(:first-child),.ss-session-card h3{font-size:1.02rem;margin:16px 0 6px;color:#1f2937}"
+    ".ss-session-card details{background:#f8fafc;border:1px solid #e5e7eb;border-radius:8px;"
+    "padding:6px 12px;margin:8px 0}"
+    ".ss-session-card summary{cursor:pointer;font-weight:600;color:#0b5cad}"
+    ".ss-session-card table{width:100%;font-size:.9rem;margin:8px 0}"
+    ".ss-session-card th,.has-sleepstudy>table th{background:#f1f5f9;text-align:left}"
+    ".ss-session-card blockquote{margin:8px 0;padding:6px 12px;border-left:4px solid #f0b429;"
+    "background:#fff8e6;color:#5b4300}"
+)
+
+
+def _context_css() -> str:
+    from services import sleepstudy_context
+    return sleepstudy_context.CSS
+
+
+def _session_cards(body: str) -> str:
+    """report.html's body with each "#N Session ..." section wrapped in a
+    card; the sessions are the report's last sections."""
+    import re as _re
+    parts = _re.split(r'(?=<h2[^>]*>#\d+ Session )', body)
+    if len(parts) < 2:
+        return body
+    return parts[0] + "".join(f'<article class="ss-session-card">{part}</article>' for part in parts[1:])
+
+
+def _summary_css() -> str:
+    """The NW page's styles for the overall summary (.ss-* rules of
+    static/chatbot/css/base.css, bundled in the exe), so report.html shows
+    it as the page does; "" when the file is not there."""
+    import re as _re
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "static", "chatbot", "css", "base.css")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            css = _re.sub(r"/\*.*?\*/", "", fh.read(), flags=_re.S)
+    except OSError:
+        return ""
+    return "".join(f"{sel.strip()}{{{body}}}" for sel, body in _re.findall(r"([^{}@]+)\{([^{}]*)\}", css)
+                   if ".ss-" in sel)
 
 
 def write_outputs(out_dir: str, result: dict, markdown: str) -> None:
@@ -677,7 +754,8 @@ def default_out_dir() -> str:
 
 # ── Run ────────────────────────────────────────────────────────────────────────
 
-def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log=print) -> dict:
+def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log=print,
+        summary_llm=None) -> dict:
     """Analyse a validated job; returns the result.json contract."""
     from services import sleepstudy_analyzer as ssa
     from services import sleepstudy_pipeline as sp
@@ -743,11 +821,37 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                              else "not_found", "code": code, "message": reason, "finding": None})
     system = (sp.system_sessions(job["report"]) if job["report"] else
               {"bad_total": 0, "wireless": 0, "system": 0, "groups": []})
+    overall = overall_summary(job, points, system, summary_llm, log) if summary_llm is not None else ""
+    # The machine the report describes, and whether the driver log is from it.
+    from services import sleepstudy_context as sc
+    machine, system_card, machine_warnings = None, "", []
+    if payload:
+        identity = sc.system_identity(payload)
+        # The captures the excerpts were cut from say which computers the
+        # analysis read. Only when their paths name none (or nothing was cut)
+        # does the folder that was handed in stand for them.
+        log_paths = [src for p in points for src in p.get("driver_log_sources") or []]
+        if not sc.capture_hosts(log_paths):
+            log_paths.append(job["driver_log"])
+            if job["driver_log"] and os.path.isdir(job["driver_log"]):
+                # A capture folder handed in by its parent (WRT\<host>_<date>..., capture\<host>_...).
+                try:
+                    log_paths += [os.path.join(job["driver_log"], n) for n in os.listdir(job["driver_log"])]
+                except OSError:
+                    pass
+        check = sc.machine_check(identity, [x for x in log_paths if x])
+        fmt = str((payload.get("ReportInformation") or {}).get("SourceFormat") or "html")
+        machine = {**identity, "report_format": fmt, "machine_check": check}
+        system_card = sc.system_card_html(identity, check, fmt)
+        if check["status"] == "mismatch":
+            # In result.json's warnings; report.html shows it on the System card.
+            machine_warnings = [check["message"]]
+            log(f"⚠ {check['message']}")
     reach, reach_md = log_reach(job, payload)
     for line in reach_md.splitlines():
         if line.startswith("- "):
             log(line[2:])
-    return {
+    result = {
         "schema_version": SCHEMA_VERSION,
         "tool": "sleepstudy-analyze",
         "tool_version": TOOL_VERSION,
@@ -756,10 +860,16 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         "status": "ok",
         "code": "OK",
         "message": "",
+        # The run at a glance (brief()), filled in below from the rest.
+        "highlights": [],
+        "key_facts": {},
         "dry_run": job["dry_run"],
         "report": job["report"],
         "driver_log": job["driver_log"],
         "missing_driver_log": bool(job.get("missing_driver_log")),
+        # Computer, model, BIOS, OS, battery health, report format, and
+        # machine_check: match / mismatch / unknown with the driver log's computer.
+        "system": machine,
         "collection": job.get("collection"),
         "bad_sessions": {"total": system["bad_total"], "wireless": system["wireless"],
                          "system": system["system"],
@@ -768,11 +878,215 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                                              for g in system["groups"]]},
         "driver_log_reach": reach,
         "sessions": sessions,
-        "warnings": job_warnings + (final or {}).get("warnings", []),
+        "warnings": job_warnings + machine_warnings + (final or {}).get("warnings", []),
         "excerpt_dir": os.path.join(out_dir, "excerpts"),
-        "_markdown": ("".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
+        # Across all sessions: the conclusion, causes ranked with a session
+        # matrix, Sleep Study vs driver log, merged actions (as the NW page's
+        # closing report). "" for a dry run or when nothing was analysed.
+        "overall_summary": overall,
+        "overall_conclusion": overall_conclusion(overall),
+        "_markdown": ((f"{system_card}\n\n" if system_card else "")
+                      + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
+                      + (f"## Overall summary (all sessions)\n\n{overall}\n\n---\n\n" if overall else "")
                       + reach_md + (final or {}).get("markdown", "")),
     }
+    result["highlights"], result["key_facts"] = brief(result)
+    return result
+
+
+def overall_conclusion(overall: str) -> str:
+    """The one-paragraph conclusion of the overall summary, as plain text."""
+    import html as _html
+    import re as _re
+    m = _re.search(r'ss-report-conclusion">.*?<p>(.*?)</p>', overall or "", _re.S)
+    return " ".join(_html.unescape(_re.sub(r"<[^>]+>", "", m.group(1))).split()) if m else ""
+
+
+MAX_HIGHLIGHT_SESSIONS = 5
+HIGHLIGHT_TEXT_CHARS = 200
+
+
+def _clip(text: str, limit: int = HIGHLIGHT_TEXT_CHARS) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def brief(result: dict) -> tuple[list, dict]:
+    """
+    (highlights, key_facts): the run at a glance, for the top of result.json.
+    key_facts are numbers and ids a program can use without reading the
+    sessions; highlights are the same in a few sentences, most important
+    first (a machine mismatch or a missing driver log before any finding).
+    Both are derived from the rest of the result, which stays the reference.
+    """
+    from services import sleepstudy_pipeline as sp
+
+    sessions = result.get("sessions") or []
+    system = result.get("system") or {}
+    check = system.get("machine_check") or {}
+    analysed = [s for s in sessions if s.get("finding")]
+    status_counts: dict = {}
+    for s in sessions:
+        status_counts[s.get("status") or "unknown"] = status_counts.get(s.get("status") or "unknown", 0) + 1
+    causes: dict = {}
+    agreement: dict = {}
+    for s in analysed:
+        f = s["finding"]
+        causes.setdefault(f.get("cause_category") or "Unknown", []).append(str(s.get("session_id")))
+        key = f.get("sleep_study_agreement") or "unclear"
+        agreement[key] = agreement.get(key, 0) + 1
+    not_analysed: dict = {}
+    for s in sessions:
+        if not s.get("finding") and s.get("status") not in ("dry_run",):
+            not_analysed.setdefault(s.get("code") or "unknown", []).append(str(s.get("session_id")))
+    drains = [((s.get("sleep_study") or {}).get("context") or {}).get("drain") or {} for s in sessions]
+    drains = [d["mw"] for d in drains if d.get("status") == "ok" and d.get("mw") is not None]
+    reach = result.get("driver_log_reach") or {}
+    facts = {
+        "computer": system.get("computer") or "",
+        "model": " ".join(x for x in (system.get("manufacturer"), system.get("model")) if x),
+        "report_format": system.get("report_format") or "",
+        "machine_check": check.get("status") or "unknown",
+        "driver_log_found": bool(result.get("driver_log")) and not result.get("missing_driver_log"),
+        "bad_sessions": {k: (result.get("bad_sessions") or {}).get(k, 0) for k in ("total", "wireless", "system")},
+        "sessions": {"total": len(sessions), "analysed": len(analysed), **status_counts},
+        "causes": [{"cause": c, "sessions": ids}
+                   for c, ids in sorted(causes.items(), key=lambda kv: (-len(kv[1]), kv[0]))],
+        "sleep_study_agreement": agreement,
+        "not_analysed": [{"code": c, "sessions": ids} for c, ids in not_analysed.items()],
+        "avg_drain_mw": round(sum(drains) / len(drains)) if drains else None,
+        "drain_sessions": len(drains),
+        "driver_log_reach": {d: {"from": r.get("from"), "exact": r.get("exact"),
+                                 "bad_sessions_older": len(r.get("bad_sessions_older") or [])}
+                             for d, r in reach.items()},
+    }
+
+    lines = []
+    if result.get("status") == "error":
+        return [f"Failed: {result.get('code')}: {_clip(result.get('message'), 300)}"], facts
+    if check.get("status") == "mismatch":
+        lines.append(f"⚠ {check.get('message')}")
+    if result.get("missing_driver_log"):
+        lines.append("⚠ No driver log was found: only the Sleep Study report was analysed.")
+    if result.get("overall_conclusion"):
+        lines.append(f"Overall: {_clip(result['overall_conclusion'], 400)}")
+    if len(analysed) > 1:
+        top = facts["causes"][:3]
+        lines.append("Causes: " + "; ".join(
+            f"{c['cause']} in {len(c['sessions'])} of {len(analysed)} ({', '.join(c['sessions'])})" for c in top))
+    for s in analysed[:MAX_HIGHLIGHT_SESSIONS]:
+        f, ss = s["finding"], s.get("sleep_study") or {}
+        drain = ((ss.get("context") or {}).get("drain") or {})
+        tags = [sp.DEVICE_LABELS.get(s.get("device"), s.get("device") or "")]
+        if ss.get("duration"):
+            tags.append(str(ss["duration"]))
+        if ss.get("sw_drips_pct") is not None:
+            tags.append(f"SW DRIPS {ss['sw_drips_pct']:.0f}%")
+        if drain.get("status") == "ok":
+            tags.append(f"{drain['mw']:,.0f} mW")
+        lines.append(f"Session {s.get('session_id')} ({', '.join(t for t in tags if t)}): "
+                     f"{f.get('cause_category')}: {_clip(f.get('summary'))} "
+                     f"[Sleep Study: {f.get('sleep_study_agreement')}]")
+    if len(analysed) > MAX_HIGHLIGHT_SESSIONS:
+        lines.append(f"…and {len(analysed) - MAX_HIGHLIGHT_SESSIONS} more analysed session(s) in sessions[].")
+    for item in facts["not_analysed"]:
+        first = next(s for s in sessions if str(s.get("session_id")) in item["sessions"]
+                     and (s.get("code") or "unknown") == item["code"])
+        ids = item["sessions"]
+        lines.append(f"Not analysed ({item['code']}): session {_id_list(ids)}: "
+                     f"{_clip(first.get('message'), 160) or 'see sessions[]'}")
+    if drains:
+        lines.append(f"Average battery drain in standby: {facts['avg_drain_mw']:,} mW "
+                     f"over {len(drains)} battery session(s).")
+    for device, r in reach.items():
+        older = r.get("bad_sessions_older") or []
+        if older:
+            lines.append(f"{sp.DEVICE_LABELS.get(device, device)} driver log reaches back to "
+                         f"{'' if r.get('exact') else 'at least '}{r.get('from')}: {len(older)} older bad "
+                         "session(s) cannot be analysed from it.")
+    if result.get("dry_run"):
+        lines.append(f"Dry run: {len(sessions)} session(s) selected and cut; no LLM call was made.")
+    if not sessions and not lines:
+        lines.append("No session needed a driver-log look.")
+    return lines, facts
+
+
+def load_summary_llm(max_tokens: int = 2500):
+    """(llm_call, system prompt) for the closing report across sessions, as
+    the NW page makes it (sleepstudy_summary speclet); None without an LLM.
+    Needs set_up() to have run (load_agents)."""
+    from configs.global_configs import app_config
+    from services.chatbot.engine.speclet_defaults import conversation_speclet
+
+    llm = app_config.llm_helper
+    client = getattr(llm, "client", None) if llm else None
+    if client is None:
+        return None
+    model = getattr(llm, "model", "gpt-4.1")
+
+    def llm_call(system_prompt: str, user_message: str) -> str:
+        resp = client.chat.completions.create(
+            model=model, temperature=0.2, max_tokens=max_tokens,
+            messages=[{"role": "system", "content": system_prompt},
+                      {"role": "user", "content": user_message}])
+        return resp.choices[0].message.content or ""
+    agent = app_config.nw_analysis_agent
+    return llm_call, (conversation_speclet(agent, "sleepstudy_summary") if agent is not None else None)
+
+
+def overall_summary(job: dict, points: list, system: dict, summary_llm, log=print) -> str:
+    """The NW page's closing report (sleepstudy_pipeline.summarize_run) over
+    this run's sessions: one LLM call for the conclusion when a session was
+    analysed. "" when no session was analysed and no system session needs
+    reporting, or when it fails (a warning is logged; the run still succeeds)."""
+    from services import sleepstudy_pipeline as sp
+
+    findings, reports = {}, {}
+    for p in points:
+        if p.get("status") != sp.STATUS_ANALYZED:
+            continue
+        data = (p.get("agent_result") or {}).get("data")
+        summary = (str(data.get("root_cause_summary") or "") if isinstance(data, dict) else "")
+        findings[int(p["index"])] = summary or str(p.get("agent_report") or "")[:3000]
+        reports[int(p["index"])] = str(p.get("agent_report") or "")
+    if not findings and not system.get("system"):
+        return ""
+    llm_call, prompt = summary_llm
+    log(f"Writing the overall summary across {len(findings)} analysed session(s)…")
+    try:
+        return sp.summarize_run(job["report"], points, findings, llm_call if findings else None,
+                                system_prompt=prompt, sessions=system, reports=reports).strip()
+    except Exception as exc:          # noqa: BLE001 -- the sessions' results still stand
+        log(f"⚠ The overall summary could not be written: {type(exc).__name__}: {exc}")
+        return ""
+
+
+MAX_LISTED_IDS = 12
+
+
+def _id_list(ids: list, limit: int = MAX_LISTED_IDS) -> str:
+    """Session ids for people: consecutive numbers as ranges (40–52), and past
+    `limit` entries a count of the rest (result.json keeps every id)."""
+    ids = [str(i) for i in ids]
+    if not ids:
+        return "none"
+    parts, run = [], []
+    for sid in ids:
+        if sid.isdigit() and run and run[-1].isdigit() and int(sid) == int(run[-1]) + 1:
+            run.append(sid)
+            continue
+        if run:
+            parts.append(run[0] if len(run) == 1 else f"{run[0]}–{run[-1]}")
+        run = [sid]
+    parts.append(run[0] if len(run) == 1 else f"{run[0]}–{run[-1]}")
+    if len(parts) <= limit:
+        return ", ".join(parts)
+    return f"{', '.join(parts[:limit])} … and {len(ids) - sum(_id_count(p) for p in parts[:limit])} more ({len(ids)} in all)"
+
+
+def _id_count(part: str) -> int:
+    lo, _, hi = part.partition("–")
+    return int(hi) - int(lo) + 1 if hi else 1
 
 
 def log_reach(job: dict, payload: dict) -> tuple[dict, str]:
@@ -823,10 +1137,10 @@ def log_reach(job: dict, payload: dict) -> tuple[dict, str]:
         row = (f"- {label} driver log reaches back to {since} (until {sp._fmt(r['to'])}, "
                f"{r['files']} file(s)).")
         if job["report"]:
-            row += (f" Bad {label} sessions within its span: {', '.join(held) or 'none'}; "
-                    f"older than the log: {', '.join(older) or 'none'}"
-                    + (f"; before it, not known until the ETL is decoded: {', '.join(unknown)}" if unknown else "")
-                    + (f"; after it ended: {', '.join(newer)}" if newer else ""))
+            row += (f" Bad {label} sessions within its span: {_id_list(held)}; "
+                    f"older than the log: {_id_list(older)}"
+                    + (f"; before it, not known until the ETL is decoded: {_id_list(unknown)}" if unknown else "")
+                    + (f"; after it ended: {_id_list(newer)}" if newer else ""))
         rows.append(row)
     zone = f" ({sp._fmt_offset(offset)})" if offset is not None else ""
     if not rows:
@@ -835,7 +1149,8 @@ def log_reach(job: dict, payload: dict) -> tuple[dict, str]:
         return reach, md
     note = ("The Intel Wi-Fi driver autologger is circular: sessions older than this cannot be "
             "analysed from it, so collect soon after the issue. A session within the span can still "
-            "fall in a gap between files; its own status below says whether it is logged.")
+            "fall in a gap between files; its own status below says whether it is logged. "
+            "result.json (driver_log_reach) lists every session id.")
     if any(not r["exact"] for r in found.values()):
         note += (" \"At least\": some Wi-Fi driver ETLs are not decoded yet, so their start is "
                  "known only after decoding; the log may reach further back.")
@@ -847,6 +1162,7 @@ def error_result(code: str, message: str, case_id: str = "") -> dict:
             "tool_version": TOOL_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "case_id": case_id, "status": "error", "code": code, "message": message,
+            "highlights": [f"Failed: {code}: {_clip(message, 300)}"], "key_facts": {},
             "sessions": [], "warnings": []}
 
 
@@ -899,8 +1215,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="a finding of the caller's own analysis for the agent to explain (repeatable)")
     ap.add_argument("--evidence-file",
                     help="findings in a file: one per line, or a JSON list (e.g. filtered event-log suspects)")
-    ap.add_argument("--force", action="store_true",
-                    help="analyse the session even if it is not a bad wireless session")
+    ap.add_argument("--include-unflagged", "--force", dest="force", action="store_true",
+                    help="analyse each --session-id even if Sleep Study did not flag it as a bad "
+                         "wireless session (--force: the older name)")
     ap.add_argument("--case-id", help="echoed in result.json")
     ap.add_argument("--dry-run", action="store_true", help="stop before the LLM")
     ap.add_argument("--collect", action="store_true",
@@ -1053,6 +1370,8 @@ def _print_summary(result: dict, out_dir: str) -> None:
         _progress(f"Session {s.get('session_id')} [{s.get('device') or '-'}] {s.get('code')}"
                   + (f" · {cause}" if cause else "")
                   + (f": {text[:220]}{'…' if len(text) > 220 else ''}" if text else ""))
+    if result.get("overall_conclusion"):
+        _progress(f"Overall: {result['overall_conclusion']}")
     _progress(f"Report: {os.path.join(out_dir, 'report.html')}")
 
 
@@ -1087,10 +1406,12 @@ def _main(argv, out) -> int:
         case_id = job["case_id"]
         if job["collect"]:
             collect(job, out_dir, log=_progress)
-        factory = template = None
+        factory = template = summary_llm = None
         if not job["dry_run"]:
             factory, template = load_agents()
-        result = run(job, out_dir, agent_factory=factory, point_template=template, log=_progress)
+            summary_llm = load_summary_llm()
+        result = run(job, out_dir, agent_factory=factory, point_template=template, log=_progress,
+                     summary_llm=summary_llm)
         markdown = (f"# Sleep Study driver analysis\n\n"
                     f"_sleepstudy-analyze {TOOL_VERSION} · schema {SCHEMA_VERSION}"
                     + (f" · case {case_id}" if case_id else "") + "_\n\n"
@@ -1102,8 +1423,11 @@ def _main(argv, out) -> int:
             counts[s["status"]] = counts.get(s["status"], 0) + 1
         print(json.dumps({"status": "ok", "result": os.path.join(out_dir, "result.json"),
                           "report": os.path.join(out_dir, "report.html"),
+                          "highlights": result.get("highlights") or [],
                           "sessions": counts,
                           "missing_driver_log": result.get("missing_driver_log", False),
+                          "overall_conclusion": result.get("overall_conclusion", ""),
+                          "machine_check": ((result.get("system") or {}).get("machine_check") or {}).get("status", "unknown"),
                           "findings": [{"session_id": s["session_id"], "device": s.get("device"),
                                         "code": s["code"],
                                         "summary": (s.get("finding") or {}).get("summary") or s.get("message") or ""}

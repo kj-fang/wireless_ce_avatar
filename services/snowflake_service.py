@@ -9,8 +9,24 @@ _snowflake_conn_mode = None  # "proxy" or "privatelink" — tracks how cached co
 _snowflake_lock = threading.Lock()
 
 _PRIVATELINK_HOST = "xd14286-ecdw.privatelink.snowflakecomputing.com"
+_PROXY_HOST = "proxy-dmz.intel.com"
+_PROXY_PORT = 912
 _PROXY_HTTP = "http://proxy-dmz.intel.com:911"
 _PROXY_HTTPS = "http://proxy-dmz.intel.com:912"
+
+
+def route_problem(timeout_s: float = 5.0) -> str:
+    """"" when a TCP connection opens to the proxy or the privatelink host
+    (the two ways _get_connection reaches Snowflake), else why not."""
+    import socket
+    errors = []
+    for host, port in ((_PROXY_HOST, _PROXY_PORT), (_PRIVATELINK_HOST, 443)):
+        try:
+            socket.create_connection((host, port), timeout=timeout_s).close()
+            return ""
+        except OSError as e:
+            errors.append(f"{host}:{port} {type(e).__name__}")
+    return "no route to Snowflake (" + ", ".join(errors) + ")"
 
 
 def _apply_proxy_env(use_privatelink):
@@ -62,8 +78,8 @@ def _connect(passwd, use_privatelink):
         # Pass proxy as connection params so Snowflake doesn't depend on
         # HTTP(S)_PROXY/NO_PROXY staying stable in os.environ (DriverManager
         # clears those vars during Chrome startup).
-        kwargs["proxy_host"] = "proxy-dmz.intel.com"
-        kwargs["proxy_port"] = 912
+        kwargs["proxy_host"] = _PROXY_HOST
+        kwargs["proxy_port"] = _PROXY_PORT
     return snowflake.connector.connect(**kwargs)
 
 
@@ -130,6 +146,28 @@ def _session_expired(exc) -> bool:
     return any(w in msg for w in _SESSION_EXPIRED_WORDS)
 
 
+# The connector's errors for a request that got no answer at all: it could
+# not connect (250001), the connection object is closed (250002), the
+# request failed after the connector's own retries (250003, e.g. "Hit
+# non-retryable SSL error ... bad handshake: Unexpected EOF"), or the server
+# could not be reached (250005). Seen on a Beacon server laptop whose network
+# had just come back: the cached connection's route was dead, the query died
+# after 52 s and the case was queued as an error (01029305, 2026-12-01).
+_CONNECTION_LOST_ERRNOS = {250001, 250002, 250003, 250005}
+_CONNECTION_LOST_WORDS = ("ssl error", "bad handshake", "unexpected eof",
+                          "max retries exceeded", "connection aborted",
+                          "connection reset", "remote end closed connection")
+
+
+def _connection_lost(exc) -> bool:
+    """True for a network failure between this machine and Snowflake, as
+    opposed to an answer from Snowflake (a SQL error, an expired session)."""
+    if getattr(exc, "errno", None) in _CONNECTION_LOST_ERRNOS:
+        return True
+    msg = str(getattr(exc, "msg", None) or exc).lower()
+    return any(w in msg for w in _CONNECTION_LOST_WORDS)
+
+
 def _run_query(conn, sql_query, fetch_mode):
     cs = conn.cursor()
     try:
@@ -149,17 +187,25 @@ def _run_query(conn, sql_query, fetch_mode):
 
 
 def snowflake_query(passwd, sql_query, schema, fetch_mode="all"):
-    """Run a query on the cached connection. When Snowflake reports the
-    session as expired (a long-lived process reusing a connection hours
-    later), the cached connection is dropped and the query is run ONCE more
-    on a fresh login; any other error propagates unchanged."""
+    """Run a query on the cached connection. Two failures are answered by
+    dropping the cached connection and running the query ONCE more on a
+    fresh login: Snowflake reporting the session as expired (a long-lived
+    process reusing a connection hours later), and the network between this
+    machine and Snowflake failing (_connection_lost). The fresh login goes
+    through _get_connection, so it also falls back from the proxy to the
+    privatelink host. Any other error, and a second failure, propagate
+    unchanged. Safe to repeat: the account's role is read-only."""
     conn = _get_connection(passwd)
     try:
         return _run_query(conn, sql_query, fetch_mode)
     except Exception as e:
-        if not _session_expired(e):
+        if _session_expired(e):
+            why = "session expired"
+        elif _connection_lost(e):
+            why = "connection lost"
+        else:
             raise
-        print(f"  [Snowflake] session expired ({type(e).__name__}: {e}); "
+        print(f"  [Snowflake] {why} ({type(e).__name__}: {str(e)[:300]}); "
               "reconnecting and retrying the query once")
         _drop_connection(conn)
         conn = _get_connection(passwd)

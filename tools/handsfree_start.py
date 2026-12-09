@@ -31,6 +31,7 @@ import argparse
 import base64
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -112,15 +113,23 @@ def _start_server(role: str = "client") -> subprocess.Popen:
         creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=si)
 
 
-def _running_role(url: str) -> str:
-    """The Handsfree role of the app already running at url ("" when it
-    cannot be asked: older build, still booting)."""
+def _running_info(url: str) -> dict:
+    """What the app already running at url says about its Handsfree role
+    (/handsfree/auto: role, started_as, server_host); {} when it cannot be
+    asked: older build, still booting."""
     try:
         req = Request(url + "/handsfree/auto")
         with build_opener(ProxyHandler({})).open(req, timeout=5) as r:
-            return str(json.loads(r.read().decode("utf-8")).get("role") or "")
+            data = json.loads(r.read().decode("utf-8"))
+            return data if isinstance(data, dict) else {}
     except Exception:
-        return ""
+        return {}
+
+
+def _running_role(url: str) -> str:
+    """The Handsfree role of the app already running at url ("" when it
+    cannot be asked: older build, still booting)."""
+    return str(_running_info(url).get("role") or "")
 
 
 def _checkout_banner() -> None:
@@ -158,10 +167,31 @@ def start(role: str = "client") -> int:
     proc = None
     if inst:
         print(f"Avatar is already running at {inst['url']}.")
-        running = _running_role(inst["url"])
+        info = _running_info(inst["url"])
+        running = str(info.get("role") or "")
         # An instance that does not report a role is an older build: for a
         # client that is fine (same page), for the server it is not.
-        if (running and running != role) or (role == "server" and running != "server"):
+        stepped_down = role == "server" and running == "client" and info.get("started_as") == "server"
+        holder = str(info.get("server_host") or "").strip()
+        if stepped_down and holder and holder.casefold() != socket.gethostname().casefold():
+            # Started as the server, runs as a client: another machine is the
+            # registered Beacon server. Starting it again changes nothing.
+            print(f"It was started as the server and runs as a client, because the Beacon server "
+                  f"is {holder}. To move the server role to "
+                  "this PC, stop Beacon there and run "
+                  "'python -m services.handsfree.cli --claim-server' here.")
+        elif stepped_down:
+            # It stepped down when it started, and this PC is the registered
+            # server now (--claim-server) or the registration cannot be told:
+            # the role is fixed per process, so that instance serves nothing.
+            why = ("this PC is the registered Beacon server now" if holder else
+                   "which machine is the registered Beacon server could not be read")
+            print(f"It was started as the server and stepped down to a client, and {why} - but "
+                  "the role is fixed per process, so it still serves no case requests and runs "
+                  "no rounds. Stop that Avatar first (close its console window, or its tray "
+                  "icon > Exit), then run this again with --server.")
+            return 1
+        elif (running and running != role) or (role == "server" and running != "server"):
             what = (f"as the Handsfree {running.upper()}" if running
                     else "an older build without Handsfree server mode")
             print(f"It runs {what}, not as the {role} you asked for. "

@@ -28,7 +28,7 @@ The simplest use, on the machine that slept:
 MCS Analyzer generates it); both are read into the same data, and so is the
 older static HTML report (Windows 10 up to about 20H2; local times only, DRIPS
 to the whole percent: report_format "html_static"). It also takes
-a .zip (extracted beside it) or a folder holding exactly one report. Without
+a .zip, .7z (extracted beside it), or a folder holding exactly one report. Without
 --logs, the driver log beside the report is used; when there is none, the
 report is analysed alone and result.json says missing_driver_log. No report
 in it: exit 3, E_NO_SLEEPSTUDY_REPORT; several: E_MULTIPLE_SLEEPSTUDY_REPORTS.
@@ -365,11 +365,11 @@ def validate(job: dict) -> dict:
     raw_logs = job.get("driver_logs") or []
     raw_logs = [raw_logs] if isinstance(raw_logs, str) else raw_logs
     if not report and not collect and len(raw_logs) == 1:
-        # No report, one capture: a zip or folder that also holds the Sleep
+        # No report, one capture: an archive or folder that also holds the Sleep
         # Study report (a customer's whole upload) is read as both.
         from services import sleepstudy_input
         candidate = str(raw_logs[0]).strip()
-        if os.path.isdir(candidate) or (os.path.isfile(candidate) and candidate.lower().endswith(".zip")):
+        if os.path.isdir(candidate) or (os.path.isfile(candidate) and candidate.lower().endswith((".zip", ".7z"))):
             try:
                 report = sleepstudy_input.resolve(candidate)["report"]
                 job = {**job, "driver_logs": [candidate]}
@@ -377,14 +377,14 @@ def validate(job: dict) -> dict:
                 pass
     if not report and not collect and not times_only:
         raise JobError("E_INPUT_INVALID",
-                       "give a Sleep Study report (--report: .html, .xml, a .zip or folder holding one) "
+                       "give a Sleep Study report (--report: .html, .xml, a .zip, .7z or folder holding one) "
                        "to pick or name sessions; without one, give the issue time or window "
                        "(--issue-time / --window-start --window-end)", EXIT_INPUT)
     logs = job.get("driver_logs") or []
     if isinstance(logs, str):
         logs = [logs]
     logs = [str(p).strip() for p in logs if str(p).strip()]
-    # The report as the NW page takes it: a zip is extracted, a folder looked
+    # The report as the NW page takes it: an archive is extracted, a folder looked
     # into; with no driver log given, the one beside the report is used.
     missing_driver_log = False
     if report:
@@ -412,12 +412,12 @@ def validate(job: dict) -> dict:
     for i, path in enumerate(logs):
         if not os.path.exists(path):
             raise JobError("E_INPUT_INVALID", f"driver log path not found: {path!r}", EXIT_INPUT)
-        # A zipped capture (e.g. a WRT zip, or the second upload of an MCP
+        # An archived capture (e.g. WRT, or the second upload of an MCP
         # front end) is extracted beside it and read as a folder.
-        if os.path.isfile(path) and path.lower().endswith(".zip"):
+        if os.path.isfile(path) and path.lower().endswith((".zip", ".7z")):
             from services import sleepstudy_input
             try:
-                logs[i] = sleepstudy_input.extract_zip(path)
+                logs[i] = sleepstudy_input.extract_archive(path)
             except sleepstudy_input.InputError as exc:
                 raise JobError(exc.code, exc.message, EXIT_INPUT)
     return {"case_id": str(job.get("case_id") or ""), "report": report,
@@ -1220,8 +1220,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sleepstudy-analyze",
         description="Sleep Study -> Wi-Fi / Bluetooth driver log analysis (JSON in, JSON out).")
     ap.add_argument("--input", help="job file (JSON); replaces --report/--logs/--session-id")
-    ap.add_argument("--report", help="Sleep Study report: .html, .xml (powercfg /sleepstudy /xml, MCS Analyzer), or a .zip / folder holding one")
-    ap.add_argument("--logs", help="capture folder or driver log (WiFiLog, WifiDriver*.etl, *.hci.txt)")
+    ap.add_argument("--report", help="Sleep Study report: .html, .xml (powercfg /sleepstudy /xml, MCS Analyzer), or a .zip, .7z or folder holding one")
+    ap.add_argument("--logs", help="capture folder, .zip/.7z archive, or driver log (WiFiLog, WifiDriver*.etl, *.hci.txt)")
     ap.add_argument("--out", help="output folder (result.json, report.md/.html, excerpts/); "
                                   "default %%USERPROFILE%%\\SleepStudyDriverAnalysis\\<date_time>_<id>")
     ap.add_argument("--session-id", action="append", help="session to analyse (repeatable)")

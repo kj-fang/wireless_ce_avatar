@@ -113,17 +113,21 @@ def classify_input(state: CaseState, llm) -> ClassificationResult:
     started_at = datetime.now(timezone.utc)
     start = time.monotonic()
     response = None
+    failure = ""
     try:
         response = llm.client.chat.completions.create(
             model=model, messages=[{"role": "user", "content": prompt}], temperature=0.1, max_tokens=300,
         )
         status = "SUCCEEDED"
-    except Exception:
+    except Exception as error:
         status = "FAILED"
+        # Say what the model service answered (error type and its short message) so a rejected model name,
+        # a bad token or a network problem can be told apart; never the prompt or any credential.
+        failure = f"{type(error).__name__}: {' '.join(str(error).split())[:200]}"
     usage = _classification_usage(state, model, started_at, max(0, int((time.monotonic() - start) * 1000)),
                                   status, getattr(response, "usage", None))
     if response is None:
-        return ClassificationResult(None, usage, "Classifier unavailable")
+        return ClassificationResult(None, usage, f"Classifier unavailable ({model or 'no model'}): {failure}")
     try:
         raw = response.choices[0].message.content
         if not isinstance(raw, str) or len(raw) > 16000:

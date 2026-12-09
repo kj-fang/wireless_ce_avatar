@@ -12,8 +12,9 @@ _SLEEPSTUDY_CMDS = ("sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-brid
 _TWO_TOKEN_FLAGS = {"-i": "interface", "--interface": "interface",
                     "-s": "service", "--service": "service"}
 # -s/--service values, compared case-insensitively (see data/CLI_arguments_changes.md).
-_CHATBOT_SERVICE_ALIASES = {"001", "chatbot"}
-_SLEEPSTUDY_SERVICE_ALIASES = {"002", "sleepstudy"}
+_WIFI_SERVICE_ALIASES = {"001", "wifi"}
+_BT_SERVICE_ALIASES = {"002", "bt"}
+_SLEEPSTUDY_SERVICE_ALIASES = {"003", "sleepstudy"}
 
 
 def _parse_leading_flags(argv):
@@ -47,14 +48,14 @@ def _parse_leading_flags(argv):
 #   IntelAvatar.exe sleepstudy-mcs-etw ...   MCS Analyzer live ETW capture (its etl-findings)
 #   IntelAvatar.exe sleepstudy-mcp           MCP server over stdio
 # `sleepstudy-bridge from-mcs | from-mcs-etw | mcp` is the older spelling of the last three.
-#   IntelAvatar.exe -i web -s 002 sleepstudy-analyze ... same, with the -i/-s prefix
+#   IntelAvatar.exe -i web -s 003 sleepstudy-analyze ... same, with the -i/-s prefix
 _SLEEPSTUDY_BRIDGE = {"sleepstudy-mcs": "from-mcs", "sleepstudy-mcs-etw": "from-mcs-etw", "sleepstudy-mcp": "mcp"}
 if __name__ == "__main__" and len(sys.argv) > 1:
     _flags, _rest = _parse_leading_flags(sys.argv)
-    # A bare -s 002/Sleepstudy with no subcommand can't tell us which of the
+    # A bare -s 003/Sleepstudy with no subcommand can't tell us which of the
     # three tools to run, so it falls through to the normal Avatar startup path below instead.
     if (len(_rest) > 1 and _rest[1] in _SLEEPSTUDY_CMDS
-            and _flags.get("service", "002").strip().lower() in _SLEEPSTUDY_SERVICE_ALIASES):
+            and _flags.get("service", "003").strip().lower() in _SLEEPSTUDY_SERVICE_ALIASES):
         _cmd = _rest[1]
 		_argv = _rest[2:]
 		if _cmd in _SLEEPSTUDY_BRIDGE:
@@ -338,8 +339,8 @@ if __name__ == "__main__":
     parser.add_argument('-i', '--interface', default='Web',
                         help="Launch interface (default: 'Web', opens the Chrome driver browser).")
     parser.add_argument('-s', '--service', default='001',
-                        help="Service to run (case-insensitive): '001'/'Chatbot' (default) or "
-                             "'002'/'Sleepstudy'. '002'/'Sleepstudy' is normally handled by the "
+                        help="Service to run (case-insensitive): '001'/'WiFi' (default), '002'/'BT', "
+                             "or '003'/'Sleepstudy'. '003'/'Sleepstudy' is normally handled by the "
                              "sleepstudy-* subcommands before this parser runs.")
     parser.add_argument('-p', '--port', type=int, default=None, help='Override the port for this run only (not persisted). Defaults to the machine-local persisted port (initially 48596).')
     parser.add_argument('--no-tray', action='store_true',
@@ -355,14 +356,17 @@ if __name__ == "__main__":
                              "'server' also runs the scheduled analysis rounds from the Beacon page. "
                              "Falls back to the INTELAVATAR_HANDSFREE_ROLE environment variable, then to the "
                              "role baked into a packaged build (handsfree_role.txt next to the bundled files).")
-    # For -s 001 (Chatbot). required=False: argparse can't make these conditionally
-    # required on --service, so any "-s 001 needs -f" validation belongs to the Chatbot code path.
+    # For -s 001 (WiFi) / -s 002 (BT). required=False: argparse can't make these
+    # conditionally required on --service, so any "-s 001 needs -f" validation
+    # belongs to the WiFi/BT chatbot code path.
     parser.add_argument('-f', '--file', type=str, default=None,
-                        help="Input file for -s 001 (Chatbot); file type not yet restricted.")
+                        help="Input file for -s 001/002 (WiFi/BT); file type not yet restricted.")
     parser.add_argument('-d', '--dest', type=str, default=None,
-                        help="Destination for -s 001 (Chatbot) results; defaults to the --file location if not given.")
+                        help="Destination for -s 001/002 (WiFi/BT) results; defaults to the --file location if not given.")
+    parser.add_argument('-q', '--question', type=str, default=None,
+                        help='Problem description for -s 001/002 (WiFi/BT), e.g. "BT YB during Sx cycles, ...".')
     parser.add_argument('-t', '--issue-time', type=str, default=None,
-                        help='Issue time for -s 001 (Chatbot), format "YYYY/MM/DD HH/MM/SS".')
+                        help='Issue time for -s 001/002 (WiFi/BT), format "YYYY/MM/DD HH/MM/SS".')
     parser.add_argument('input_paths', nargs='*', help='Optional local analysis file paths passed from Windows SendTo.')
     args = parser.parse_args()
 

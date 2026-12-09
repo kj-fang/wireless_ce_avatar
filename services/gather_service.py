@@ -2710,6 +2710,23 @@ def _max_iso(a: Optional[str], b: Optional[str]) -> Optional[str]:
     return a if a >= b else b
 
 
+def _invocation_spend(inv: dict) -> tuple[int, int, float, bool]:
+    """(llm_calls, tokens, usd, priced) for one ai_invocations[] entry. Never raises."""
+    usage = inv.get("usage") if isinstance(inv.get("usage"), dict) else {}
+    cost = inv.get("cost_usd") if isinstance(inv.get("cost_usd"), dict) else {}
+    try:
+        calls = max(0, int(usage.get("llm_calls") or 0))
+        tokens = max(0, int(usage.get("total_tokens") or 0))
+    except (TypeError, ValueError):
+        calls = tokens = 0
+    raw_cost = cost.get("total")
+    try:
+        usd = float(raw_cost) if raw_cost is not None else 0.0
+    except (TypeError, ValueError):
+        usd = 0.0
+    return calls, tokens, usd, raw_cost is not None
+
+
 def compute_aggregates() -> dict:
     """Scan all bronze records and return summary + per-dimension rollups."""
     def _zero_spend() -> dict:
@@ -2762,6 +2779,7 @@ def compute_aggregates() -> dict:
     all_cases: set[str] = set()
     grand_spend = _zero_spend()
     unpriced_sessions = 0
+    session_invocations: list[tuple[dict, str]] = []
 
     for rec in iter_records():
         u = (rec.get("user_name") or "anon").strip() or "anon"
@@ -2770,8 +2788,16 @@ def compute_aggregates() -> dict:
         subj = str(case.get("subject") or "").strip()
         itype = str(case.get("issue_type") or "").strip()
         date = (rec.get("date") or "") or (rec.get("created_at") or "")[:10]
-        # send_count is v2+; fall back to message_count (always 0 or 1) for v1.
-        sends = int(rec.get("send_count") or rec.get("message_count") or 0) or 1
+        # send_count is v2+ and is taken as written, zero included: a session
+        # that only booked AI calls (NW Sleep Study, no chat message) has none.
+        # v1 records have only message_count (always 0 or 1) and count as one.
+        if "send_count" in rec:
+            try:
+                sends = max(0, int(rec.get("send_count") or 0))
+            except (TypeError, ValueError):
+                sends = 0
+        else:
+            sends = int(rec.get("message_count") or 0) or 1
         created = rec.get("created_at") or ""
         updated = rec.get("updated_at") or created
         # v1-v3 records predate cost accounting; treat them as zero spend
@@ -2806,6 +2832,17 @@ def compute_aggregates() -> dict:
         # so it belongs in this count too.
         if rec_tokens and (rec_cost_raw is None or cost_rec.get("unpriced_model")):
             unpriced_sessions += 1
+        # AI calls booked on the session because no workflow was open. They are
+        # not in the session's turn totals, so they are added to its spend here
+        # and to the feature rollup below.
+        for inv in rec.get("ai_invocations") or []:
+            if not isinstance(inv, dict):
+                continue
+            calls, tokens, usd, _ = _invocation_spend(inv)
+            rec_tokens += tokens
+            rec_calls += calls
+            rec_cost = round(rec_cost + usd, 6)
+            session_invocations.append((inv, case_dom))
 
         def _add_spend(bucket: dict) -> None:
             s = bucket["spend"]
@@ -2897,41 +2934,33 @@ def compute_aggregates() -> dict:
             "download_failed_files": 0,
         }),
     }
+    def _add_invocation(inv: dict, case_dom: str) -> None:
+        calls, tokens, usd, priced = _invocation_spend(inv)
+        bucket = feature_spend[str(inv.get("feature_code") or "unknown")]
+        bucket["invocations"] += 1
+        bucket["llm_calls"] += calls
+        bucket["tokens"] += tokens
+        bucket["cost_usd"] = round(bucket["cost_usd"] + usd, 6)
+        if tokens and not priced:
+            bucket["unpriced_invocations"] += 1
+        agent_dom = str(inv.get("agent_domain") or inv.get("domain") or UNKNOWN_DOMAIN)
+        for dimension in ("by_domain", "by_agent_domain"):
+            db = bucket[dimension][agent_dom]
+            db["invocations"] += 1
+            db["tokens"] += tokens
+            db["cost_usd"] = round(db["cost_usd"] + usd, 6)
+        cdb = bucket["by_case_domain"][case_dom]
+        cdb["invocations"] += 1
+        cdb["tokens"] += tokens
+        cdb["cost_usd"] = round(cdb["cost_usd"] + usd, 6)
+
+    for inv, case_dom in session_invocations:
+        _add_invocation(inv, case_dom)
     for workflow in iter_workflows():
         case_dom = str(workflow.get("case_domain") or workflow.get("domain") or UNKNOWN_DOMAIN)
         for inv in workflow.get("ai_invocations") or []:
-            if not isinstance(inv, dict):
-                continue
-            feature = str(inv.get("feature_code") or "unknown")
-            usage = inv.get("usage") if isinstance(inv.get("usage"), dict) else {}
-            cost = inv.get("cost_usd") if isinstance(inv.get("cost_usd"), dict) else {}
-            try:
-                calls = max(0, int(usage.get("llm_calls") or 0))
-                tokens = max(0, int(usage.get("total_tokens") or 0))
-            except (TypeError, ValueError):
-                calls = tokens = 0
-            raw_cost = cost.get("total")
-            try:
-                usd = float(raw_cost) if raw_cost is not None else 0.0
-            except (TypeError, ValueError):
-                usd = 0.0
-            bucket = feature_spend[feature]
-            bucket["invocations"] += 1
-            bucket["llm_calls"] += calls
-            bucket["tokens"] += tokens
-            bucket["cost_usd"] = round(bucket["cost_usd"] + usd, 6)
-            if tokens and raw_cost is None:
-                bucket["unpriced_invocations"] += 1
-            agent_dom = str(inv.get("agent_domain") or inv.get("domain") or UNKNOWN_DOMAIN)
-            for dimension in ("by_domain", "by_agent_domain"):
-                db = bucket[dimension][agent_dom]
-                db["invocations"] += 1
-                db["tokens"] += tokens
-                db["cost_usd"] = round(db["cost_usd"] + usd, 6)
-            cdb = bucket["by_case_domain"][case_dom]
-            cdb["invocations"] += 1
-            cdb["tokens"] += tokens
-            cdb["cost_usd"] = round(cdb["cost_usd"] + usd, 6)
+            if isinstance(inv, dict):
+                _add_invocation(inv, case_dom)
 
         audit = workflow.get("attachment_audit")
         if not isinstance(audit, dict):

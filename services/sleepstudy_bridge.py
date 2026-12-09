@@ -16,7 +16,7 @@ reads its result.json -- so every caller gets the same analysis and output.
         run folder (*event-log-suspects*.json, or --suspects) gives the issue
         times: each event inside such a session is cut around, the rest of
         the session is not read; a session without one is read from its start.
-          IntelAvatar.exe sleepstudy-mcs <run folder | plan.json> [--suspects F] [--report <xml|html>] [--logs <dir> | --collect]
+          IntelAvatar.exe sleepstudy-mcs <run folder | plan.json> [--suspects F] [--report <xml|html|zip|7z>] [--logs <dir|zip|7z> | --collect]
      b. its etl-findings describe its live ETW capture: the standby Windows
         confirmed in it (Kernel-Power 506/507) becomes the window, and its
         measurements (Wi-Fi time out of D3, Netwaw ISR/DPC counts) become
@@ -421,8 +421,8 @@ TOOL = {
     "inputSchema": {
         "type": "object",
         "properties": {
-            "report": {"type": "string", "description": "Sleep Study report: .html, .xml, or a .zip / folder holding one. Optional with collect."},
-            "logs": {"type": "string", "description": "Capture folder with the driver log (WifiDriver*.etl, WRT WiFiLog, BT .hci.txt)."},
+            "report": {"type": "string", "description": "Sleep Study report: .html, .xml, or a .zip, .7z or folder holding one. Optional with collect."},
+            "logs": {"type": "string", "description": "Capture folder, .zip/.7z archive, or driver log (WifiDriver*.etl, WRT WiFiLog, BT .hci.txt)."},
             "session_id": {"type": "string", "description": "Analyse this session only."},
             "issue_time": {"type": "string", "description": "When the issue happened, ISO 8601 with offset (2026-11-25T16:00:00+08:00). Needs session_id."},
             "question": {"type": "string", "description": "What to find out about that session or window."},
@@ -555,13 +555,13 @@ def main(argv: list, flat: bool = False) -> int:
                    help="MCS Analyzer's run folder (outputs/<run_id>/), or its "
                         "<basename>-etw-investigation-plan-<date>.json (an etl-trace-request is read the same)")
     m.add_argument("--report", default="",
-                   help="the Sleep Study report MCS Analyzer read (.html or .xml); default: the one the plan "
+                   help="the Sleep Study report MCS Analyzer read (.html, .xml, .zip or .7z); default: the one the plan "
                         "names (source_sleepstudy), at that path or in the run folder")
     m.add_argument("--suspects", default="",
                    help="event-log suspects (JSON list of events with an ISO 8601 time, or lines starting "
                         "with one); each event inside a Wi-Fi/BT session becomes an issue time of it. "
                         "Default: *event-log-suspects*.json in the run folder")
-    m.add_argument("--logs", default="", help="driver log capture folder")
+    m.add_argument("--logs", default="", help="driver log capture folder or .zip/.7z archive")
     m.add_argument("--collect", action="store_true", help="collect the Intel Wi-Fi driver log from this machine")
     m.add_argument("--question", default="")
     m.add_argument("--dry-run", action="store_true")

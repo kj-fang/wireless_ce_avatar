@@ -121,6 +121,7 @@ def _d0_stays(transitions: dict, edges: dict, commands: dict) -> dict:
         return {}
     stays.sort()
     starts = [s[0] for s in stays]
+    seconds = [(s[1] - s[0]).total_seconds() for s in stays]
     during: list = [{} for _ in stays]         # per stay: command -> times, away from its Entry and Exit
     per_command = []
     for name, times in commands.items():
@@ -136,15 +137,15 @@ def _d0_stays(transitions: dict, edges: dict, commands: dict) -> dict:
                 during[i][name] = during[i].get(name, 0) + 1
         if seen:
             per_command.append({"command": name, "stays": len(seen),
-                                "stays_during": sum(name in during[i] for i in seen)})
-    seconds = [(s[1] - s[0]).total_seconds() for s in stays]
+                                "stays_during": sum(name in during[i] for i in seen),
+                                "stays_during_s": round(sum(seconds[i] for i in seen if name in during[i]), 1)})
     quiet = [s for s, found in zip(seconds, during) if not found]
     longest = sorted(range(len(stays)), key=lambda i: -seconds[i])[:LONGEST_STAYS]
     return {
         "count": len(stays), "cut": sum(not (s[2] and s[3]) for s in stays),
         "seconds": _spread(seconds), "total_s": round(sum(seconds), 1),
         "without_commands": len(quiet), "without_commands_s": round(sum(quiet), 1),
-        "commands": sorted(per_command, key=lambda c: -c["stays"])[:TOP_COMMANDS],
+        "commands": sorted(per_command, key=lambda c: (-c["stays_during_s"], -c["stays"])),
         "longest": [{"from": stays[i][0].strftime("%H:%M:%S"), "seconds": round(seconds[i], 1),
                      "cut": not (stays[i][2] and stays[i][3]),
                      "commands_during": dict(sorted(during[i].items(), key=lambda kv: -kv[1]))}
@@ -330,7 +331,11 @@ def _d0_stay_lines(stays: dict) -> list[str]:
         f"  - none in {quiet} of {n} stays ({quiet_s} s): the log does not show an OS command holding the "
         f"device in D0 there;",
         f"  - some in {n - quiet} of {n} stays ({round(total - quiet_s, 1)} s)."]
-    edge = [c for c in stays["commands"] if not c["stays_during"]]
+    held = [c for c in stays["commands"] if c["stays_during"]][:TOP_COMMANDS]
+    if held:
+        lines.append("  - By command (a stay counts for each command in it): " + "; ".join(
+            f"{c['command']} in {c['stays_during']} stays ({c['stays_during_s']} s)" for c in held) + ".")
+    edge = [c for c in stays["commands"] if not c["stays_during"]][:TOP_COMMANDS]
     if edge:
         lines.append("  - Only at the D0 Entry or D0 Exit, never during a stay: "
                      + ", ".join(f"{c['command']} (in {c['stays']} stays)" for c in edge) + ".")

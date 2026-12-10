@@ -55,6 +55,7 @@
     function onHistoryNewConversation() {
         nwLoadedPath = '';
         document.getElementById('sleepstudy-path-input').value = '';
+        setIncludeAc(false);
         const statusEl = document.getElementById('sleepstudy-status');
         statusEl.textContent = '';
         statusEl.style.display = 'none';
@@ -66,7 +67,7 @@
     function captureHistoryDraft() {
         const input = document.getElementById('sleepstudy-path-input');
         const path = input ? input.value.trim() : '';
-        return path ? { sleepstudyPath: path } : {};
+        return path ? { sleepstudyPath: path, includeAc: includeAc() } : {};
     }
 
     async function onHistoryDraftRestored(draft) {
@@ -75,6 +76,7 @@
         const input = document.getElementById('sleepstudy-path-input');
         if (!input) return;
         input.value = path;
+        setIncludeAc(draft.includeAc);
         // The draft may point at the same file as the conversation just left;
         // force a fresh plan because Resume draft has cleared the chat window.
         nwLoadedPath = '';
@@ -91,6 +93,27 @@
         } else if (data.log_path) {
             showStatus(statusEl, '⚠ Original report not found — viewing history only.', 'warn');
         }
+    }
+
+    // ── Sessions on AC (plugged in) ──────────────────────────────────
+    function includeAc() {
+        const box = document.getElementById('sleepstudy-include-ac');
+        return !!(box && box.checked);
+    }
+
+    function setIncludeAc(on) {
+        const box = document.getElementById('sleepstudy-include-ac');
+        if (box) box.checked = !!on;
+    }
+
+    // The report and driver log last listed, so listing them again does not
+    // ask for the driver log a second time.
+    let nwPlanned = null;
+
+    // The selection changes the time points and their numbers, so a report
+    // already loaded is listed again, as a new conversation.
+    function onIncludeAcChanged() {
+        if (nwLoadedPath) setSleepstudy(true, nwPlanned);
     }
 
     // ── Step 1: load the report and list its time points ─────────────
@@ -112,7 +135,9 @@
     // `force` (Enter, or a file picked) loads even the report already loaded,
     // for a clean run of it; the box's change event leaves a report already
     // loaded alone, since it also fires when the box loses focus after Enter.
-    async function setSleepstudy(force) {
+    // `again` ({report, driverLog}) is what was listed before, when only the
+    // selection changed.
+    async function setSleepstudy(force, again) {
         const path = document.getElementById('sleepstudy-path-input').value.trim();
         const statusEl = document.getElementById('sleepstudy-status');
         if (!path) { showStatus(statusEl, 'Please enter a sleepstudy file path.', 'err'); return; }
@@ -153,6 +178,10 @@
             clearSleepstudyView();
             if (typeof loadHistoryList === 'function') loadHistoryList();
             if (window.IpsPrompt) { await window.IpsPrompt.handleSetLog(data); }
+            if (again && again.report === report) {
+                await planSleepstudy(report, again.driverLog);
+                return;
+            }
             if (data.missing_driver_log) {
                 renderDriverLogPrompt(report, data.search_root || '');
                 return;
@@ -224,12 +253,14 @@
     }
 
     async function planSleepstudy(path, driverLog) {
+        nwPlanned = {report: path, driverLog: driverLog || ''};
         appendTyping();
         try {
             const res = await fetch(`${CHATBOT_API}/sleepstudy_plan`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(driverLog ? {log_path: path, driver_log: driverLog} : {log_path: path})
+                body: JSON.stringify({log_path: path, include_ac: includeAc(),
+                                      ...(driverLog ? {driver_log: driverLog} : {})})
             });
             const plan = await res.json();
             removeTyping();
@@ -395,13 +426,16 @@
         planPoints = {};
         const bar = `${c.drip_metric === 'sw' ? 'SW DRIPS' : 'SW or HW DRIPS'} < ${Math.round(c.drip_threshold_pct || 0)}%`;
         const lines = [];
+        if (saved) setIncludeAc(c.include_ac);
         if (sessions && sessions.bad_total) {
-            lines.push(`**${sessions.bad_total}** bad session(s) on battery &nbsp;·&nbsp; ${bar}`);
+            const onAc = sessions.on_ac || 0;
+            const where = c.include_ac ? `(${sessions.bad_total - onAc} on battery, ${onAc} on AC)` : 'on battery';
+            lines.push(`**${sessions.bad_total}** bad session(s) ${where} &nbsp;·&nbsp; ${bar}`);
             lines.push(`- **${sessions.wireless}** with a wireless RED top blocker\n` +
                        `- **${sessions.system}** without one (system)`);
         } else {
-            lines.push(`**${plan.qualifying_count}** of ${plan.total_sessions} sessions are battery drains ` +
-                       `with ${bar} and a wireless RED top blocker.`);
+            lines.push(`**${plan.qualifying_count}** of ${plan.total_sessions} sessions are ` +
+                       `${c.include_ac ? 'battery or AC sessions' : 'battery drains'} with ${bar} and a wireless RED top blocker.`);
         }
         // Every bad session is a platform problem: say so first, and do not
         // ask for driver logs nobody needs.
@@ -416,6 +450,10 @@
                           `not a wireless driver one.`);
         } else {
             lines.push('No wireless session to check against a driver log.');
+        }
+        if (sessions && sessions.ac_left_out) {
+            lines.push(`${sessions.ac_left_out} more low-DRIPS session(s) ran plugged in (AC). ` +
+                       `Tick "Include AC sessions" to list them too.`);
         }
         // The driver log search only matters when there is something to check.
         // Escaped: a warning names file patterns (WiFiLog--*.LOG, WifiDriver*.etl)
@@ -469,7 +507,7 @@
                 <td style="padding:4px 6px;vertical-align:top;">
                     <div class="ss-plan-session-title"><b>Session ${escapeHtml(String(p.session_id))}</b><span>${escapeHtml(p.device_label)}</span></div>
                     <div class="ss-plan-session-meta"><span>${when}</span>${p.utc_offset_label
-                        ? `<i class="ss-tz-tag" title="Times are the customer machine's local clock, as the Sleep Study report records them">${escapeHtml(p.utc_offset_label)} · customer</i>` : ''}<b>SW ${sw}</b></div>${verdict}${status}</td>
+                        ? `<i class="ss-tz-tag" title="Times are the customer machine's local clock, as the Sleep Study report records them">${escapeHtml(p.utc_offset_label)} · customer</i>` : ''}<b>SW ${sw}${p.on_ac ? ' · on AC' : ''}</b></div>${verdict}${status}</td>
                 <td style="padding:4px 6px;vertical-align:top;">${logCell}</td>
             </tr>`;
         }).join('');

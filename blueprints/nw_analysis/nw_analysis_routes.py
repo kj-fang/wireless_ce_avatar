@@ -309,6 +309,7 @@ def set_log():
         # The report, kept apart from current_log_path: a chat turn points
         # the log tools at the analysed driver-log excerpts for its duration.
         agent.nw_report_path = log_path
+        agent.nw_include_ac = False         # set by /sleepstudy_plan
         agent.reset_conversation()          # fresh conversation for a new file
         agent.prompt_overrides.clear()      # and its prompt edits start over
         ctx = _extract_issue_context()      # re-extract context in case session was updated after agent creation
@@ -613,7 +614,8 @@ def analyze_sleepstudy():
 def sleepstudy_plan():
     """
     Request JSON: { "log_path": "<.html | .xml | .zip | folder>",
-                    "driver_log": "<file or folder>" (optional) }
+                    "driver_log": "<file or folder>" (optional),
+                    "include_ac": <also take sessions on AC (plugged in)> (optional) }
     Driver logs are looked for in `driver_log` when given, else beside the
     report (in the zip / folder it came in). Errors as /set_log.
     """
@@ -631,7 +633,11 @@ def sleepstudy_plan():
     if blocked:
         return jsonify(blocked), 428
     try:
-        plan = sleepstudy_pipeline.plan(sleep_path, search_root=driver_log or found["search_root"])
+        include_ac = data.get("include_ac") is True
+        plan = sleepstudy_pipeline.plan(sleep_path, search_root=driver_log or found["search_root"],
+                                        include_ac=include_ac)
+        # For questions asked before the plan is run; a run keeps it in its criteria.
+        _get_or_create_agent().nw_include_ac = include_ac
         missing = not driver_log and found["missing_driver_log"]
         return jsonify({"success": True, **plan, "report_path": sleep_path,
                         "missing_driver_log": missing})
@@ -692,7 +698,7 @@ def sleepstudy_run_start():
         return jsonify({"success": False, "error": "log_path is required"}), 400
 
     keep = ("index", "session_id", "device", "device_label", "window_start",
-            "window_end", "sw_drip_pct", "html_verdict", "short_device_wakes")
+            "window_end", "sw_drip_pct", "html_verdict", "short_device_wakes", "on_ac")
     points = [{k: p.get(k) for k in keep} for p in plan.get("points") or [] if isinstance(p, dict)]
     selected = [int(i) for i in data.get("selected") or [] if str(i).lstrip("-").isdigit()]
     conversation_id = _ensure_nw_conversation_id()
@@ -759,11 +765,13 @@ def sleepstudy_summary():
     llm_model, llm_call = _one_shot_llm(spend, max_tokens=2500)
     started = datetime.now()
     try:
-        points = sleepstudy_pipeline.time_points(sleep_path)
+        include_ac = _run_include_ac(conversation_id)
+        points = sleepstudy_pipeline.time_points(sleep_path, include_ac=include_ac)
         markdown = sleepstudy_pipeline.summarize_run(
             sleep_path, points, findings, llm_call,
             system_prompt=conversation_speclet(_get_or_create_agent(), "sleepstudy_summary"),
-            sessions=sleepstudy_pipeline.system_sessions(sleep_path), reports=reports)
+            sessions=sleepstudy_pipeline.system_sessions(sleep_path, include_ac=include_ac),
+            reports=reports)
     except Exception as exc:
         traceback.print_exc()
         return jsonify({"success": False, "error": f"{type(exc).__name__}: {exc}"}), 500
@@ -801,14 +809,27 @@ def sleepstudy_summary():
 # page can resume from that point. Everything that is not HTTP lives in
 # services/sleepstudy_pipeline.py, so an MCP server can drive the same steps.
 # ------------------------------------------------------------------
-def _pinned_point_template(conversation_id: str) -> str:
-    """The question this conversation's run started with (sleepstudy_run_start)."""
+def _saved_plan(conversation_id: str) -> dict:
+    """The plan this conversation's run started with (sleepstudy_run_start), or {}."""
     conv = history_service.get_conversation(conversation_id, domain=HISTORY_DOMAIN) or {}
     for turn in reversed(conv.get("turns") or []):
         result = turn.get("result") or {}
         if isinstance(result, dict) and result.get("type") == "sleepstudy_plan":
-            return str((result.get("data") or {}).get("point_template") or "")
-    return ""
+            return result.get("data") or {}
+    return {}
+
+
+def _pinned_point_template(conversation_id: str) -> str:
+    """The question this conversation's run started with."""
+    return str(_saved_plan(conversation_id).get("point_template") or "")
+
+
+def _run_include_ac(conversation_id: str, default: bool = False) -> bool:
+    """Whether this conversation's plan took sessions on AC too. Its time
+    points are numbered over that selection, so every later step (a point, the
+    summary, a question) reads it from the saved plan, not from the page."""
+    plan = _saved_plan(conversation_id)
+    return bool((plan.get("criteria") or {}).get("include_ac")) if plan else default
 
 
 def analyze_sleepstudy_point():
@@ -863,6 +884,7 @@ def analyze_sleepstudy_point():
     # The question for each point, as this conversation's prompt editor left
     # it: an edit here, else a kept copy, else the built-in text. Read before
     # the stream opens; the speclet cache was primed at boot.
+    include_ac = _run_include_ac(conversation_id)
     point_template = _pinned_point_template(conversation_id) \
         or conversation_speclet(_get_or_create_agent(), "sleepstudy_point")
     # The point agent reads this conversation's Wi-Fi skills (NW loads the
@@ -894,7 +916,7 @@ def analyze_sleepstudy_point():
             for event in sleepstudy_pipeline.run_point(
                     sleep_path, index, driver_log, out_dir=out_dir, on_agent=remember_agent,
                     point_template=point_template, agent_factory=point_agent_factory,
-                    log_clock=log_clock):
+                    log_clock=log_clock, include_ac=include_ac):
                 kind = event["type"]
                 if kind == "start":
                     point_meta = event["data"]
@@ -1228,6 +1250,7 @@ def chat():
             findings = {int(p["index"]): str(p.get("agent_summary") or "")
                         for p in analysed if p.get("agent_summary")}
             workflow_id = session.get("gather_workflow_id", "")
+            include_ac = _run_include_ac(conversation_id, bool(getattr(agent, "nw_include_ac", False)))
 
             def report_stream():
                 notice = ("📄 Answering from the Sleep Study report: no driver log has been analysed "
@@ -1242,7 +1265,8 @@ def chat():
                 try:
                     if llm_call is None:
                         raise RuntimeError("No LLM client is configured.")
-                    context = sleepstudy_pipeline.report_context(report_path, findings)
+                    context = sleepstudy_pipeline.report_context(
+                        report_path, findings, include_ac=include_ac)
                     answer = llm_call(
                         sleepstudy_pipeline.REPORT_CHAT_PROMPT,
                         f"Sleep Study evidence:\n{context}\n\n{_earlier_exchanges(agent)}"

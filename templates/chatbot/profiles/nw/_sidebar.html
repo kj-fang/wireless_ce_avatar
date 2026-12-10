@@ -17,6 +17,12 @@
                onchange="setSleepstudy()">
         <button class="btn-browse" onclick="browseSleepstudy()" title="Browse for file">📁</button>
     </div>
+    <!-- Read with the report; changing it lists the loaded report again. -->
+    <label style="display:flex;align-items:center;gap:6px;margin:8px 0 0;font-size:0.78rem;cursor:pointer;"
+           title="Also list sessions that ran plugged in (AC mode) with low DRIPS. Off: battery sessions only.">
+        <input id="sleepstudy-include-ac" type="checkbox" onchange="onIncludeAcChanged()">
+        Include AC sessions (plugged in)
+    </label>
     <div id="sleepstudy-status" class="log-status"></div>
 </div>
 

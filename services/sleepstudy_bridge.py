@@ -54,13 +54,13 @@ DRIVER_FAMILIES = {"wi-fi": "wifi", "wifi": "wifi", "wlan": "wifi", "bluetooth":
 # ── What every way in shares ──────────────────────────────────────────────────
 
 def make_job(report: str = "", logs: str = "", sessions: Optional[list] = None, case_id: str = "",
-             collect: bool = False, dry_run: bool = False) -> dict:
+             collect: bool = False, dry_run: bool = False, include_ac: bool = False) -> dict:
     # Paths are made absolute here, against the caller's folder: from a
     # checkout the child process runs in the repository folder instead.
     return {"schema_version": "1.1", "case_id": case_id,
             "report": os.path.abspath(report) if report else "",
             "driver_logs": [os.path.abspath(logs)] if logs else [], "sessions": sessions or [],
-            "options": {"collect": collect, "dry_run": dry_run}}
+            "options": {"collect": collect, "dry_run": dry_run, "include_ac": include_ac}}
 
 
 def session_request(session_id="", issue_time="", question="", *, window_start="", window_end="",
@@ -245,7 +245,7 @@ def suspects_by_session(events: list, payload: dict) -> dict:
 
 def job_from_mcs_request(request: dict, report: str, logs: str = "", collect: bool = False,
                          question: str = "", dry_run: bool = False,
-                         suspects: Optional[dict] = None) -> dict:
+                         suspects: Optional[dict] = None, include_ac: bool = False) -> dict:
     """The sessions MCS Analyzer wants traced (its investigation plan or its
     etl-trace-request: the same target_scenarios) whose blocker is a Wi-Fi or
     Bluetooth device, as a job; the others (audio, storage...) are not ours.
@@ -278,7 +278,7 @@ def job_from_mcs_request(request: dict, report: str, logs: str = "", collect: bo
                 sessions += session_request(sid, e["time"].isoformat(), question, device=device,
                                             device_id=device_id, evidence=evidence + [e["text"]])
     return make_job(report=report, logs=logs, sessions=sessions, collect=collect, dry_run=dry_run,
-                    case_id="mcs-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+                    include_ac=include_ac, case_id="mcs-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
 
 
 # ── 1b. MCS Analyzer's etl-findings (its live ETW capture) ────────────────────
@@ -376,7 +376,7 @@ async def execute(task, progress) -> dict:
     task.payload: source_path (the Sleep Study report, optional with collect),
     result_dir, fields {session_id, time (ISO 8601 with offset), question,
     window_start, window_end, device, device_id, evidence, include_unflagged (or force), logs,
-    collect, dry_run}. `progress(pct, message)` may be sync or async.
+    collect, dry_run, include_ac}. `progress(pct, message)` may be sync or async.
     Returns JSON; files are listed as {"file_id", "name", "size", "path"}
     inside result_dir, the shape the service lists.
     """
@@ -389,7 +389,8 @@ async def execute(task, progress) -> dict:
                                             device=fields.get("device") or "", device_id=fields.get("device_id") or "",
                                             evidence=fields.get("evidence"), force=bool(fields.get("include_unflagged") or fields.get("force"))),
                    case_id=str(getattr(task, "task_id", "") or ""),
-                   collect=bool(fields.get("collect")), dry_run=bool(fields.get("dry_run")))
+                   collect=bool(fields.get("collect")), dry_run=bool(fields.get("dry_run")),
+                   include_ac=bool(fields.get("include_ac")))
     loop = asyncio.get_running_loop()
     steps = [0]
 
@@ -415,7 +416,7 @@ TOOL = {
     "description": (
         "Find why Intel Wi-Fi or Bluetooth kept a Windows laptop out of Modern Standby (low DRIPS), "
         "from a Sleep Study report and the Intel driver log. Picks the battery sessions with low DRIPS "
-        "and a RED Wi-Fi/BT blocker (or the session_id given), cuts the driver log to each session's "
+        "and a RED Wi-Fi/BT blocker (or the session_id given; include_ac adds plugged-in sessions), cuts the driver log to each session's "
         "window on the customer clock, and returns a root cause per session. Takes a few minutes. "
         "collect=true takes the driver log (and the report) from this machine; Windows asks for admin once."),
     "inputSchema": {
@@ -435,6 +436,7 @@ TOOL = {
             "include_unflagged": {"type": "boolean", "description": "Analyse session_id even if Sleep Study did not flag it as a bad wireless session (the result says \"not flagged\" instead of agreeing or disagreeing with Sleep Study)."},
             "force": {"type": "boolean", "description": "Older name of include_unflagged."},
             "collect": {"type": "boolean", "description": "Collect the Intel Wi-Fi driver log from this machine."},
+            "include_ac": {"type": "boolean", "description": "Also take sessions that ran plugged in (AC mode), not only battery ones."},
             "dry_run": {"type": "boolean", "description": "Check log coverage and cut the excerpts only, without the LLM."},
         },
     },
@@ -448,7 +450,8 @@ def call_tool(args: dict, notify: Optional[Callable[[str], None]] = None) -> dic
                                             window_end=args.get("window_end") or "",
                                             device=args.get("device") or "", device_id=args.get("device_id") or "",
                                             evidence=args.get("evidence"), force=bool(args.get("include_unflagged") or args.get("force"))),
-                   collect=bool(args.get("collect")), dry_run=bool(args.get("dry_run")), case_id="mcp")
+                   collect=bool(args.get("collect")), dry_run=bool(args.get("dry_run")),
+                   include_ac=bool(args.get("include_ac")), case_id="mcp")
     result = run_analysis(job, on_line=notify)
     return {"content": [{"type": "text", "text": summary_text(result)}],
             "structuredContent": result, "isError": result.get("status") != "ok"}
@@ -563,6 +566,9 @@ def main(argv: list, flat: bool = False) -> int:
                         "Default: *event-log-suspects*.json in the run folder")
     m.add_argument("--logs", default="", help="driver log capture folder")
     m.add_argument("--collect", action="store_true", help="collect the Intel Wi-Fi driver log from this machine")
+    m.add_argument("--ac", "-ac", "--include-ac", dest="include_ac", action="store_true",
+                   help="treat the plan's plugged-in (AC) sessions like the battery ones, as Sleep Study "
+                        "sessions to confirm or refute")
     m.add_argument("--question", default="")
     m.add_argument("--dry-run", action="store_true")
     m.add_argument("--out")
@@ -614,7 +620,8 @@ def main(argv: list, flat: bool = False) -> int:
         elif suspects_file:
             print(f"Event-log suspects {suspects_file} not used: no Sleep Study report to place them "
                   "in sessions (pass --report).", file=sys.stderr)
-        job = job_from_mcs_request(request, report, a.logs, a.collect, a.question, a.dry_run, suspects)
+        job = job_from_mcs_request(request, report, a.logs, a.collect, a.question, a.dry_run, suspects,
+                                   include_ac=a.include_ac)
         nothing = "No Wi-Fi or Bluetooth session in the plan: nothing for the driver-log analysis."
     if not job["sessions"]:
         print(nothing)

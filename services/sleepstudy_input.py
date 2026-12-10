@@ -82,6 +82,15 @@ def report_kind(path: str) -> str:
     return "html" if is_legacy_report(path) else ""
 
 
+def _long_path(path: str) -> str:
+    """`path` in the form Windows accepts beyond 260 characters (WRT captures
+    nest long names)."""
+    path = os.path.abspath(path)
+    if os.name != "nt" or path.startswith("\\\\?\\"):
+        return path
+    return "\\\\?\\UNC" + path[1:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
 def extract_zip(path: str) -> str:
     """Extract `path` beside it into <name>_extracted and return that folder.
     An extraction of the same zip (same size and time) is reused. Entries
@@ -116,7 +125,7 @@ def extract_zip(path: str) -> str:
                                      f"{os.path.basename(path)}: entry {info.filename!r} points outside "
                                      "the extraction folder; not extracted")
             os.makedirs(dest, exist_ok=True)
-            zf.extractall(dest)
+            zf.extractall(_long_path(dest))
     except zipfile.BadZipFile as exc:
         raise InputError("E_ZIP_UNREADABLE", f"{os.path.basename(path)} is not a readable zip: {exc}")
     with open(mark, "w", encoding="utf-8") as fh:
@@ -206,7 +215,7 @@ def extract_7z(path: str) -> str:
     try:
         run_tar("-xf", path, "-C", stage, timeout=600)
         actual_bytes = actual_files = 0
-        for root, dirs, files in os.walk(stage, followlinks=False):
+        for root, dirs, files in os.walk(_long_path(stage), followlinks=False):
             for name in dirs + files:
                 entry = os.path.join(root, name)
                 if os.path.islink(entry):
@@ -220,7 +229,7 @@ def extract_7z(path: str) -> str:
             fh.write(stamp)
         for attempt in range(6):
             try:
-                os.replace(stage, dest)
+                os.replace(_long_path(stage), _long_path(dest))
                 break
             except OSError as exc:
                 if extracted():          # another run finished first: use its copy
@@ -232,18 +241,32 @@ def extract_7z(path: str) -> str:
                 time.sleep(0.2 * 2 ** attempt)
     finally:
         if os.path.exists(stage):
-            shutil.rmtree(stage, ignore_errors=True)
+            shutil.rmtree(_long_path(stage), ignore_errors=True)
     return dest
 
 
 def extract_archive(path: str) -> str:
     """Extract a supported report or driver-log archive."""
     if path.lower().endswith(".zip"):
-        return extract_zip(path)
-    if path.lower().endswith(".7z"):
-        return extract_7z(path)
-    raise InputError("E_ARCHIVE_UNSUPPORTED", f"Unsupported archive: {os.path.basename(path)}. "
-                     "Provide a .zip or .7z file, or extract it first.")
+        folder = extract_zip(path)
+    elif path.lower().endswith(".7z"):
+        folder = extract_7z(path)
+    else:
+        raise InputError("E_ARCHIVE_UNSUPPORTED", f"Unsupported archive: {os.path.basename(path)}. "
+                         "Provide a .zip or .7z file, or extract it first.")
+    # Past Windows' path limit a file extracts but cannot be opened by its
+    # normal path: say so, rather than report that it is missing.
+    root = _long_path(folder)
+    for current, _dirs, files in os.walk(root):
+        for name in files:
+            low = name.lower()
+            if not (low.endswith(_REPORT_SUFFIXES)
+                    or any(fnmatch.fnmatch(low, pattern) for pattern in DRIVER_LOG_PATTERNS)):
+                continue
+            if not os.path.exists(os.path.join(folder, os.path.relpath(os.path.join(current, name), root))):
+                raise InputError("E_PATH_TOO_LONG", f"{os.path.basename(path)}: the extracted path of {name} is "
+                                 "too long for Windows. Move the archive to a shorter folder, e.g. C:\\temp.")
+    return folder
 
 
 def find_reports(folder: str) -> list[str]:

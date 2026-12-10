@@ -1517,19 +1517,22 @@ def history_load():
     conversation_id = (data.get("conversation_id") or "").strip()
     if not conversation_id:
         return jsonify({"success": False, "error": "conversation_id is required"}), 400
+    load = _begin_load()
     conv = history_service.get_conversation(
         conversation_id, domain=HISTORY_DOMAIN, with_steps=True)
     if conv is None:
         return jsonify({"success": False, "error": "Conversation not found"}), 404
 
     try:
-        _begin_load()
+        agent = _get_or_create_agent()
+        if agent.nw_load is not load:
+            return jsonify({"success": False, "code": "E_LOAD_SUPERSEDED",
+                            "error": "Another report or conversation was opened meanwhile."}), 409
         session["nw_conversation_id"] = conversation_id
         turns = conv.get("turns") or []
         sleep_path = (conv.get("log_path") or "").strip()
         log_exists = bool(sleep_path) and os.path.exists(sleep_path)
 
-        agent = _get_or_create_agent()
         agent.reset_conversation()
         agent.prompt_overrides.clear()
         # This conversation's, not the report's that was open before it.

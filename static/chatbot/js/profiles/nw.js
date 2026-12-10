@@ -86,6 +86,20 @@
         await setSleepstudy();
     }
 
+    // Opening a conversation replaces a report still loading, and a report
+    // loaded after it replaces the conversation: the latest one shows.
+    function onHistoryLoadStarted() {
+        if (nwLoading) {
+            // Should the conversation fail to open, the report can be loaded again.
+            nwLoadedPath = '';
+            document.getElementById('sleepstudy-status').style.display = 'none';
+            removeTyping();
+        }
+        dropPlan();
+        const seq = nwLoadSeq;
+        return () => seq === nwLoadSeq;
+    }
+
     function onHistoryConversationLoaded(data) {
         firstRoundSent = true;
         nwLoadedPath = data.log_path || '';
@@ -115,6 +129,7 @@
     // an earlier response that arrives late is dropped. The checkbox is off
     // limits until the load ends, so it always says what the card shows.
     let nwLoadSeq = 0;
+    let nwLoading = false;
 
     function lockIncludeAc(on) {
         const box = document.getElementById('sleepstudy-include-ac');
@@ -123,12 +138,15 @@
 
     function beginLoad() {
         lockIncludeAc(true);
+        nwLoading = true;
         nwLoadSeq += 1;
         return nwLoadSeq;
     }
 
     function endLoad(seq) {
-        if (seq === nwLoadSeq) lockIncludeAc(false);
+        if (seq !== nwLoadSeq) return;
+        nwLoading = false;
+        lockIncludeAc(false);
     }
 
     // The report and driver log last listed, so listing them again does not
@@ -140,6 +158,7 @@
     // Another conversation takes the page: no load in progress may draw on it.
     function dropPlan() {
         nwLoadSeq += 1;
+        nwLoading = false;
         lockIncludeAc(false);
         nwPlanned = null;
         nwPicks.clear();

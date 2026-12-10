@@ -17,6 +17,18 @@ _BT_SERVICE_ALIASES = {"002", "bt"}
 _SLEEPSTUDY_SERVICE_ALIASES = {"003", "sleepstudy"}
 
 
+def _normalize_service(value):
+    """Map a raw -s/--service value to 'wifi', 'bt', 'sleepstudy', or None."""
+    value = (value or "").strip().lower()
+    if value in _WIFI_SERVICE_ALIASES:
+        return "wifi"
+    if value in _BT_SERVICE_ALIASES:
+        return "bt"
+    if value in _SLEEPSTUDY_SERVICE_ALIASES:
+        return "sleepstudy"
+    return None
+
+
 def _parse_leading_flags(argv):
     """Pull -i/-s (and their values) out of argv wherever they appear.
 
@@ -202,11 +214,17 @@ def _reuse_existing_avatar(instance_url, server_pid, startup_path):
     if not _navigate_existing_browser(instance_url, startup_path):
         webbrowser.open(f"{instance_url}{startup_path}")
 
-def _build_startup_path(input_paths, sendto_token=None, default='/'):
+def _build_startup_path(input_paths, sendto_token=None, default='/',
+                         cli_service=None, cli_question=None, cli_issue_time=None, cli_dest=None):
     """Route any SendTo path straight to open_local_analysis and let that route
     do ALL validation (existence, directory-vs-file, allowed extension) so
     every rejection reason is surfaced to the user as a flash-modal on the
     page, instead of being silently swallowed here as a console-only print().
+
+    cli_service/cli_question/cli_issue_time/cli_dest: the -s 001/002 (WiFi/BT)
+    CLI flow's -q/-t/-d values (see services/cli_auto_analysis.py). None for
+    a plain SendTo call, which leaves open_local_analysis's existing
+    extension-based behavior unchanged.
     """
     candidate_paths = [p for p in input_paths if p]
     if not candidate_paths:
@@ -224,7 +242,17 @@ def _build_startup_path(input_paths, sendto_token=None, default='/'):
     # [DO NOT remove] - Only log the first few chars as a sanity check
     print(f"🔑 [_build_startup_path] using token: {'CLI arg=' + sendto_token[:8] + '...' if sendto_token else 'app_config=' + app_config.sendto_token[:8] + '...'}")
 
-    return f'/log_parser/open_local_analysis?token={token}&path={quoted_path}'
+    path = f'/log_parser/open_local_analysis?token={token}&path={quoted_path}'
+    if cli_service:
+        path += f'&cli_service={quote(cli_service, safe="")}'
+        if cli_question:
+            path += f'&cli_question={quote(cli_question, safe="")}'
+        if cli_issue_time:
+            path += f'&cli_issue_time={quote(cli_issue_time, safe="")}'
+        if cli_dest:
+            path += f'&cli_dest={quote(cli_dest, safe="")}'
+    return path
+
 
 
 def _navigate_existing_browser(instance_url, startup_path):
@@ -380,8 +408,14 @@ if __name__ == "__main__":
     # -f/--file (the -s 001/Chatbot CLI form) takes priority over input_paths
     # (the bare path Windows SendTo always appends; see ADR-0001 follow-up discussion).
     candidate_paths = ([args.file] if args.file else []) + args.input_paths
+    # Only -f runs (not plain SendTo) ever carry -s/-q/-t/-d through to open_local_analysis.
+    _cli_service = _normalize_service(args.service) if args.file else None
+    if _cli_service not in ('wifi', 'bt'):
+        _cli_service = None
     startup_path = _build_startup_path(candidate_paths, sendto_token=args.sendto_token,
-                                       default=home_path)
+                                       default=home_path,
+                                       cli_service=_cli_service, cli_question=args.question,
+                                       cli_issue_time=args.issue_time, cli_dest=args.dest)
     from configs.global_configs import app_config
     app_config.silent_mode = args.silent_mode
     app_config.handsfree_role = handsfree_role     # before create_app(): the Handsfree blueprint reads it
@@ -516,7 +550,9 @@ if __name__ == "__main__":
     # Rebuild startup_path using THIS instance's token (app_config.sendto_token).
     # The CLI --sendto-token arg may be from a stale shortcut (previous run),
     # which would cause token validation to fail in open_local_analysis.
-    startup_path = _build_startup_path(candidate_paths, default=home_path)
+    startup_path = _build_startup_path(candidate_paths, default=home_path,
+                                       cli_service=_cli_service, cli_question=args.question,
+                                       cli_issue_time=args.issue_time, cli_dest=args.dest)
     # =========================================================================
     
     app_config.driver_manager.run_driver(socketio, app, port=port, startup_path=startup_path)

@@ -111,6 +111,10 @@ from utils import check_ips_utils
 #   v6 - Split the overloaded legacy `domain` into case_domain (wifi/bt) and
 #        agent_domain (wifi/nw/bt), added packaged app_version, durable turn
 #        lifecycle status, and minimal feedback_submission linkage events.
+#        A chatbot session file may also carry ai_invocations[]: an AI call
+#        made with no case workflow open (NW opened straight from the home
+#        page) has no workflow file to land in, so it lands on its
+#        conversation instead of being dropped.
 #
 # The developer/ split (`execution_mode`, below) deliberately does NOT bump
 # this: it adds one optional field, and one directory level for developer runs
@@ -1427,31 +1431,10 @@ def _do_record_feature_usage(
         path = _workflow_path(workflow_id, user)
         with _lock_for(path):
             record = _load_or_new_workflow(path, workflow_id, user, issue, domain)
-            normalised = _normalise_usage(usage)
-            settled = cost_for(model, normalised)
-            invocations = record.get("ai_invocations") if isinstance(record.get("ai_invocations"), list) else []
-            invocations.append({
-                "invocation_id": str(uuid.uuid4()),
-                "ts": _now_iso(),
-                "app_version": APP_VERSION,
-                "feature_code": str(feature_code or "unknown")[:80],
-                "trigger": str(trigger or "")[:80],
-                # `domain` is retained as the pre-v6 agent-domain alias.
-                "domain": str(domain or record.get("domain") or UNKNOWN_DOMAIN),
-                "agent_domain": _agent_domain(domain),
-                "case_domain": str(record.get("case_domain") or _case_domain(issue, _case_domain_hint(domain))),
-                "conversation_id": _safe_id(conversation_id) if conversation_id else "",
-                "turn_id": _safe_id(turn_id) if turn_id else "",
-                "model": str(model or ""),
-                "usage": normalised,
-                "cost_usd": settled if settled is not None else {
-                    **_empty_cost(), "unpriced_model": model or "(unset)"
-                },
-                "status": str(status or "success")[:40],
-                "latency_ms": max(0, int(latency_ms)) if latency_ms is not None else None,
-                "error_code": str(error_code or "")[:120],
-            })
-            record["ai_invocations"] = invocations[-_MAX_INVOCATIONS:]
+            _append_invocation(
+                record, feature_code, model, usage, issue, domain,
+                conversation_id, turn_id, trigger, status, latency_ms, error_code,
+            )
             if conversation_id:
                 ids = record.get("conversation_ids") if isinstance(record.get("conversation_ids"), list) else []
                 safe_conversation_id = _safe_id(conversation_id)
@@ -1465,6 +1448,94 @@ def _do_record_feature_usage(
     _maybe_rebuild_aggregates_async()
 
 
+def _append_invocation(
+    record: dict,
+    feature_code: str,
+    model: str,
+    usage: dict,
+    issue: Optional[dict],
+    domain: str,
+    conversation_id: str,
+    turn_id: str,
+    trigger: str,
+    status: str,
+    latency_ms: Optional[int],
+    error_code: str,
+) -> None:
+    """Append one FACT_AI_INVOCATION-shaped entry to a workflow or session record."""
+    normalised = _normalise_usage(usage)
+    settled = cost_for(model, normalised)
+    invocations = record.get("ai_invocations") if isinstance(record.get("ai_invocations"), list) else []
+    invocations.append({
+        "invocation_id": str(uuid.uuid4()),
+        "ts": _now_iso(),
+        "app_version": APP_VERSION,
+        "feature_code": str(feature_code or "unknown")[:80],
+        "trigger": str(trigger or "")[:80],
+        # `domain` is retained as the pre-v6 agent-domain alias.
+        "domain": str(domain or record.get("domain") or UNKNOWN_DOMAIN),
+        "agent_domain": _agent_domain(domain),
+        "case_domain": str(record.get("case_domain") or _case_domain(issue, _case_domain_hint(domain))),
+        "conversation_id": _safe_id(conversation_id) if conversation_id else "",
+        "turn_id": _safe_id(turn_id) if turn_id else "",
+        "model": str(model or ""),
+        "usage": normalised,
+        "cost_usd": settled if settled is not None else {
+            **_empty_cost(), "unpriced_model": model or "(unset)"
+        },
+        "status": str(status or "success")[:40],
+        "latency_ms": max(0, int(latency_ms)) if latency_ms is not None else None,
+        "error_code": str(error_code or "")[:120],
+    })
+    record["ai_invocations"] = invocations[-_MAX_INVOCATIONS:]
+
+
+def _do_record_conversation_feature_usage(
+    conversation_id: str,
+    feature_code: str,
+    model: str,
+    usage: dict,
+    issue: Optional[dict],
+    domain: str,
+    turn_id: str,
+    trigger: str,
+    status: str,
+    latency_ms: Optional[int],
+    error_code: str,
+) -> None:
+    """Worker-side: book an AI call on its conversation when no workflow is open."""
+    user = _current_user()
+    try:
+        path = _conversation_path(conversation_id, user)
+        with _lock_for(path):
+            record = None
+            if path.exists():
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    record = None
+            if not isinstance(record, dict):
+                record = _new_record(
+                    conversation_id, "", "", user, issue,
+                    "", "", None, domain,
+                )
+            _append_invocation(
+                record, feature_code, model, usage, issue, domain,
+                conversation_id, turn_id, trigger, status, latency_ms, error_code,
+            )
+            record["app_version"] = APP_VERSION
+            record["execution_mode"] = _execution_mode()
+            record["schema_version"] = GATHER_SCHEMA_VERSION
+            record["updated_at"] = _now_iso()
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
+    except Exception as e:
+        print(f"[gather] feature usage failed (conv={conversation_id}, feature={feature_code}): {e}")
+        return
+    _maybe_rebuild_aggregates_async()
+
+
 @_carries_case_ref
 def record_feature_usage(
     *, workflow_id: str, feature_code: str, model: str = "",
@@ -1473,17 +1544,27 @@ def record_feature_usage(
     trigger: str = "", status: str = "success",
     latency_ms: Optional[int] = None, error_code: str = "",
 ) -> None:
-    """Append one warehouse-ready FACT_AI_INVOCATION-shaped event."""
-    if not workflow_id or not feature_code or not _collection_enabled():
+    """Append one warehouse-ready FACT_AI_INVOCATION-shaped event.
+
+    It lands on the case workflow when one is open, otherwise on the
+    conversation. Requiring a workflow used to drop every AI call made without
+    one -- all of NW's Sleep Study spend when NW was opened from the home page.
+    """
+    if not feature_code or not _collection_enabled():
+        return
+    if workflow_id:
+        target = _do_record_feature_usage
+        args = (workflow_id, feature_code, str(model or ""), dict(usage or {}),
+                issue, domain, conversation_id, turn_id, trigger, status,
+                latency_ms, error_code)
+    elif conversation_id:
+        target = _do_record_conversation_feature_usage
+        args = (conversation_id, feature_code, str(model or ""), dict(usage or {}),
+                issue, domain, turn_id, trigger, status, latency_ms, error_code)
+    else:
         return
     try:
-        threading.Thread(
-            target=_do_record_feature_usage,
-            args=(workflow_id, feature_code, str(model or ""), dict(usage or {}),
-                  issue, domain, conversation_id, turn_id, trigger, status,
-                  latency_ms, error_code),
-            daemon=True,
-        ).start()
+        threading.Thread(target=target, args=args, daemon=True).start()
     except Exception as e:
         print(f"[gather] feature usage dispatch failed: {e}")
 
@@ -2629,6 +2710,23 @@ def _max_iso(a: Optional[str], b: Optional[str]) -> Optional[str]:
     return a if a >= b else b
 
 
+def _invocation_spend(inv: dict) -> tuple[int, int, float, bool]:
+    """(llm_calls, tokens, usd, priced) for one ai_invocations[] entry. Never raises."""
+    usage = inv.get("usage") if isinstance(inv.get("usage"), dict) else {}
+    cost = inv.get("cost_usd") if isinstance(inv.get("cost_usd"), dict) else {}
+    try:
+        calls = max(0, int(usage.get("llm_calls") or 0))
+        tokens = max(0, int(usage.get("total_tokens") or 0))
+    except (TypeError, ValueError):
+        calls = tokens = 0
+    raw_cost = cost.get("total")
+    try:
+        usd = float(raw_cost) if raw_cost is not None else 0.0
+    except (TypeError, ValueError):
+        usd = 0.0
+    return calls, tokens, usd, raw_cost is not None
+
+
 def compute_aggregates() -> dict:
     """Scan all bronze records and return summary + per-dimension rollups."""
     def _zero_spend() -> dict:
@@ -2681,6 +2779,7 @@ def compute_aggregates() -> dict:
     all_cases: set[str] = set()
     grand_spend = _zero_spend()
     unpriced_sessions = 0
+    session_invocations: list[tuple[dict, str]] = []
 
     for rec in iter_records():
         u = (rec.get("user_name") or "anon").strip() or "anon"
@@ -2689,8 +2788,16 @@ def compute_aggregates() -> dict:
         subj = str(case.get("subject") or "").strip()
         itype = str(case.get("issue_type") or "").strip()
         date = (rec.get("date") or "") or (rec.get("created_at") or "")[:10]
-        # send_count is v2+; fall back to message_count (always 0 or 1) for v1.
-        sends = int(rec.get("send_count") or rec.get("message_count") or 0) or 1
+        # send_count is v2+ and is taken as written, zero included: a session
+        # that only booked AI calls (NW Sleep Study, no chat message) has none.
+        # v1 records have only message_count (always 0 or 1) and count as one.
+        if "send_count" in rec:
+            try:
+                sends = max(0, int(rec.get("send_count") or 0))
+            except (TypeError, ValueError):
+                sends = 0
+        else:
+            sends = int(rec.get("message_count") or 0) or 1
         created = rec.get("created_at") or ""
         updated = rec.get("updated_at") or created
         # v1-v3 records predate cost accounting; treat them as zero spend
@@ -2723,7 +2830,21 @@ def compute_aggregates() -> dict:
         # A conversation that priced some turns and not others carries a
         # numeric total *and* the marker: that total is a floor, not the bill,
         # so it belongs in this count too.
-        if rec_tokens and (rec_cost_raw is None or cost_rec.get("unpriced_model")):
+        unpriced = bool(rec_tokens and (rec_cost_raw is None or cost_rec.get("unpriced_model")))
+        # AI calls booked on the session because no workflow was open. They are
+        # not in the session's turn totals, so they are added to its spend here
+        # and to the feature rollup below. One that spent tokens without a price
+        # makes the session's total a floor too.
+        for inv in rec.get("ai_invocations") or []:
+            if not isinstance(inv, dict):
+                continue
+            calls, tokens, usd, priced = _invocation_spend(inv)
+            rec_tokens += tokens
+            rec_calls += calls
+            rec_cost = round(rec_cost + usd, 6)
+            unpriced = unpriced or bool(tokens and not priced)
+            session_invocations.append((inv, case_dom))
+        if unpriced:
             unpriced_sessions += 1
 
         def _add_spend(bucket: dict) -> None:
@@ -2816,41 +2937,33 @@ def compute_aggregates() -> dict:
             "download_failed_files": 0,
         }),
     }
+    def _add_invocation(inv: dict, case_dom: str) -> None:
+        calls, tokens, usd, priced = _invocation_spend(inv)
+        bucket = feature_spend[str(inv.get("feature_code") or "unknown")]
+        bucket["invocations"] += 1
+        bucket["llm_calls"] += calls
+        bucket["tokens"] += tokens
+        bucket["cost_usd"] = round(bucket["cost_usd"] + usd, 6)
+        if tokens and not priced:
+            bucket["unpriced_invocations"] += 1
+        agent_dom = str(inv.get("agent_domain") or inv.get("domain") or UNKNOWN_DOMAIN)
+        for dimension in ("by_domain", "by_agent_domain"):
+            db = bucket[dimension][agent_dom]
+            db["invocations"] += 1
+            db["tokens"] += tokens
+            db["cost_usd"] = round(db["cost_usd"] + usd, 6)
+        cdb = bucket["by_case_domain"][case_dom]
+        cdb["invocations"] += 1
+        cdb["tokens"] += tokens
+        cdb["cost_usd"] = round(cdb["cost_usd"] + usd, 6)
+
+    for inv, case_dom in session_invocations:
+        _add_invocation(inv, case_dom)
     for workflow in iter_workflows():
         case_dom = str(workflow.get("case_domain") or workflow.get("domain") or UNKNOWN_DOMAIN)
         for inv in workflow.get("ai_invocations") or []:
-            if not isinstance(inv, dict):
-                continue
-            feature = str(inv.get("feature_code") or "unknown")
-            usage = inv.get("usage") if isinstance(inv.get("usage"), dict) else {}
-            cost = inv.get("cost_usd") if isinstance(inv.get("cost_usd"), dict) else {}
-            try:
-                calls = max(0, int(usage.get("llm_calls") or 0))
-                tokens = max(0, int(usage.get("total_tokens") or 0))
-            except (TypeError, ValueError):
-                calls = tokens = 0
-            raw_cost = cost.get("total")
-            try:
-                usd = float(raw_cost) if raw_cost is not None else 0.0
-            except (TypeError, ValueError):
-                usd = 0.0
-            bucket = feature_spend[feature]
-            bucket["invocations"] += 1
-            bucket["llm_calls"] += calls
-            bucket["tokens"] += tokens
-            bucket["cost_usd"] = round(bucket["cost_usd"] + usd, 6)
-            if tokens and raw_cost is None:
-                bucket["unpriced_invocations"] += 1
-            agent_dom = str(inv.get("agent_domain") or inv.get("domain") or UNKNOWN_DOMAIN)
-            for dimension in ("by_domain", "by_agent_domain"):
-                db = bucket[dimension][agent_dom]
-                db["invocations"] += 1
-                db["tokens"] += tokens
-                db["cost_usd"] = round(db["cost_usd"] + usd, 6)
-            cdb = bucket["by_case_domain"][case_dom]
-            cdb["invocations"] += 1
-            cdb["tokens"] += tokens
-            cdb["cost_usd"] = round(cdb["cost_usd"] + usd, 6)
+            if isinstance(inv, dict):
+                _add_invocation(inv, case_dom)
 
         audit = workflow.get("attachment_audit")
         if not isinstance(audit, dict):

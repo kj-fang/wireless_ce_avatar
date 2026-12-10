@@ -811,7 +811,11 @@ def sleepstudy_summary():
 # ------------------------------------------------------------------
 def _saved_plan(conversation_id: str) -> dict:
     """The plan this conversation's run started with (sleepstudy_run_start), or {}."""
-    conv = history_service.get_conversation(conversation_id, domain=HISTORY_DOMAIN) or {}
+    return _plan_of(history_service.get_conversation(conversation_id, domain=HISTORY_DOMAIN) or {})
+
+
+def _plan_of(conv: dict) -> dict:
+    """The plan in a saved conversation, or {}."""
     for turn in reversed(conv.get("turns") or []):
         result = turn.get("result") or {}
         if isinstance(result, dict) and result.get("type") == "sleepstudy_plan":
@@ -828,8 +832,17 @@ def _run_include_ac(conversation_id: str, default: bool = False) -> bool:
     """Whether this conversation's plan took sessions on AC too. Its time
     points are numbered over that selection, so every later step (a point, the
     summary, a question) reads it from the saved plan, not from the page."""
-    plan = _saved_plan(conversation_id)
-    return bool((plan.get("criteria") or {}).get("include_ac")) if plan else default
+    conv = history_service.get_conversation(conversation_id, domain=HISTORY_DOMAIN) or {}
+    return _include_ac_of(conv, default)
+
+
+def _include_ac_of(conv: dict, default: bool = False) -> bool:
+    """The same from a saved conversation: its plan's, else (questions asked
+    before any run) the one its question turns recorded."""
+    plan = _plan_of(conv)
+    if plan:
+        return bool((plan.get("criteria") or {}).get("include_ac"))
+    return bool(conv.get("include_ac", default))
 
 
 def analyze_sleepstudy_point():
@@ -1280,7 +1293,8 @@ def chat():
                         conversation_id=conversation_id, session_id=history_session_id,
                         turn_id=turn_id, user_message=user_message, agent_result=result,
                         issue=_issue_ctx_for_snapshot, log_path=history_log_path,
-                        domain=HISTORY_DOMAIN, steps=[step])
+                        domain=HISTORY_DOMAIN, steps=[step],
+                        extra={"include_ac": include_ac})
                     yield (f"data: {json.dumps({'type': 'done', 'result': {**result, 'conversation_id': conversation_id}}, ensure_ascii=False)}\n\n")
                 except Exception as exc:
                     status = "failed"
@@ -1496,6 +1510,9 @@ def history_load():
         agent = _get_or_create_agent()
         agent.reset_conversation()
         agent.prompt_overrides.clear()
+        # This conversation's, not the report's that was open before it.
+        include_ac = _include_ac_of(conv)
+        agent.nw_include_ac = include_ac
         skills = []
         if log_exists:
             agent.current_log_path = sleep_path
@@ -1526,6 +1543,7 @@ def history_load():
             "log_path": sleep_path,
             "log_exists": log_exists,
             "driver_logs": conv.get("driver_logs") or {},
+            "include_ac": include_ac,
             "skills": skills,
         })
     except Exception as e:

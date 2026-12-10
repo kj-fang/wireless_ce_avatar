@@ -89,6 +89,7 @@
         nwLoadedPath = data.log_path || '';
         dropPlan();
         document.getElementById('sleepstudy-path-input').value = data.log_path || '';
+        setIncludeAc(data.include_ac);
         const statusEl = document.getElementById('sleepstudy-status');
         if (data.log_exists) {
             showStatus(statusEl, '✔ Resumed — report re-loaded.', 'ok', 3000);

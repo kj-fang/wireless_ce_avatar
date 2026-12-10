@@ -16,13 +16,15 @@
 
     // ── Browse for a file into an input; true when one was picked ────
     async function browseInto(inputId) {
+        const input = document.getElementById(inputId);
         const btn = document.querySelector(`#${inputId} + .btn-browse`);
         if (btn) { btn.textContent = '⏳'; btn.disabled = true; }
         try {
             const res = await fetch(`${CHATBOT_API}/browse`);
             const data = await res.json();
-            if (data.path) {
-                document.getElementById(inputId).value = data.path;
+            // Dropped when a re-plan replaced the row: the id is reused by another session.
+            if (data.path && input.isConnected) {
+                input.value = data.path;
                 return true;
             }
         } catch (e) {

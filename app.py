@@ -412,10 +412,12 @@ if __name__ == "__main__":
     _cli_service = _normalize_service(args.service) if args.file else None
     if _cli_service not in ('wifi', 'bt'):
         _cli_service = None
+    # CLI arguments: -d defaults to -f's own folder when not given.
+    _cli_dest = args.dest or (os.path.dirname(args.file) if args.file else None)
     startup_path = _build_startup_path(candidate_paths, sendto_token=args.sendto_token,
                                        default=home_path,
                                        cli_service=_cli_service, cli_question=args.question,
-                                       cli_issue_time=args.issue_time, cli_dest=args.dest)
+                                       cli_issue_time=args.issue_time, cli_dest=_cli_dest)
     from configs.global_configs import app_config
     app_config.silent_mode = args.silent_mode
     app_config.handsfree_role = handsfree_role     # before create_app(): the Handsfree blueprint reads it
@@ -552,7 +554,7 @@ if __name__ == "__main__":
     # which would cause token validation to fail in open_local_analysis.
     startup_path = _build_startup_path(candidate_paths, default=home_path,
                                        cli_service=_cli_service, cli_question=args.question,
-                                       cli_issue_time=args.issue_time, cli_dest=args.dest)
+                                       cli_issue_time=args.issue_time, cli_dest=_cli_dest)
     # =========================================================================
     
     app_config.driver_manager.run_driver(socketio, app, port=port, startup_path=startup_path)

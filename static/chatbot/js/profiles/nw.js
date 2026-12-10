@@ -54,6 +54,7 @@
 
     function onHistoryNewConversation() {
         nwLoadedPath = '';
+        dropPlan();
         document.getElementById('sleepstudy-path-input').value = '';
         setIncludeAc(false);
         const statusEl = document.getElementById('sleepstudy-status');
@@ -86,6 +87,7 @@
     function onHistoryConversationLoaded(data) {
         firstRoundSent = true;
         nwLoadedPath = data.log_path || '';
+        dropPlan();
         document.getElementById('sleepstudy-path-input').value = data.log_path || '';
         const statusEl = document.getElementById('sleepstudy-status');
         if (data.log_exists) {
@@ -106,14 +108,63 @@
         if (box) box.checked = !!on;
     }
 
+    // A load is /set_log, then /sleepstudy_plan. Only the latest one may draw:
+    // an earlier response that arrives late is dropped. The checkbox is off
+    // limits until the load ends, so it always says what the card shows.
+    let nwLoadSeq = 0;
+
+    function lockIncludeAc(on) {
+        const box = document.getElementById('sleepstudy-include-ac');
+        if (box) box.disabled = on;
+    }
+
+    function beginLoad() {
+        lockIncludeAc(true);
+        nwLoadSeq += 1;
+        return nwLoadSeq;
+    }
+
+    function endLoad(seq) {
+        if (seq === nwLoadSeq) lockIncludeAc(false);
+    }
+
     // The report and driver log last listed, so listing them again does not
-    // ask for the driver log a second time.
+    // ask for the driver log a second time; and what the person changed on
+    // the card, by session and device (the point numbers change with the list).
     let nwPlanned = null;
+    const nwPicks = new Map();
+
+    // Another conversation takes the page: no load in progress may draw on it.
+    function dropPlan() {
+        nwLoadSeq += 1;
+        lockIncludeAc(false);
+        nwPlanned = null;
+        nwPicks.clear();
+    }
+
+    const pickKey = p => `${p.session_id}|${p.device}`;
+
+    // Keep the driver logs and ticks that differ from what the plan suggested.
+    // Sessions not on this card keep theirs, for when they are listed again.
+    function keepPicks() {
+        document.querySelectorAll('.ss-plan:not(.locked) .ss-drv-input').forEach(inp => {
+            const p = planPoints[inp.dataset.index];
+            if (!p) return;
+            const tick = document.querySelector(`.ss-check[data-index="${inp.dataset.index}"]`);
+            const pick = {};
+            if (inp.value.trim() !== (p.driver_log_path || '')) pick.driverLog = inp.value.trim();
+            if (tick && tick.checked !== (p.analyse_default !== false)) pick.ticked = tick.checked;
+            if (Object.keys(pick).length) nwPicks.set(pickKey(p), pick);
+            else nwPicks.delete(pickKey(p));
+        });
+    }
 
     // The selection changes the time points and their numbers, so a report
     // already loaded is listed again, as a new conversation.
     function onIncludeAcChanged() {
-        if (nwLoadedPath) setSleepstudy(true, nwPlanned);
+        if (!nwLoadedPath) return;
+        keepPicks();
+        setSleepstudy(true, nwPlanned || {});
     }
 
     // ── Step 1: load the report and list its time points ─────────────
@@ -136,13 +187,16 @@
     // for a clean run of it; the box's change event leaves a report already
     // loaded alone, since it also fires when the box loses focus after Enter.
     // `again` ({report, driverLog}) is what was listed before, when only the
-    // selection changed.
+    // selection changed; without it the card's changes are forgotten.
     async function setSleepstudy(force, again) {
         const path = document.getElementById('sleepstudy-path-input').value.trim();
         const statusEl = document.getElementById('sleepstudy-status');
         if (!path) { showStatus(statusEl, 'Please enter a sleepstudy file path.', 'err'); return; }
         if (!force && path === nwLoadedPath) return;
         nwLoadedPath = path;
+        if (!again) nwPicks.clear();
+        const seq = beginLoad();
+        removeTyping();                  // of a load this one replaces
 
         statusEl.className = 'log-status'; statusEl.textContent = 'Loading…'; statusEl.style.display = 'block';
 
@@ -155,6 +209,7 @@
                 body: JSON.stringify({log_path: path})
             });
             const data = await res.json();
+            if (seq !== nwLoadSeq) return;
             if (!data.success) {
                 nwLoadedPath = '';
                 if (data.code === 'E_MULTIPLE_SLEEPSTUDY_REPORTS') {
@@ -178,6 +233,7 @@
             clearSleepstudyView();
             if (typeof loadHistoryList === 'function') loadHistoryList();
             if (window.IpsPrompt) { await window.IpsPrompt.handleSetLog(data); }
+            if (seq !== nwLoadSeq) return;
             if (again && again.report === report) {
                 await planSleepstudy(report, again.driverLog);
                 return;
@@ -188,8 +244,11 @@
             }
             await planSleepstudy(report);
         } catch (e) {
+            if (seq !== nwLoadSeq) return;
             nwLoadedPath = '';
             showStatus(statusEl, '✘ Network error: ' + e.message, 'err');
+        } finally {
+            endLoad(seq);
         }
     }
 
@@ -254,6 +313,7 @@
 
     async function planSleepstudy(path, driverLog) {
         nwPlanned = {report: path, driverLog: driverLog || ''};
+        const seq = beginLoad();
         appendTyping();
         try {
             const res = await fetch(`${CHATBOT_API}/sleepstudy_plan`, {
@@ -263,6 +323,7 @@
                                       ...(driverLog ? {driver_log: driverLog} : {})})
             });
             const plan = await res.json();
+            if (seq !== nwLoadSeq) return;
             removeTyping();
             if (!plan.success) {
                 appendAssistantText('❌ ' + (plan.error || `Server error ${res.status}`));
@@ -270,8 +331,11 @@
             }
             renderPlanCard(path, plan);
         } catch (e) {
+            if (seq !== nwLoadSeq) return;
             removeTyping();
             appendAssistantText('❌ Network error: ' + e.message);
+        } finally {
+            endLoad(seq);
         }
     }
 
@@ -391,9 +455,11 @@
                                       session_start: p.start, session_end: p.end,
                                       utc_offset_minutes: p.utc_offset_minutes})
             });
-            renderPlanLogInfo(index, await res.json());
+            const check = await res.json();
+            // The card may have been listed again meanwhile: another session's row.
+            if (planPoints[index] === p) renderPlanLogInfo(index, check);
         } catch (e) {
-            renderPlanLogInfo(index, {error: 'Network error: ' + e.message});
+            if (planPoints[index] === p) renderPlanLogInfo(index, {error: 'Network error: ' + e.message});
         }
     }
 
@@ -461,9 +527,10 @@
         const mdEscape = s => String(s).replace(/([\\`*_[\]])/g, '\\$1');
         if (points.length) (plan.warnings || []).forEach(w => lines.push(`> ⚠️ ${mdEscape(w)}`));
 
+        const pickOf = p => (!locked && nwPicks.get(pickKey(p))) || {};
         const isSelected = (p) => locked
             ? (saved.selected ? saved.selected.includes(p.index) : true)
-            : p.analyse_default !== false;
+            : (pickOf(p).ticked ?? p.analyse_default !== false);
 
         const rows = points.map(p => {
             const id = `ss-drv-${p.index}`;
@@ -485,7 +552,8 @@
             const verdict = p.html_verdict
                 ? `<div class="ss-plan-verdict"><span>Sleep Study</span><b>${escapeHtml(p.html_verdict)}</b></div>`
                 : '';
-            const logPath = locked ? (saved.driverLogs[p.index] || '') : (p.driver_log_path || '');
+            const logPath = locked ? (saved.driverLogs[p.index] || '')
+                : (pickOf(p).driverLog ?? (p.driver_log_path || ''));
             planPoints[p.index] = p;
             const logCell = `
                 <label class="ss-driver-check">
@@ -528,7 +596,7 @@
         row.innerHTML = `
             <div class="avatar-icon">🛌</div>
             <div class="msg-body">
-                <div class="msg-bubble ss-plan">
+                <div class="msg-bubble ss-plan${locked ? ' locked' : ''}">
                     <div class="ss-plan-intro">${marked.parse(lines.join('\n\n'))}</div>
                     ${points.length ? `
                     <table class="ss-plan-table" style="width:100%;table-layout:fixed;border-collapse:collapse;font-size:0.8rem;">
@@ -585,6 +653,7 @@
             labelRun();
         }));
         points.forEach(p => {
+            if (pickOf(p).driverLog != null) { checkPlanLog(p.index); return; }
             renderPlanLogInfo(p.index, p.driver_log_path
                 ? {coverage: p.coverage, files: p.driver_log_files || [],
                    etl_candidates: p.etl_candidates || [],

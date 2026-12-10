@@ -1512,6 +1512,16 @@ class AgentRoutes:
                 pass
             collected_steps: list = []
 
+            # -s 001/002 CLI flow only (services/cli_auto_analysis.py): popped
+            # HERE, synchronously, not inside run_chat_with_tools — that runs
+            # on a background thread via copy_current_request_context, and
+            # Flask-Session's save_session is unreliable from a background
+            # thread (same class of problem _run_sendto_in_background works
+            # around in log_parser_routes.py). A pop done there risks never
+            # reaching the real session store, so a manual follow-up turn
+            # could see cli_dest still set and export a second time.
+            cli_dest = session.pop("cli_dest", None)
+
             # Register a background job that OWNS this analysis, then detach the
             # agent from the session slot. The run keeps going — and stays
             # uncorrupted — even if the user switches to another conversation
@@ -1552,6 +1562,16 @@ class AgentRoutes:
                         temperature=temperature,
                         step_callback=step_cb,
                     )
+                    # -s 001/002 CLI flow only (services/cli_auto_analysis.py):
+                    # cli_dest was already popped from session synchronously,
+                    # above, before this thread started -- this closure
+                    # variable is the one-shot flag, not another session read.
+                    if cli_dest:
+                        try:
+                            from services.cli_auto_analysis import export_result
+                            export_result(cli_dest, result)
+                        except Exception as exc:
+                            print(f"⚠️ [cli] failed to export result to {cli_dest}: {exc}")
                     # Cost accounting: token counts only exist once the LLM has
                     # finished, so this is a second Gather write on top of the
                     # record_send() that opened this turn.

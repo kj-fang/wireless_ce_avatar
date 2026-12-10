@@ -1673,7 +1673,9 @@ def _run_sendto_in_background(socketio, client_sid, source_path: str):
                 cli_service, source_path,
                 question=session.pop('cli_question', None) or None,
                 issue_time=session.pop('cli_issue_time', None) or None,
-                dest=session.pop('cli_dest', None) or None,
+                # NOT popped here: the /chat route (chatbot_routes.py) consumes
+                # and pops this itself once the one automatic turn completes.
+                dest=session.get('cli_dest', None) or None,
             )
             session.pop('cli_service', None)
         else:

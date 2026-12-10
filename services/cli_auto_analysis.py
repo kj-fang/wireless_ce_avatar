@@ -13,6 +13,8 @@ Handsfree's own code.
 """
 from __future__ import annotations
 
+import datetime
+import json
 import os
 from typing import Optional
 from urllib.parse import urlencode
@@ -122,3 +124,21 @@ def run_cli_analysis(service: str, file_path: str, *,
     if question:
         params['question'] = question
     return url_for(endpoint) + '?' + urlencode(params)
+
+
+def export_result(dest: str, result: dict) -> None:
+    """Write a /chat turn's result dict to `dest` as .md (markdown_summary)
+    and .json (the full dict) -- the -d side of the -s 001/002 CLI flow.
+
+    Best-effort: creates `dest` if missing. Raises on failure; the caller
+    (chatbot_routes.py's run_chat_with_tools) is expected to log and swallow
+    so an export glitch never breaks the chat turn that already succeeded.
+    """
+    os.makedirs(dest, exist_ok=True)
+    stem = 'analysis_result_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    markdown_summary = result.get('markdown_summary') or result.get('root_cause_summary') or ''
+    with open(os.path.join(dest, stem + '.md'), 'w', encoding='utf-8') as f:
+        f.write(markdown_summary)
+    with open(os.path.join(dest, stem + '.json'), 'w', encoding='utf-8') as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+

@@ -2194,6 +2194,55 @@ def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per
     return collected, points, _system_sessions(payload, drip_threshold, include_ac)
 
 
+# Windows background work that can lead a system session (top blocker names).
+_OS_ACTIVITY = re.compile(r"^(BI|WU|BITS|WER)\b|Update Orchestrator|Windows Update|Universal Telemetry"
+                          r"|Windows Error Reporting", re.IGNORECASE)
+DUT_SETUP_URL = ("https://learn.microsoft.com/windows-hardware/test/assessments/"
+                 "device-under-test-setup-for-battery-life")
+
+
+def os_activity_advice(sessions: Optional[dict]) -> Optional[dict]:
+    """What to do about system sessions led by Windows background work (BI,
+    Windows Update, telemetry...), or None when there are none: let that work
+    finish, then test again. Fixed text, no LLM."""
+    groups = [g for g in (sessions or {}).get("groups") or [] if _OS_ACTIVITY.search(g["blocker"])]
+    if not groups:
+        return None
+    ids = [sid for g in groups for sid in g["sessions"]]
+    names = ", ".join(g["blocker"] for g in groups)
+    return {
+        "topic": "os_background_activity",
+        "blockers": [g["blocker"] for g in groups],
+        "sessions": ids,
+        "summary": (f"Windows background activity ({names}) is the top blocker of {len(ids)} session(s). "
+                    "It is common on AC with internet access. Let the pending work finish, then test again."),
+        "actions": [
+            "Run the idle tasks now, in Command Prompt as administrator: "
+            "start /wait rundll32.exe advapi32.dll,ProcessIdleTasks",
+            "Or run Microsoft's one-step script (maintenance + Windows updates + apps), in PowerShell as "
+            "administrator. It can restart the PC without asking.",
+            "Check that maintenance has finished (Control Panel > Security and Maintenance > Maintenance), "
+            "then repeat the standby test.",
+        ],
+        "note": ("Updates can change the OS build, drivers and apps, so the system may no longer match its "
+                 "original BKC image. Record the versions before and after."),
+        "reference": DUT_SETUP_URL,
+    }
+
+
+def os_activity_html(advice: dict) -> str:
+    esc = lambda value: html_escape(str(value), quote=True)
+    command = "start /wait rundll32.exe advapi32.dll,ProcessIdleTasks"
+    actions = [esc(a).replace(command, f"<code>{command}</code>").replace(
+        "one-step script", f'<a href="{esc(advice["reference"])}" target="_blank" rel="noopener">one-step script</a>')
+        for a in advice["actions"]]
+    # Not indented: Markdown would show an indented block as code.
+    return "\n".join(['<div class="ss-os-advice"><b>Suggested next steps</b>',
+                      f'<p>{esc(advice["summary"])}</p>',
+                      "<ol>" + "".join(f"<li>{a}</li>" for a in actions) + "</ol>",
+                      f'<p><b>Note:</b> {esc(advice["note"])}</p>', "</div>"])
+
+
 def session_utc_offset(raw: Optional[dict], report_offset=None) -> Optional[int]:
     """
     A session's local time minus UTC, in minutes. The report stamps every
@@ -3686,6 +3735,9 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         out += [f'    <div class="ss-system-row"><b>{esc(g["blocker"])}</b>'
                 f'<span>{len(g["sessions"])} session(s)</span>'
                 f'<span>lowest SW DRIPS {esc(_pct(g["worst_sw"]))}</span></div>' for g in sessions["groups"]]
+        advice = os_activity_advice(sessions)
+        if advice:
+            out.append(os_activity_html(advice))
         out.append('  </section>')
     out.append('</section>')
     return "\n".join(out)

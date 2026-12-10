@@ -860,6 +860,7 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
             # In result.json's warnings; report.html shows it on the System card.
             machine_warnings = [check["message"]]
             log(f"⚠ {check['message']}")
+    advice = sp.os_activity_advice(system)
     reach, reach_md = log_reach(job, payload)
     for line in reach_md.splitlines():
         if line.startswith("- "):
@@ -893,6 +894,8 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                          "system_blockers": [{"blocker": g["blocker"], "sessions": g["sessions"],
                                               "lowest_sw_drips_pct": g["worst_sw"]}
                                              for g in system["groups"]]},
+        # Next steps for system sessions led by Windows background work, or null.
+        "platform_advice": advice,
         "driver_log_reach": reach,
         "sessions": sessions,
         "warnings": job_warnings + machine_warnings + (final or {}).get("warnings", []),
@@ -905,6 +908,9 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         "_markdown": ((f"{system_card}\n\n" if system_card else "")
                       + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
                       + (f"## Overall summary (all sessions)\n\n{overall}\n\n---\n\n" if overall else "")
+                      # The overall summary carries it already.
+                      + (f"## Platform (system) sessions\n\n{sp.os_activity_html(advice)}\n\n"
+                         if advice and not overall else "")
                       + reach_md + (final or {}).get("markdown", "")),
     }
     result["highlights"], result["key_facts"] = brief(result)
@@ -1023,6 +1029,9 @@ def brief(result: dict) -> tuple[list, dict]:
             lines.append(f"{sp.DEVICE_LABELS.get(device, device)} driver log reaches back to "
                          f"{'' if r.get('exact') else 'at least '}{r.get('from')}: {len(older)} older bad "
                          "session(s) cannot be analysed from it.")
+    advice = result.get("platform_advice")
+    if advice:
+        lines.append(f"Platform: {advice['summary']} Steps: platform_advice in result.json.")
     left_out = facts["bad_sessions"]["ac_left_out"]
     if left_out:
         lines.append(f"{left_out} low-DRIPS session(s) on AC (plugged in) were left out; add --ac "

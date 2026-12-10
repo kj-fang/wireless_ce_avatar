@@ -284,9 +284,11 @@ class CaseService:
         case_fields = CaseService._get_case_info_from_snowflake(case_context.case_nbr, key.snowflake_passwd)
 
         if case_fields is not None:
+            print(f"  [Snowflake] Found case info for case {case_context.case_nbr}")
             case_context = CaseService._process_snowflake_data(case_context, case_fields, key)
         else:
-            case_context.id, case_context.ips_pdf_path, sim_err = CaseService._download_pdf_by_simulation(
+            print(f"  [Snowflake] No case info found for case {case_context.case_nbr}")
+            case_context.id, case_context.ips_pdf_path, sim_err = CaseService._download_pdf_by_case_number(        
                 case_context.case_nbr,
                 case_context.case_download_dir,
             )
@@ -501,6 +503,8 @@ class CaseService:
                 pass
         print("  [VF Session] Session invalidated, will re-authenticate on next request")
 
+    # Download PDF by simulating browser actions using Selenium 
+    # Replace by _download_pdf_by_case_number
     @staticmethod
     def _download_pdf_by_simulation(case_nbr, download_path):
         driver_manager = app_config.driver_manager
@@ -513,7 +517,7 @@ class CaseService:
                 EC.element_to_be_clickable((By.XPATH, "//button[@aria-label='Search']"))
             )
             search_button.click()
-
+            # Cannot find placeholder 2026/12/09
             search_box = WebDriverWait(driver, 20).until(
                 EC.element_to_be_clickable((By.XPATH, "//input[@placeholder='Search...']"))
             )
@@ -633,6 +637,54 @@ class CaseService:
             timeout=15,
             proxies=vf_session.proxies,
         )
+
+    @staticmethod
+    def _find_case_id_via_api(case_nbr):
+        """Salesforce Case Id for a case number, or None when no such case exists."""
+        if not str(case_nbr).isdigit():
+            return None
+        vf_session = CaseService._get_vf_session()
+        auth_headers = CaseService._build_salesforce_api_headers(vf_session)
+        api_ver = CaseService._get_salesforce_api_version(vf_session, auth_headers)
+        resp = CaseService._query_salesforce_case_id(case_nbr, vf_session, api_ver, auth_headers)
+
+        if resp.status_code == 401:
+            print("  [SF API] Session invalid for REST API, re-authenticating...")
+            CaseService._invalidate_vf_session()
+            vf_session = CaseService._get_vf_session()
+            auth_headers = CaseService._build_salesforce_api_headers(vf_session)
+            api_ver = CaseService._get_salesforce_api_version(vf_session, auth_headers)
+            resp = CaseService._query_salesforce_case_id(case_nbr, vf_session, api_ver, auth_headers)
+
+        resp.raise_for_status()
+        records = resp.json().get("records", [])
+        return records[0]["Id"] if records else None
+
+    @staticmethod
+    def _query_salesforce_case_id(case_nbr, vf_session: _requests.Session, api_ver: str, auth_headers: dict):
+        return _requests.get(
+            f"{CaseService._SF_API_BASE_URL}/services/data/v{api_ver}/query",
+            headers=auth_headers,
+            params={"q": f"SELECT Id FROM Case WHERE CaseNumber='{case_nbr}'"},
+            timeout=15,
+
+            proxies=vf_session.proxies,
+        )
+
+    @staticmethod
+    def _download_pdf_by_case_number(case_nbr, download_path):
+        """Fallback for cases missing from Snowflake. Returns (case_id, pdf_path, error)."""
+        try:
+            case_id = CaseService._find_case_id_via_api(case_nbr)
+            if case_id is None:
+                err_msg = f"link of case {case_nbr} not found: no such case in Salesforce"
+                print(err_msg)
+                return None, None, err_msg
+            return case_id, CaseService._download_pdf_by_url(case_id, download_path), None
+        except Exception as e:
+            err_msg = f"link of case {case_nbr} not found: {e}"
+            print(err_msg)
+            return None, None, err_msg
 
     @staticmethod
     def _extract_attachment_urls_from_rich_text(rich_text: str):

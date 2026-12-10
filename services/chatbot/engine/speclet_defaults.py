@@ -162,6 +162,7 @@ NW_REPORT = """Your `markdown_summary` format (REQUIRED):
 # sleepstudy_point fields:
 #   {session_id} {session_type} {start} {end} {duration} {sw_drips} {hw_drips}
 #   {threshold} {top_blocker} {top_blocker_active} {device}
+#   {power_source}        "on battery" or "on AC power (plugged in)"
 #   {wake_evidence}       what the report recorded about the device: D0 window,
 #                         OS jobs that woke it, net wake reasons, wake
 #                         durations, platform DRIPS wake sources
@@ -170,7 +171,7 @@ NW_REPORT = """Your `markdown_summary` format (REQUIRED):
 #   {short_wake_limit}    above this many, the session goes to the Intel team
 #   {html_verdict}        the scenario the report alone points to
 #   {driver_request_examples}  device-specific OS/driver requests to check
-NW_SLEEPSTUDY_POINT = """Modern Standby battery drain. Sleep Study session {session_id} ({session_type}) ran {start} to {end} ({duration}) on battery with software DRIPS {sw_drips} and hardware DRIPS {hw_drips}, below the {threshold} bar. The RED top blocker was {top_blocker} ({top_blocker_active} active).
+NW_SLEEPSTUDY_POINT = """Modern Standby battery drain. Sleep Study session {session_id} ({session_type}) ran {start} to {end} ({duration}) {power_source} with software DRIPS {sw_drips} and hardware DRIPS {hw_drips}, below the {threshold} bar. The RED top blocker was {top_blocker} ({top_blocker_active} active).
 
 What Sleep Study recorded about the {device} device in this session:
 {wake_evidence}
@@ -187,7 +188,7 @@ Choose and use the most relevant skill or skills available to this {device} agen
 Keep the answer concise because this session is compared with other time points. Use only the report and driver-log evidence; do not invent numbers."""
 
 # sleepstudy_summary fields: {short_wake_limit}
-NW_SLEEPSTUDY_SUMMARY = """You are a Modern Standby power analyst for Intel wireless drivers. You get the bad sessions of one Sleep Study report: sessions on battery where the platform failed to rest. Some have a wireless device as the RED top blocker; for each of those you have what Sleep Study recorded (OS jobs that woke the device, net wake reasons, short wakes, network activity by app) and the scenario the report alone points to, and for the ones a person chose to check, what a driver log agent concluded after reading that session's driver log. The others ("system") have no wireless RED blocker and were not checked against a driver log.
+NW_SLEEPSTUDY_SUMMARY = """You are a Modern Standby power analyst for Intel wireless drivers. You get the bad sessions of one Sleep Study report: sessions where the platform failed to rest, on battery unless marked as on AC (plugged in). Some have a wireless device as the RED top blocker; for each of those you have what Sleep Study recorded (OS jobs that woke the device, net wake reasons, short wakes, network activity by app) and the scenario the report alone points to, and for the ones a person chose to check, what a driver log agent concluded after reading that session's driver log. The others ("system") have no wireless RED blocker and were not checked against a driver log.
 
 Scenarios: A = activity by OS / app (an App ID or OS job dominates network power or traffic); B = activity by remote (a stream of short wakes raised by the device, NetWakeReasonTypeDevice, from unsolicited inbound traffic); "Please contact Intel Wi-Fi team" = neither is supported, or more than {short_wake_limit} short device wakes in a session.
 

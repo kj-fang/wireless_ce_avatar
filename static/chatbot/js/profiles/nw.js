@@ -16,13 +16,15 @@
 
     // ── Browse for a file into an input; true when one was picked ────
     async function browseInto(inputId) {
+        const input = document.getElementById(inputId);
         const btn = document.querySelector(`#${inputId} + .btn-browse`);
         if (btn) { btn.textContent = '⏳'; btn.disabled = true; }
         try {
             const res = await fetch(`${CHATBOT_API}/browse`);
             const data = await res.json();
-            if (data.path) {
-                document.getElementById(inputId).value = data.path;
+            // Dropped when a re-plan replaced the row: the id is reused by another session.
+            if (data.path && input.isConnected) {
+                input.value = data.path;
                 return true;
             }
         } catch (e) {
@@ -54,7 +56,9 @@
 
     function onHistoryNewConversation() {
         nwLoadedPath = '';
+        dropPlan();
         document.getElementById('sleepstudy-path-input').value = '';
+        setIncludeAc(false);
         const statusEl = document.getElementById('sleepstudy-status');
         statusEl.textContent = '';
         statusEl.style.display = 'none';
@@ -66,7 +70,7 @@
     function captureHistoryDraft() {
         const input = document.getElementById('sleepstudy-path-input');
         const path = input ? input.value.trim() : '';
-        return path ? { sleepstudyPath: path } : {};
+        return path ? { sleepstudyPath: path, includeAc: includeAc() } : {};
     }
 
     async function onHistoryDraftRestored(draft) {
@@ -75,22 +79,115 @@
         const input = document.getElementById('sleepstudy-path-input');
         if (!input) return;
         input.value = path;
+        setIncludeAc(draft.includeAc);
         // The draft may point at the same file as the conversation just left;
         // force a fresh plan because Resume draft has cleared the chat window.
         nwLoadedPath = '';
         await setSleepstudy();
     }
 
+    // Opening a conversation replaces a report still loading, and a report
+    // loaded after it replaces the conversation: the latest one shows.
+    function onHistoryLoadStarted() {
+        if (nwLoading) {
+            // Should the conversation fail to open, the report can be loaded again.
+            nwLoadedPath = '';
+            document.getElementById('sleepstudy-status').style.display = 'none';
+            removeTyping();
+        }
+        dropPlan();
+        const seq = nwLoadSeq;
+        return () => seq === nwLoadSeq;
+    }
+
     function onHistoryConversationLoaded(data) {
         firstRoundSent = true;
         nwLoadedPath = data.log_path || '';
+        dropPlan();
         document.getElementById('sleepstudy-path-input').value = data.log_path || '';
+        setIncludeAc(data.include_ac);
         const statusEl = document.getElementById('sleepstudy-status');
         if (data.log_exists) {
             showStatus(statusEl, '✔ Resumed — report re-loaded.', 'ok', 3000);
         } else if (data.log_path) {
             showStatus(statusEl, '⚠ Original report not found — viewing history only.', 'warn');
         }
+    }
+
+    // ── Sessions on AC (plugged in) ──────────────────────────────────
+    function includeAc() {
+        const box = document.getElementById('sleepstudy-include-ac');
+        return !!(box && box.checked);
+    }
+
+    function setIncludeAc(on) {
+        const box = document.getElementById('sleepstudy-include-ac');
+        if (box) box.checked = !!on;
+    }
+
+    // A load is /set_log, then /sleepstudy_plan. Only the latest one may draw:
+    // an earlier response that arrives late is dropped. The checkbox is off
+    // limits until the load ends, so it always says what the card shows.
+    let nwLoadSeq = 0;
+    let nwLoading = false;
+
+    function lockIncludeAc(on) {
+        const box = document.getElementById('sleepstudy-include-ac');
+        if (box) box.disabled = on;
+    }
+
+    function beginLoad() {
+        lockIncludeAc(true);
+        nwLoading = true;
+        nwLoadSeq += 1;
+        return nwLoadSeq;
+    }
+
+    function endLoad(seq) {
+        if (seq !== nwLoadSeq) return;
+        nwLoading = false;
+        lockIncludeAc(false);
+    }
+
+    // The report and driver log last listed, so listing them again does not
+    // ask for the driver log a second time; and what the person changed on
+    // the card, by session and device (the point numbers change with the list).
+    let nwPlanned = null;
+    const nwPicks = new Map();
+
+    // Another conversation takes the page: no load in progress may draw on it.
+    function dropPlan() {
+        nwLoadSeq += 1;
+        nwLoading = false;
+        lockIncludeAc(false);
+        nwPlanned = null;
+        nwPicks.clear();
+    }
+
+    const pickKey = p => `${p.session_id}|${p.device}`;
+
+    // Keep the driver logs and ticks that differ from what the plan suggested.
+    // Sessions not on this card keep theirs, for when they are listed again.
+    function keepPicks() {
+        document.querySelectorAll('.ss-plan:not(.locked) .ss-drv-input').forEach(inp => {
+            const p = planPoints[inp.dataset.index];
+            if (!p) return;
+            const tick = document.querySelector(`.ss-check[data-index="${inp.dataset.index}"]`);
+            const pick = {};
+            if (inp.value.trim() !== (p.driver_log_path || '')) pick.driverLog = inp.value.trim();
+            if (tick && tick.checked !== (p.analyse_default !== false)) pick.ticked = tick.checked;
+            if (Object.keys(pick).length) nwPicks.set(pickKey(p), pick);
+            else nwPicks.delete(pickKey(p));
+        });
+    }
+
+    // The selection changes the time points and their numbers, so a report
+    // already loaded is listed again, as a new conversation.
+    function onIncludeAcChanged() {
+        // Choosing among several reports: the pick loads with this setting.
+        if (!nwLoadedPath || document.querySelector('.ss-pick-report')) return;
+        keepPicks();
+        setSleepstudy(true, nwPlanned || {});
     }
 
     // ── Step 1: load the report and list its time points ─────────────
@@ -112,12 +209,17 @@
     // `force` (Enter, or a file picked) loads even the report already loaded,
     // for a clean run of it; the box's change event leaves a report already
     // loaded alone, since it also fires when the box loses focus after Enter.
-    async function setSleepstudy(force) {
+    // `again` ({report, driverLog}) is what was listed before, when only the
+    // selection changed; without it the card's changes are forgotten.
+    async function setSleepstudy(force, again) {
         const path = document.getElementById('sleepstudy-path-input').value.trim();
         const statusEl = document.getElementById('sleepstudy-status');
         if (!path) { showStatus(statusEl, 'Please enter a sleepstudy file path.', 'err'); return; }
         if (!force && path === nwLoadedPath) return;
         nwLoadedPath = path;
+        if (!again) nwPicks.clear();
+        const seq = beginLoad();
+        removeTyping();                  // of a load this one replaces
 
         statusEl.className = 'log-status'; statusEl.textContent = 'Loading…'; statusEl.style.display = 'block';
 
@@ -130,14 +232,16 @@
                 body: JSON.stringify({log_path: path})
             });
             const data = await res.json();
+            if (seq !== nwLoadSeq) return;
             if (!data.success) {
-                nwLoadedPath = '';
+                // Kept for a choice of reports, so leaving the box does not load it again.
                 if (data.code === 'E_MULTIPLE_SLEEPSTUDY_REPORTS') {
                     showStatus(statusEl, '⚠ ' + data.error, 'warn');
                     clearSleepstudyView();
                     renderReportChoice(data.candidates || []);
                     return;
                 }
+                nwLoadedPath = '';
                 showStatus(statusEl, '✘ ' + data.error, 'err');
                 return;
             }
@@ -147,20 +251,28 @@
             // which every later call takes.
             const report = data.report_path || path;
             showStatus(statusEl, data.extracted_to
-                ? `✔ Sleep Study loaded from the zip: ${report.split(/[\\/]/).pop()}`
+                ? `✔ Sleep Study loaded from the archive: ${report.split(/[\\/]/).pop()}`
                 : '✔ Sleep Study loaded', 'ok', 3000);
             if (data.skills) renderSkills(data.skills);
             clearSleepstudyView();
             if (typeof loadHistoryList === 'function') loadHistoryList();
             if (window.IpsPrompt) { await window.IpsPrompt.handleSetLog(data); }
+            if (seq !== nwLoadSeq) return;
+            if (again && again.report === report) {
+                await planSleepstudy(report, again.driverLog);
+                return;
+            }
             if (data.missing_driver_log) {
                 renderDriverLogPrompt(report, data.search_root || '');
                 return;
             }
             await planSleepstudy(report);
         } catch (e) {
+            if (seq !== nwLoadSeq) return;
             nwLoadedPath = '';
             showStatus(statusEl, '✘ Network error: ' + e.message, 'err');
+        } finally {
+            endLoad(seq);
         }
     }
 
@@ -201,12 +313,14 @@
                 <div class="ss-driver-prompt-status" style="font-size:0.8rem;margin-top:6px;"></div>
             </div></div>`;
         document.getElementById('chat-window').appendChild(row);
+        const seq = nwLoadSeq;           // this prompt's load; a newer one makes it stale
         const status = row.querySelector('.ss-driver-prompt-status');
         const done = () => row.querySelectorAll('button').forEach(b => { b.disabled = true; });
         row.querySelector('.ss-pick-driver').addEventListener('click', async () => {
             try {
                 const res = await fetch(`${CHATBOT_API}/browse`);
                 const picked = (await res.json()).path;
+                if (seq !== nwLoadSeq) return;
                 if (!picked) { status.textContent = 'No file chosen.'; return; }
                 done();
                 status.textContent = 'Driver log: ' + picked;
@@ -216,6 +330,7 @@
             }
         });
         row.querySelector('.ss-report-only').addEventListener('click', async () => {
+            if (seq !== nwLoadSeq) return;
             done();
             status.textContent = 'Analysing the report only.';
             await planSleepstudy(report);
@@ -224,14 +339,18 @@
     }
 
     async function planSleepstudy(path, driverLog) {
+        nwPlanned = {report: path, driverLog: driverLog || ''};
+        const seq = beginLoad();
         appendTyping();
         try {
             const res = await fetch(`${CHATBOT_API}/sleepstudy_plan`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(driverLog ? {log_path: path, driver_log: driverLog} : {log_path: path})
+                body: JSON.stringify({log_path: path, include_ac: includeAc(),
+                                      ...(driverLog ? {driver_log: driverLog} : {})})
             });
             const plan = await res.json();
+            if (seq !== nwLoadSeq) return;
             removeTyping();
             if (!plan.success) {
                 appendAssistantText('❌ ' + (plan.error || `Server error ${res.status}`));
@@ -239,8 +358,11 @@
             }
             renderPlanCard(path, plan);
         } catch (e) {
+            if (seq !== nwLoadSeq) return;
             removeTyping();
             appendAssistantText('❌ Network error: ' + e.message);
+        } finally {
+            endLoad(seq);
         }
     }
 
@@ -360,9 +482,11 @@
                                       session_start: p.start, session_end: p.end,
                                       utc_offset_minutes: p.utc_offset_minutes})
             });
-            renderPlanLogInfo(index, await res.json());
+            const check = await res.json();
+            // The card may have been listed again meanwhile: another session's row.
+            if (planPoints[index] === p) renderPlanLogInfo(index, check);
         } catch (e) {
-            renderPlanLogInfo(index, {error: 'Network error: ' + e.message});
+            if (planPoints[index] === p) renderPlanLogInfo(index, {error: 'Network error: ' + e.message});
         }
     }
 
@@ -395,13 +519,16 @@
         planPoints = {};
         const bar = `${c.drip_metric === 'sw' ? 'SW DRIPS' : 'SW or HW DRIPS'} < ${Math.round(c.drip_threshold_pct || 0)}%`;
         const lines = [];
+        if (saved) setIncludeAc(c.include_ac);
         if (sessions && sessions.bad_total) {
-            lines.push(`**${sessions.bad_total}** bad session(s) on battery &nbsp;·&nbsp; ${bar}`);
+            const onAc = sessions.on_ac || 0;
+            const where = c.include_ac ? `(${sessions.bad_total - onAc} on battery, ${onAc} on AC)` : 'on battery';
+            lines.push(`**${sessions.bad_total}** bad session(s) ${where} &nbsp;·&nbsp; ${bar}`);
             lines.push(`- **${sessions.wireless}** with a wireless RED top blocker\n` +
                        `- **${sessions.system}** without one (system)`);
         } else {
-            lines.push(`**${plan.qualifying_count}** of ${plan.total_sessions} sessions are battery drains ` +
-                       `with ${bar} and a wireless RED top blocker.`);
+            lines.push(`**${plan.qualifying_count}** of ${plan.total_sessions} sessions are ` +
+                       `${c.include_ac ? 'battery or AC sessions' : 'battery drains'} with ${bar} and a wireless RED top blocker.`);
         }
         // Every bad session is a platform problem: say so first, and do not
         // ask for driver logs nobody needs.
@@ -417,15 +544,20 @@
         } else {
             lines.push('No wireless session to check against a driver log.');
         }
+        if (sessions && sessions.ac_left_out) {
+            lines.push(`${sessions.ac_left_out} more low-DRIPS session(s) ran plugged in (AC). ` +
+                       `Tick "Include AC sessions" to list them too.`);
+        }
         // The driver log search only matters when there is something to check.
         // Escaped: a warning names file patterns (WiFiLog--*.LOG, WifiDriver*.etl)
         // whose asterisks markdown would otherwise turn into italics.
         const mdEscape = s => String(s).replace(/([\\`*_[\]])/g, '\\$1');
         if (points.length) (plan.warnings || []).forEach(w => lines.push(`> ⚠️ ${mdEscape(w)}`));
 
+        const pickOf = p => (!locked && nwPicks.get(pickKey(p))) || {};
         const isSelected = (p) => locked
             ? (saved.selected ? saved.selected.includes(p.index) : true)
-            : p.analyse_default !== false;
+            : (pickOf(p).ticked ?? p.analyse_default !== false);
 
         const rows = points.map(p => {
             const id = `ss-drv-${p.index}`;
@@ -447,7 +579,8 @@
             const verdict = p.html_verdict
                 ? `<div class="ss-plan-verdict"><span>Sleep Study</span><b>${escapeHtml(p.html_verdict)}</b></div>`
                 : '';
-            const logPath = locked ? (saved.driverLogs[p.index] || '') : (p.driver_log_path || '');
+            const logPath = locked ? (saved.driverLogs[p.index] || '')
+                : (pickOf(p).driverLog ?? (p.driver_log_path || ''));
             planPoints[p.index] = p;
             const logCell = `
                 <label class="ss-driver-check">
@@ -469,7 +602,7 @@
                 <td style="padding:4px 6px;vertical-align:top;">
                     <div class="ss-plan-session-title"><b>Session ${escapeHtml(String(p.session_id))}</b><span>${escapeHtml(p.device_label)}</span></div>
                     <div class="ss-plan-session-meta"><span>${when}</span>${p.utc_offset_label
-                        ? `<i class="ss-tz-tag" title="Times are the customer machine's local clock, as the Sleep Study report records them">${escapeHtml(p.utc_offset_label)} · customer</i>` : ''}<b>SW ${sw}</b></div>${verdict}${status}</td>
+                        ? `<i class="ss-tz-tag" title="Times are the customer machine's local clock, as the Sleep Study report records them">${escapeHtml(p.utc_offset_label)} · customer</i>` : ''}<b>SW ${sw}${p.on_ac ? ' · on AC' : ''}</b></div>${verdict}${status}</td>
                 <td style="padding:4px 6px;vertical-align:top;">${logCell}</td>
             </tr>`;
         }).join('');
@@ -490,7 +623,7 @@
         row.innerHTML = `
             <div class="avatar-icon">🛌</div>
             <div class="msg-body">
-                <div class="msg-bubble ss-plan">
+                <div class="msg-bubble ss-plan${locked ? ' locked' : ''}">
                     <div class="ss-plan-intro">${marked.parse(lines.join('\n\n'))}</div>
                     ${points.length ? `
                     <table class="ss-plan-table" style="width:100%;table-layout:fixed;border-collapse:collapse;font-size:0.8rem;">
@@ -547,6 +680,7 @@
             labelRun();
         }));
         points.forEach(p => {
+            if (pickOf(p).driverLog != null) { checkPlanLog(p.index); return; }
             renderPlanLogInfo(p.index, p.driver_log_path
                 ? {coverage: p.coverage, files: p.driver_log_files || [],
                    etl_candidates: p.etl_candidates || [],

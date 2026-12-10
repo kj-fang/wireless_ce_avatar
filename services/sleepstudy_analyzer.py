@@ -185,6 +185,19 @@ def _js_literal_to_json(text: str) -> str:
     return _JS_ONLY_LITERAL.sub(fix, text)
 
 
+def _active_time_to_100ns(node) -> None:
+    """LocalSprData gives ActiveTime in microseconds, the XML report in 100 ns
+    ticks. Every reader here expects ticks, so the HTML's are converted."""
+    if isinstance(node, dict):
+        if isinstance(node.get("ActiveTime"), (int, float)):
+            node["ActiveTime"] *= 10
+        node = list(node.values())
+    if isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _active_time_to_100ns(item)
+
+
 def load_sleepstudy(html_path: str) -> dict:
     """
     Extract the embedded JSON payload from a Windows Sleep Study HTML report.
@@ -210,6 +223,9 @@ def load_sleepstudy(html_path: str) -> dict:
             data, _ = decoder.raw_decode(script, start)
         except json.JSONDecodeError:
             data, _ = decoder.raw_decode(_js_literal_to_json(script[start:]))
+        for session in data.get("ScenarioInstances") or []:
+            _active_time_to_100ns(session.get("TopBlockers"))
+            _active_time_to_100ns(session.get("BlockerGroups"))
         return data
 
     if sleepstudy_legacy.is_legacy_report_text(raw):
@@ -350,10 +366,11 @@ DRIP_METRIC_SW     = "sw"
 
 def filter_qualifying_sessions(sessions: list, devices=(DEVICE_WIFI,), vendor=None,
                                drip_threshold=DRIP_THRESHOLD,
-                               drip_metric=DRIP_METRIC_EITHER) -> list:
+                               drip_metric=DRIP_METRIC_EITHER,
+                               include_ac=False) -> list:
     """
     Return sessions that satisfy ALL three criteria:
-      1. Drain session  (OnAc = False)
+      1. Drain session  (OnAc = False); with `include_ac`, plugged-in ones too
       2. SW Drip < threshold  OR  HW Drip < threshold   (drip_metric="either")
          SW Drip < threshold                            (drip_metric="sw")
       3. a RED top offender from one of `devices`
@@ -374,7 +391,7 @@ def filter_qualifying_sessions(sessions: list, devices=(DEVICE_WIFI,), vendor=No
 
     qualifying = []
     for s in sessions:
-        if s.get("OnAc", True):
+        if s.get("OnAc", True) and not include_ac:
             continue
         if s.get("Type") not in MS_SESSION_TYPES:
             continue
@@ -454,7 +471,7 @@ def extract_wifi_content(session: dict) -> dict:
                     "activity_level": entry.get("ActivityLevel", 0),
                     "activity_label": activity_label(entry.get("ActivityLevel", 0)),
                     "active_time_pct": entry.get("ActiveTimePercent", 0),
-                    # Sleep Study ActiveTime is in 100 ns ticks, unlike Duration.
+                    # ActiveTime is in 100 ns ticks once loaded, unlike Duration.
                     "active_time_us": (entry.get("ActiveTime") or 0) // 10,
                     "metadata": entry.get("Metadata", {}).get("Values", []),
                     "blocking_buckets": entry.get("BlockingTimeBuckets", []),
@@ -786,7 +803,7 @@ def _drip_rank(summary: dict) -> float:
 
 def collect_sessions(html_path: str, devices=DEVICE_ORDER,
                      drip_threshold=DRIP_THRESHOLD,
-                     drip_metric=DRIP_METRIC_EITHER) -> dict:
+                     drip_metric=DRIP_METRIC_EITHER, include_ac=False) -> dict:
     """
     Load a Sleep Study report and return its qualifying sessions as data.
 
@@ -799,13 +816,13 @@ def collect_sessions(html_path: str, devices=DEVICE_ORDER,
     """
     return collect_sessions_from_payload(
         load_sleepstudy(html_path), source=html_path, devices=devices,
-        drip_threshold=drip_threshold, drip_metric=drip_metric,
+        drip_threshold=drip_threshold, drip_metric=drip_metric, include_ac=include_ac,
     )
 
 
 def collect_sessions_from_payload(payload: dict, source: str = "", devices=DEVICE_ORDER,
                                   drip_threshold=DRIP_THRESHOLD,
-                                  drip_metric=DRIP_METRIC_EITHER) -> dict:
+                                  drip_metric=DRIP_METRIC_EITHER, include_ac=False) -> dict:
     """
     `collect_sessions` for a report that is already loaded. A large report
     takes seconds to parse, and a caller that also needs the raw sessions
@@ -824,7 +841,7 @@ def collect_sessions_from_payload(payload: dict, source: str = "", devices=DEVIC
 
     qualifying = filter_qualifying_sessions(
         sessions, devices=devices,
-        drip_threshold=drip_threshold, drip_metric=drip_metric,
+        drip_threshold=drip_threshold, drip_metric=drip_metric, include_ac=include_ac,
     )
     summaries = [summarize_session_data(s, devices=devices) for s in qualifying]
     summaries.sort(key=_drip_rank)
@@ -850,6 +867,7 @@ def collect_sessions_from_payload(payload: dict, source: str = "", devices=DEVIC
         "criteria": {
             "drip_threshold_pct": drip_threshold,
             "drip_metric": drip_metric,
+            "include_ac": bool(include_ac),
             "red_activity_level": RED_ACTIVITY_LEVEL,
             "devices": list(devices) if devices is not None else list(DEVICE_ORDER),
         },

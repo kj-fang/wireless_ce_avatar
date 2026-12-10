@@ -1372,9 +1372,11 @@ def pick_etl_by_ai_time(file_dicts: dict, issue_time_str: str):
     AI-extracted issue time.
 
     Args:
-        file_dicts: ``{'wifi_dict': {...}, 'ddd_dict': {...}}`` mapping zip
-                    name → list of folder paths (each path contains an .etl
-                    or .etl.N file). Other keys are ignored.
+        file_dicts: ``{'wifi_dict': {...}, 'ddd_dict': {...}, 'bt_dict': {...}}``
+                    mapping zip name → list of folder paths (each path
+                    contains an .etl or .etl.N file). ``bt_dict`` is optional
+                    (added for CLI-driven BT picks); existing callers that
+                    omit it are unaffected. Other keys are ignored.
         issue_time_str: canonical issue-time string from
                         ``organize_issue_context`` (full datetime or
                         time-only).
@@ -1401,9 +1403,11 @@ def pick_etl_by_ai_time(file_dicts: dict, issue_time_str: str):
     if issue_dt is None and not issue_clock:
         return None
 
-    # Collect every .etl (or .etl.N) path under wifi_dict + ddd_dict.
+    # Collect every .etl (or .etl.N) path under wifi_dict + ddd_dict (+ bt_dict,
+    # for CLI-driven BT picks; existing callers never pass bt_dict, so this is
+    # a no-op for them).
     etl_paths: List[str] = []
-    for dict_name in ("ddd_dict", "wifi_dict"):
+    for dict_name in ("ddd_dict", "wifi_dict", "bt_dict"):
         d = (file_dicts or {}).get(dict_name) or {}
         for paths in d.values():
             if not paths:

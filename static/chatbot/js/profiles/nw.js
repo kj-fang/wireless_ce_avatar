@@ -165,7 +165,8 @@
     // The selection changes the time points and their numbers, so a report
     // already loaded is listed again, as a new conversation.
     function onIncludeAcChanged() {
-        if (!nwLoadedPath) return;
+        // Choosing among several reports: the pick loads with this setting.
+        if (!nwLoadedPath || document.querySelector('.ss-pick-report')) return;
         keepPicks();
         setSleepstudy(true, nwPlanned || {});
     }
@@ -214,13 +215,14 @@
             const data = await res.json();
             if (seq !== nwLoadSeq) return;
             if (!data.success) {
-                nwLoadedPath = '';
+                // Kept for a choice of reports, so leaving the box does not load it again.
                 if (data.code === 'E_MULTIPLE_SLEEPSTUDY_REPORTS') {
                     showStatus(statusEl, '⚠ ' + data.error, 'warn');
                     clearSleepstudyView();
                     renderReportChoice(data.candidates || []);
                     return;
                 }
+                nwLoadedPath = '';
                 showStatus(statusEl, '✘ ' + data.error, 'err');
                 return;
             }
@@ -292,12 +294,14 @@
                 <div class="ss-driver-prompt-status" style="font-size:0.8rem;margin-top:6px;"></div>
             </div></div>`;
         document.getElementById('chat-window').appendChild(row);
+        const seq = nwLoadSeq;           // this prompt's load; a newer one makes it stale
         const status = row.querySelector('.ss-driver-prompt-status');
         const done = () => row.querySelectorAll('button').forEach(b => { b.disabled = true; });
         row.querySelector('.ss-pick-driver').addEventListener('click', async () => {
             try {
                 const res = await fetch(`${CHATBOT_API}/browse`);
                 const picked = (await res.json()).path;
+                if (seq !== nwLoadSeq) return;
                 if (!picked) { status.textContent = 'No file chosen.'; return; }
                 done();
                 status.textContent = 'Driver log: ' + picked;
@@ -307,6 +311,7 @@
             }
         });
         row.querySelector('.ss-report-only').addEventListener('click', async () => {
+            if (seq !== nwLoadSeq) return;
             done();
             status.textContent = 'Analysing the report only.';
             await planSleepstudy(report);

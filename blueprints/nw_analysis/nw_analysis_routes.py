@@ -263,6 +263,18 @@ def _get_or_create_agent() -> NwAnalysisAgentSystem:
     return _chatbot_instances[sid]
 
 
+def _begin_load() -> object:
+    """Make this request the session's latest load and return its token. An
+    earlier /set_log still extracting its archive then finds its own token
+    replaced, and must not switch the agent back to its report."""
+    token = object()
+    try:
+        _get_or_create_agent().nw_load = token
+    except RuntimeError:
+        pass        # no LLM agent: reported where the agent is needed
+    return token
+
+
 # ------------------------------------------------------------------
 # Pages
 # ------------------------------------------------------------------
@@ -295,8 +307,10 @@ def set_log():
     E_MULTIPLE_SLEEPSTUDY_REPORTS + "candidates"). No driver log beside it is
     not an error: "missing_driver_log" is true and the report can be analysed
     alone. "report_path" is the report every later call takes as log_path.
+    HTTP 409 E_LOAD_SUPERSEDED: a newer load started meanwhile; nothing changed.
     """
     data = request.get_json(silent=True) or {}
+    load = _begin_load()
     try:
         found = sleepstudy_input.resolve(data.get("log_path", ""))
     except sleepstudy_input.InputError as exc:
@@ -305,6 +319,9 @@ def set_log():
 
     try:
         agent = _get_or_create_agent()
+        if agent.nw_load is not load:
+            return jsonify({"success": False, "code": "E_LOAD_SUPERSEDED",
+                            "error": "A newer report was loaded meanwhile."}), 409
         agent.current_log_path = log_path
         # The report, kept apart from current_log_path: a chat turn points
         # the log tools at the analysed driver-log excerpts for its duration.
@@ -623,7 +640,10 @@ def sleepstudy_plan():
     # Fallback for report chat before a run is saved. Set on entry, not on
     # completion: a superseded request may finish after a newer one.
     include_ac = data.get("include_ac") is True
-    _get_or_create_agent().nw_include_ac = include_ac
+    try:
+        _get_or_create_agent().nw_include_ac = include_ac
+    except RuntimeError:
+        pass        # no LLM agent: the plan itself needs none
     try:
         found = sleepstudy_input.resolve(data.get("log_path") or "")
     except sleepstudy_input.InputError as exc:
@@ -1503,6 +1523,7 @@ def history_load():
         return jsonify({"success": False, "error": "Conversation not found"}), 404
 
     try:
+        _begin_load()
         session["nw_conversation_id"] = conversation_id
         turns = conv.get("turns") or []
         sleep_path = (conv.get("log_path") or "").strip()
@@ -1624,6 +1645,7 @@ nw_analysis_bp = create_chatbot_blueprint(ChatbotBlueprintConfig(
     # Gather records are keyed by nw_conversation_id, so a reset must start a
     # new one instead of appending this turn to the previous conversation.
     on_reset=lambda: (
+        _begin_load(),
         _ensure_nw_conversation_id(rotate=True),
         check_ips_service.start_new_session(),
     ),

@@ -521,15 +521,25 @@ def _utf8_streams() -> None:
 
 
 def _suspects_for(path: str, report: str, request: dict) -> Optional[dict]:
-    """suspects_by_session() for a suspects file and its report, with what is
-    used for the plan's Wi-Fi/BT sessions printed; None (after printing why)
-    when either cannot be read."""
+    """suspects_by_session() for a suspects file and its report (a report file,
+    or an archive or folder holding one), with what is used for the plan's
+    Wi-Fi/BT sessions printed; None (after printing why) when either cannot
+    be read."""
     from services import sleepstudy_analyzer as ssa
+    from services import sleepstudy_input
     try:
         events, warnings = read_suspects(path)
-        payload = ssa.load_sleepstudy(report)
     except (OSError, ValueError) as exc:
         print(f"cannot read the event-log suspects {path}: {exc}", file=sys.stderr)
+        return None
+    try:
+        # The job keeps `report` as given: the driver log may be in the archive too.
+        payload = ssa.load_sleepstudy(sleepstudy_input.resolve(report)["report"])
+    except sleepstudy_input.InputError as exc:
+        print(f"cannot read the Sleep Study report {report}: {exc.code}: {exc.message}", file=sys.stderr)
+        return None
+    except (OSError, ValueError) as exc:
+        print(f"cannot read the Sleep Study report {report}: {exc}", file=sys.stderr)
         return None
     for w in warnings:
         print(f"⚠ {w}", file=sys.stderr)

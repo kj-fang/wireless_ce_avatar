@@ -373,8 +373,11 @@ def validate(job: dict) -> dict:
             try:
                 report = sleepstudy_input.resolve(candidate)["report"]
                 job = {**job, "driver_logs": [candidate]}
-            except sleepstudy_input.InputError:
-                pass
+            except sleepstudy_input.InputError as exc:
+                # No single report in it is fine here; an archive that cannot
+                # be opened is not, and its own error says why.
+                if exc.code not in ("E_NO_SLEEPSTUDY_REPORT", "E_MULTIPLE_SLEEPSTUDY_REPORTS"):
+                    raise JobError(exc.code, exc.message, EXIT_INPUT)
     if not report and not collect and not times_only:
         raise JobError("E_INPUT_INVALID",
                        "give a Sleep Study report (--report: .html, .xml, a .zip, .7z or folder holding one) "

@@ -128,8 +128,10 @@ def extract_7z(path: str) -> str:
     """Extract a .7z with Windows tar.exe, after checking its entries.
 
     The archive is unpacked into a new staging folder so an interrupted run
-    cannot be mistaken for a complete one. Links and paths outside the folder
-    are refused; the same file-count and size limits as ZIP apply.
+    cannot be mistaken for a complete one; when two runs extract the same
+    archive at once, the first one to finish is used by both. Links and paths
+    outside the folder are refused; the same file-count and size limits as ZIP
+    apply.
     """
     system_root = os.environ.get("SystemRoot", "")
     windows_tar = os.path.join(system_root, "System32", "tar.exe") if system_root else ""
@@ -184,14 +186,20 @@ def extract_7z(path: str) -> str:
     stamp = f"{stat.st_size}:{stat.st_mtime_ns}"
     digest = hashlib.sha256(f"{os.path.abspath(path)}:{stamp}".encode()).hexdigest()[:12]
     dest = os.path.join(parent, f"{os.path.splitext(os.path.basename(path))[0]}_extracted_7z_{digest}")
-    mark = os.path.join(dest, EXTRACT_MARK)
-    try:
-        with open(mark, encoding="utf-8") as fh:
-            if fh.read().strip() == stamp:
-                return dest
-    except OSError:
-        pass
+
+    def extracted() -> bool:
+        """Whether `dest` holds this archive, completely extracted."""
+        try:
+            with open(os.path.join(dest, EXTRACT_MARK), encoding="utf-8") as fh:
+                return fh.read().strip() == stamp
+        except OSError:
+            return False
+
+    # `dest` only ever appears complete (renamed from a staging folder), so it is
+    # checked after it is seen: another run may be putting it there right now.
     if os.path.exists(dest):
+        if extracted():
+            return dest
         raise InputError("E_7Z_UNREADABLE", f"Extraction folder already exists but is incomplete: {dest}")
 
     stage = tempfile.mkdtemp(prefix=".sleepstudy_7z_", dir=parent)
@@ -214,8 +222,11 @@ def extract_7z(path: str) -> str:
             try:
                 os.replace(stage, dest)
                 break
-            except PermissionError as exc:
-                if attempt == 5:
+            except OSError as exc:
+                if extracted():          # another run finished first: use its copy
+                    break
+                # Windows may hold a new folder for a moment (PermissionError).
+                if attempt == 5 or not isinstance(exc, PermissionError):
                     raise InputError("E_7Z_UNREADABLE", f"Could not finish extracting "
                                      f"{os.path.basename(path)}: {exc}") from exc
                 time.sleep(0.2 * 2 ** attempt)

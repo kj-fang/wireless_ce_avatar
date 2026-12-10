@@ -227,7 +227,7 @@
             // which every later call takes.
             const report = data.report_path || path;
             showStatus(statusEl, data.extracted_to
-                ? `✔ Sleep Study loaded from the zip: ${report.split(/[\\/]/).pop()}`
+                ? `✔ Sleep Study loaded from the archive: ${report.split(/[\\/]/).pop()}`
                 : '✔ Sleep Study loaded', 'ok', 3000);
             if (data.skills) renderSkills(data.skills);
             clearSleepstudyView();

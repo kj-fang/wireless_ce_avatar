@@ -42,6 +42,12 @@ TOP_COMMANDS = 10
 BURST_GAP_S = 1.0
 # One roam logs its reason on several lines: mentions this close are one roam.
 ROAM_DEDUP_S = 2.0
+# A command this close to the D0 Entry or the D0 Exit goes with the resume or
+# the suspend (e.g. the PM offload query, the DOT11 reset): it may be what
+# woke the device, but does not show the device kept busy after that.
+D0_EDGE_S = 0.5
+LONGEST_STAYS = 3
+COMMANDS_PER_STAY = 5
 
 
 def _time(line: str) -> Optional[datetime]:
@@ -91,6 +97,59 @@ def _once(stamped: list, capture_starts: Optional[list] = None) -> list:
             given[pair] = in_capture[pair]
             kept.append(pair)
     return kept
+
+
+def _d0_stays(transitions: dict, edges: dict, commands: dict) -> dict:
+    """Each stay in D0 and the OS commands that came during it, apart from
+    those right at its D0 Entry or D0 Exit: tells a command that came while
+    the device was up from one that only goes with every resume or suspend.
+    A stay the excerpt (or a capture gap) cuts is counted as far as the log
+    shows it, so the stays add up to the time in D0. {} without a stay."""
+    stays = []                                 # (from, to, has its Entry, has its Exit)
+    for here, own in transitions.items():
+        lo, hi = edges[here]
+        start, entered = (lo, False) if own[0][1] == "exit" else (None, False)
+        for t, kind in own:
+            if kind == "entry" and start is None:
+                start, entered = t, True
+            elif kind == "exit" and start is not None:
+                stays.append((start, t, entered, True))
+                start = None
+        if start is not None:
+            stays.append((start, hi, entered, False))
+    if not stays:
+        return {}
+    stays.sort()
+    starts = [s[0] for s in stays]
+    during: list = [{} for _ in stays]         # per stay: command -> times, away from its Entry and Exit
+    per_command = []
+    for name, times in commands.items():
+        seen = set()
+        for t in times:
+            i = bisect_right(starts, t) - 1
+            if i < 0 or t > stays[i][1]:
+                continue
+            seen.add(i)
+            a, b, entered, left = stays[i]
+            if not (entered and (t - a).total_seconds() <= D0_EDGE_S
+                    or left and (b - t).total_seconds() <= D0_EDGE_S):
+                during[i][name] = during[i].get(name, 0) + 1
+        if seen:
+            per_command.append({"command": name, "stays": len(seen),
+                                "stays_during": sum(name in during[i] for i in seen)})
+    seconds = [(s[1] - s[0]).total_seconds() for s in stays]
+    quiet = [s for s, found in zip(seconds, during) if not found]
+    longest = sorted(range(len(stays)), key=lambda i: -seconds[i])[:LONGEST_STAYS]
+    return {
+        "count": len(stays), "cut": sum(not (s[2] and s[3]) for s in stays),
+        "seconds": _spread(seconds), "total_s": round(sum(seconds), 1),
+        "without_commands": len(quiet), "without_commands_s": round(sum(quiet), 1),
+        "commands": sorted(per_command, key=lambda c: -c["stays"])[:TOP_COMMANDS],
+        "longest": [{"from": stays[i][0].strftime("%H:%M:%S"), "seconds": round(seconds[i], 1),
+                     "cut": not (stays[i][2] and stays[i][3]),
+                     "commands_during": dict(sorted(during[i].items(), key=lambda kv: -kv[1]))}
+                    for i in longest],
+    }
 
 
 def compute(path: str, capture_starts: Optional[list] = None, gaps: Optional[list] = None) -> dict:
@@ -245,6 +304,7 @@ def compute(path: str, capture_starts: Optional[list] = None, gaps: Optional[lis
         "d0_known_s": round(d0_known, 1) if d0_seconds is not None else None,
         "d0_share_pct": (round(100 * d0_seconds / d0_known, 1)
                          if d0_seconds is not None and d0_known > 0 else None),
+        "d0_stays": _d0_stays(transitions, edges, commands),
         "capture_gaps": [{"from": a.strftime("%m/%d/%Y %H:%M:%S"), "to": b.strftime("%m/%d/%Y %H:%M:%S")}
                          for a, b in sorted(gaps or ()) if a < last and b > first],
         "suspend_flow_s": _spread(flows["SUSPEND"]), "resume_flow_s": _spread(flows["RESUME"]),
@@ -256,6 +316,34 @@ def compute(path: str, capture_starts: Optional[list] = None, gaps: Optional[lis
         "roam_reasons": dict(sorted(((k, len(v)) for k, v in roams.items()), key=lambda kv: -kv[1])),
         "scan_triggers": dict(sorted(scans.items(), key=lambda kv: -kv[1])),
     }
+
+
+def _d0_stay_lines(stays: dict) -> list[str]:
+    if not stays:
+        return []
+    n, total, quiet, quiet_s = (stays[k] for k in ("count", "total_s", "without_commands", "without_commands_s"))
+    s = stays["seconds"]
+    lines = [
+        f"D0 stays: {n}, min {s['min']} s / median {s['median']} s / max {s['max']} s, total {total} s"
+        + (f" ({stays['cut']} cut by the excerpt or a capture gap)" if stays["cut"] else "")
+        + f". OS commands during them, leaving out those within {D0_EDGE_S} s of the D0 Entry or D0 Exit:",
+        f"  - none in {quiet} of {n} stays ({quiet_s} s): the log does not show an OS command holding the "
+        f"device in D0 there;",
+        f"  - some in {n - quiet} of {n} stays ({round(total - quiet_s, 1)} s)."]
+    edge = [c for c in stays["commands"] if not c["stays_during"]]
+    if edge:
+        lines.append("  - Only at the D0 Entry or D0 Exit, never during a stay: "
+                     + ", ".join(f"{c['command']} (in {c['stays']} stays)" for c in edge) + ".")
+
+    def named(found: dict) -> str:
+        top = list(found.items())[:COMMANDS_PER_STAY]
+        more = len(found) - len(top)
+        return (", ".join(f"{k} ×{v}" for k, v in top) + (f" and {more} more kinds" if more else "")
+                if top else "no OS command during it")
+    lines.append("  - Longest: " + "; ".join(
+        f"{x['from']} for {x['seconds']} s{', cut' if x['cut'] else ''} ({named(x['commands_during'])})"
+        for x in stays["longest"]) + ".")
+    return lines
 
 
 def to_text(stats: dict) -> str:
@@ -294,6 +382,7 @@ def to_text(stats: dict) -> str:
               + f", {c['first']} to {c['last']}"
               + (f", median {c['median_interval_s']} s between bursts" if c["median_interval_s"] is not None else "")
               for c in stats["top_os_commands"]]
+    lines += _d0_stay_lines(stats.get("d0_stays") or {})
     if stats["failed_completions"]:
         lines.append("Completions with a non-zero status: "
                      + ", ".join(f"{k} ×{v}" for k, v in stats["failed_completions"].items()) + ".")

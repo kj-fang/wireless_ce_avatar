@@ -620,6 +620,10 @@ def sleepstudy_plan():
     report (in the zip / folder it came in). Errors as /set_log.
     """
     data = request.get_json(silent=True) or {}
+    # Fallback for report chat before a run is saved. Set on entry, not on
+    # completion: a superseded request may finish after a newer one.
+    include_ac = data.get("include_ac") is True
+    _get_or_create_agent().nw_include_ac = include_ac
     try:
         found = sleepstudy_input.resolve(data.get("log_path") or "")
     except sleepstudy_input.InputError as exc:
@@ -633,11 +637,8 @@ def sleepstudy_plan():
     if blocked:
         return jsonify(blocked), 428
     try:
-        include_ac = data.get("include_ac") is True
         plan = sleepstudy_pipeline.plan(sleep_path, search_root=driver_log or found["search_root"],
                                         include_ac=include_ac)
-        # For questions asked before the plan is run; a run keeps it in its criteria.
-        _get_or_create_agent().nw_include_ac = include_ac
         missing = not driver_log and found["missing_driver_log"]
         return jsonify({"success": True, **plan, "report_path": sleep_path,
                         "missing_driver_log": missing})

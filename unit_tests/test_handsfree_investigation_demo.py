@@ -435,15 +435,19 @@ class TestInvestigationDemo(unittest.TestCase):
             self.assertEqual(InvestigationStore(Path(root)).load("MANUAL001").run_id, "MANUAL-RUN-2")
             self.assertTrue(any(item["decision"] == "RUN_RESUMED" for item in state["agent_decisions"]))
 
-    def test_resume_without_an_earlier_case_or_with_the_wrong_status_is_refused(self):
+    def test_resume_without_an_earlier_case_is_refused_and_a_blocked_case_takes_a_new_comment(self):
         llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Failure"}))
+        ask = json.dumps({"status": "NEED_CUSTOMER_INPUT", "reason": "No log", "missing_information": ["Log"],
+                          "next_step": "Request the log"})
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(ValueError):
                 run_manual_question("More details", Path(root), llm=llm, resume=True)
             blocked = run_manual_question("Wi-Fi disconnects", Path(root), llm=fake_llm("invalid"))
-            self.assertNotIn(blocked["state"]["status"], {"WAITING_CUSTOMER", "COMPLETED"})
-            with self.assertRaises(ValueError):
-                run_manual_question("More details", Path(root), llm=llm, resume=True)
+            self.assertEqual(blocked["state"]["status"], "BLOCKED")           # the classifier answered nonsense
+            again = run_manual_question("More details", Path(root), llm=llm, resume=True,
+                                        ask_investigation=lambda prompt: ask)
+            self.assertEqual(again["state"]["status"], "WAITING_CUSTOMER")
+            self.assertEqual(again["state"]["run_id"], "MANUAL-RUN-2")
 
     def test_manual_question_echo_can_fall_back_to_debug(self):
         llm = fake_llm(json.dumps({"route": "QUESTION", "reason": "Question"}))

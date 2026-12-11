@@ -78,10 +78,19 @@
     if (className) element.className = className;
     return element;
   }
+  let usageCost = null;   // {by_call, total_usd, unpriced_models}: sent with the result, so call lines show it afterwards
+  const money = value => `$${value < 0.01 ? value.toFixed(4) : value.toFixed(3)}`;
+  function costText(usage) {
+    if (!usageCost || !(usage.call_id in usageCost.by_call)) return '';
+    const value = usageCost.by_call[usage.call_id];
+    return value == null ? ' · cost unavailable (no price for this model)' : ` · ${money(value)}`;
+  }
   function usageLine(usage) {
     if (!usage) return '';
     const count = value => value == null ? 'unavailable' : value.toLocaleString();
-    return `${usage.model_or_deployment || usage.provider || 'Unknown model'}\nInput ${count(usage.input_tokens)} · Output ${count(usage.output_tokens)}\nTotal ${count(usage.total_tokens)} · ${usage.usage_status}`;
+    return `${usage.model_or_deployment || usage.provider || 'Unknown model'}\nInput ${count(usage.input_tokens)} · Output ${count(usage.output_tokens)}\nTotal ${count(usage.total_tokens)} · ${usage.usage_status}${costText(usage)}`
+      + (usage.cache_read_tokens || usage.cache_write_tokens
+        ? `\nCache read ${count(usage.cache_read_tokens)} · Cache write ${count(usage.cache_write_tokens)}` : '');
   }
   function showRole(role) {
     selected = role;
@@ -112,6 +121,7 @@
       }
       if (entry.formatter_usage) row.append(text('pre', `Status formatting\n${usageLine(entry.formatter_usage)}`));
       if (entry.model_usage) row.append(text('pre', entry.model_usage));
+      if (entry.agent_steps) row.append(text('pre', `Agent steps\n${entry.agent_steps.join('\n')}`));
       if (entry.event_names) row.append(text('pre', `Detected event patterns: ${entry.event_names.join(', ') || 'none'}`));
       for (const observation of entry.observations || []) {
         row.append(text('pre', `Line ${observation.source_location.line_start || 'unknown'}\n${observation.text}`));
@@ -152,10 +162,15 @@
     const calls = data.state.usage_calls || [];
     const reported = calls.reduce((total, call) => total + (call.total_tokens || 0), 0);
     const missing = calls.some(call => call.total_tokens == null);
-    $('usage-label').textContent = `${reported.toLocaleString()} reported tokens${missing ? ' · partial total' : ''}`;
+    usageCost = data.usage_cost || null;
+    const cost = !usageCost || !calls.length ? '' : usageCost.unpriced_models.length
+      ? ` · cost unavailable (no price for ${usageCost.unpriced_models.join(', ')})`
+      : ` · ${money(usageCost.total_usd)}`;
+    $('usage-label').textContent = `${reported.toLocaleString()} reported tokens${missing ? ' · partial total' : ''}${cost}`;
+    showRole(selected);
     $('run-state').textContent = data.state.status;
     // A case waiting for the customer, or finished, can take a new customer comment.
-    const resumable = ['WAITING_CUSTOMER', 'COMPLETED'].includes(data.state.status);
+    const resumable = ['WAITING_CUSTOMER', 'COMPLETED', 'BLOCKED', 'INCONCLUSIVE'].includes(data.state.status);
     $('continue-label').hidden = !resumable; $('continue-case').checked = false;
     $('run-state').className = `run-state ${data.state.status === 'COMPLETED' ? 'finished' : ''}`;
     $('round-count').querySelector('strong').textContent = `${data.state.current_round || 0} / 3`;
@@ -188,6 +203,7 @@
     nodes.forEach(node => { logs[node.dataset.role] = []; node.classList.remove('running', 'completed', 'failed'); node.querySelector('.agent-status').textContent = node.classList.contains('unavailable') ? 'Unavailable' : 'Ready'; });
     edges.forEach(path => path.classList.remove('active', 'visited'));
     $('error').hidden = true; $('result').textContent = 'Waiting for result...'; $('result').classList.add('empty');
+    usageCost = null;
     $('route-label').textContent = 'Routing pending'; $('usage-label').textContent = 'Awaiting usage';
     $('continue-label').hidden = true; $('continue-case').checked = false;
     $('evidence-details').hidden = true; $('round-count').querySelector('strong').textContent = '0 / 3';

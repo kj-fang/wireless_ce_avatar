@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import shutil
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -16,16 +18,24 @@ from .investigation_contracts import (
 from .investigation_controller import (
     apply_classification, apply_investigation_plan, apply_log_analysis, apply_question_answer,
     apply_retrieval, block_question_answer, finalize_review_draft, log_analysis_handoff,
-    finish_investigation, request_evidence, resume_with_comment, route_case,
+    finish_investigation, record_evidence_log_choice, record_log_archive_choice, request_evidence,
+    resume_with_comment, route_case, stop_for_customer,
 )
 from .investigation_echo import plan_next_step
 from .investigation_log_analyzer import (
     MAX_WIFI_LOG_CHARS, analyze_with_beacon_agent, analyze_with_formal_agent, load_beacon_skills,
 )
+from .investigation_cost import usage_cost
+from .investigation_narrowing import (
+    ANALYSIS_INPUT_TOKEN_CAP, MAX_ARCHIVE_TRIES, NO_KEYWORDS_REASON, decide_log_scope, find_trigger_time,
+    write_scoped_log,
+    flags_text, has_keywords,
+)
 from .investigation_question import answer_question, classify_input
 from .investigation_reply import reply_kind, write_customer_reply
 from .investigation_retrieval import (
-    TextSource, evaluate_text_batches, no_log_available, retrieve_log_candidate, retrieve_log_file_candidate,
+    TextSource, evaluate_text_batches, log_scope_stopped, no_log_available, retrieve_log_candidate,
+    retrieve_log_file_candidate,
     retrieve_text_evidence,
 )
 from .investigation_store import InvestigationStore
@@ -162,13 +172,19 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                         log_text: str = "", log_domain: str = "wifi", resume: bool = False,
                         case_id: str = "MANUAL001", trigger: CustomerInput | None = None,
                         source_snapshot: str | None = None, log_source=None,
-                        progress: Callable[[dict], None] | None = None) -> dict:
+                        progress: Callable[[dict], None] | None = None,
+                        narrowing: bool | None = None, case_context: bool | None = None,
+                        prompt_cache: bool | None = None,
+                        case_background: dict | None = None) -> dict:
     """Run one manual case. With resume=True the comment is a new customer comment on the case a
     previous call left in `root` (waiting for the customer or completed): a new audited run that keeps
     the earlier evidence and sees the earlier comments. `case_id`, `trigger` (the exact customer comment) and
     `source_snapshot` let the parallel runner use real case identity instead of the demo defaults.
     `log_source` (a LogSource) is the case's real decoded log: the Investigator's log requests are then
-    served from it and analyzed by Handsfree's own agent, instead of from a pasted `log_text`."""
+    served from it and analyzed by Handsfree's own agent, instead of from a pasted `log_text`.
+    `narrowing` (None = not asked, nothing is recorded) turns on Evidence's log stop-loss: the log is chosen
+    from the time written in the triggering comment and only a small window of it is analyzed (see
+    investigation_narrowing). `case_context` is recorded here; run_parallel supplies the context itself."""
     comment = comment.strip()
     if not comment:
         raise ValueError("question must not be empty")
@@ -245,9 +261,44 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                f"{len(earlier)} earlier comment(s), {len(state.evidence_items)} evidence item(s) and "
                f"{len(state.agent_decisions)} earlier decision(s) kept; round count restarts at 0",
                step="RESUMED", model_usage="NO_MODEL_CALL")
+    def halt_log_request(request, reason: str, customer_actionable: bool) -> None:
+        """Stop at Evidence: the log is not analyzed. When the customer can fix it (no time, or no log that
+        covers it) the case ends INCONCLUSIVE and asks them; otherwise it is BLOCKED (internal)."""
+        nonlocal state
+        if customer_actionable:
+            state = persist(apply_retrieval(state, request.request_id, no_log_available(
+                state, request, case_id=state.case_id, reason=reason)))
+            state = persist(stop_for_customer(state, reason))
+            status = "NOT_FOUND"
+        else:
+            state = persist(apply_retrieval(state, request.request_id, log_scope_stopped(
+                state, request, case_id=state.case_id, reason=reason)))
+            status = "PARTIAL"
+        report("EVIDENCE_RETRIEVAL", "failed", reason, search_status=status, model_usage="NO_MODEL_CALL",
+               stopped_before_analysis=True, asks_customer=customer_actionable)
+
     def file_log_step(request) -> None:
         """One Investigator log request, served from the case's real decoded log."""
         nonlocal state
+        customer_time = None
+        scope = None
+        if narrowing:
+            customer_time = find_trigger_time(comment)
+            if not customer_time:
+                halt_log_request(request, "The comment that triggered this analysis states no time (to the minute), "
+                                 "so no log was chosen or downloaded. Please provide the exact date and time "
+                                 "the issue occurred, matching the attached logs.", True)
+                return
+            if not has_keywords(request.search_hints):
+                halt_log_request(request, NO_KEYWORDS_REASON, False)
+                return
+            found, note = log_source.select_archive_for_time(customer_time, max_tries=MAX_ARCHIVE_TRIES)
+            state = persist(record_evidence_log_choice(state, note, log_source.active_archive))
+            report("EVIDENCE_RETRIEVAL", "completed" if found else "failed", note, step="ARCHIVE_CHOICE",
+                   model_usage="NO_MODEL_CALL", customer_time=customer_time)
+            if not found:
+                halt_log_request(request, note, True)
+                return
         asked = request.log_capture_id or ""
         if asked:
             report("EVIDENCE_RETRIEVAL", "started",
@@ -263,6 +314,13 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
             report("EVIDENCE_RETRIEVAL", "completed", reason, search_status="NOT_FOUND",
                    model_usage="NO_MODEL_CALL")
             return
+        if narrowing:
+            scope = decide_log_scope(search_hints=request.search_hints, log_time_hint=request.log_time_hint,
+                                     customer_time=customer_time, log_path=capture.log_path,
+                                     align=log_source.align_time)
+            if not scope.ok:
+                halt_log_request(request, scope.reason, scope.customer_actionable)
+                return
         facts = log_source.facts(capture)
         retrieval = retrieve_log_file_candidate(
             state, request, case_id=state.case_id,
@@ -270,23 +328,46 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         state = persist(apply_retrieval(state, request.request_id, retrieval))
         candidate = retrieval.log_candidates[0]
         report("EVIDENCE_RETRIEVAL", "completed",
-               f"Found the case log: capture {capture.capture_id} ({facts.lines:,} lines)",
+               f"Found the case log: capture {capture.capture_id}, trace file "
+               f"{os.path.basename(capture.etl_path)} (decoded to {os.path.basename(capture.log_path)}, "
+               f"{facts.lines:,} lines)"
+               + (f". {scope.reason}" if scope else ""),
                model_usage="NO_MODEL_CALL", evidence_id=candidate.evidence_id,
-               source_reference=candidate.source_reference)
+               source_reference=candidate.source_reference,
+               **({"window_lines": scope.window_lines, "window_center": scope.center_source,
+                   "window_time": scope.issue_time} if scope else {}))
         handoff = log_analysis_handoff(state, candidate.evidence_id)
         report("LOG_ANALYZER", "started", handoff.analysis_objective,
                source_reference=handoff.source_reference, evidence_id=handoff.evidence_id)
+        scoped_dir = None
+        scoped = None
+        agent_steps: list[str] = []
         try:
+            if scope and scope.keep:
+                # The excerpt is cut from the complete original log for this request's keywords every time.
+                scoped_dir = tempfile.mkdtemp(prefix="beacon_scoped_log_")
+                excerpt = os.path.join(scoped_dir, os.path.basename(capture.log_path))
+                write_scoped_log(capture.log_path, list(scope.keep), excerpt)
+                scoped = (excerpt, list(scope.keep))
             log_output, log_usage = analyze_with_formal_agent(
-                log_source, capture, handoff, state, llm, request=request)
-        except Exception:
+                log_source, capture, handoff, state, llm, request=request,
+                time_hint=scope.issue_time if scope else None,
+                input_token_cap=ANALYSIS_INPUT_TOKEN_CAP if scope else None, trace=agent_steps,
+                **({"prompt_cache": True} if prompt_cache else {}),
+                **({"scoped": scoped} if scoped else {}))
+        except Exception as error:
+            import traceback
+            traceback.print_exc()          # the cause stays in the server log; it is not shown to the customer
             log_usage = []
             log_output = LogAnalyzerOutput(
                 schema_version="1", case_id=state.case_id, run_id=state.run_id,
                 handoff_id="log-agent-error", state_revision=state.revision,
                 role="LOG_ANALYZER", status="ERROR",
-                reason="The Beacon Log Agent could not process this log.",
+                reason=f"The Beacon Log Agent could not process this log ({type(error).__name__}).",
             )
+        finally:
+            if scoped_dir:
+                shutil.rmtree(scoped_dir, ignore_errors=True)
         state = persist(apply_log_analysis(state, log_output, usage_calls=log_usage))
         finding = log_output.finding
         report("LOG_ANALYZER", "completed" if log_output.status == "COMPLETE" else "failed",
@@ -296,10 +377,17 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                interpretations=finding.interpretations if finding else [],
                unknowns=finding.unknowns if finding else [],
                usage_calls=[item.model_dump(mode="json") for item in log_usage],
-               model_usage=None if log_usage else "NO_MODEL_CALL")
+               model_usage=None if log_usage else "NO_MODEL_CALL",
+               **({"agent_steps": agent_steps} if agent_steps else {}))
 
+    if narrowing is not None or case_context is not None:
+        report("ORCHESTRATOR", "completed", flags_text(bool(narrowing), bool(case_context),
+                                                      None if prompt_cache is None else bool(prompt_cache)),
+               step="SWITCHES",
+               model_usage="NO_MODEL_CALL", narrowing=bool(narrowing), case_context=bool(case_context))
     report("ORCHESTRATOR", "started", "Classifying the latest customer comment")
-    classification = classify_input(state, llm)
+    background = case_background if case_context else None
+    classification = classify_input(state, llm, **({"background": background} if background else {}))
     decision = classification.decision
     state = persist(apply_classification(state, decision.route if decision else None, classification.usage,
                                          reason=decision.reason if decision else classification.error))
@@ -320,11 +408,31 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                answer=result.output.answer if result.output else "",
                usage=result.usage.model_dump(mode="json"),
                formatter_usage=result.formatter_usage.model_dump(mode="json") if result.formatter_usage else None)
+    if narrowing and log_source is not None and state.status == "INVESTIGATING":
+        # Evidence Retrieval chooses the archive from the customer's time when the first log request arrives.
+        if not (log_source.captures or log_source.attachments):
+            log_source = None
+            if "LOG_FILE" in available_types:
+                available_types.remove("LOG_FILE")
+                source_counts.pop("LOG_FILE", None)
+    elif log_source is not None and state.status == "INVESTIGATING":
+        # Only a case that needs debugging pays for choosing (and, if needed, downloading) the log archive.
+        report("ORCHESTRATOR", "started", "Choosing the log archive for the investigation", step="ARCHIVE_CHOICE")
+        note = log_source.ensure_ready()
+        state = persist(record_log_archive_choice(state, note, log_source.active_archive))
+        report("ORCHESTRATOR", "completed", note, step="ARCHIVE_CHOICE", model_usage="NO_MODEL_CALL")
+        if not log_source.captures:                      # nothing could be prepared: text sources only
+            log_source = None
+            if "LOG_FILE" in available_types:
+                available_types.remove("LOG_FILE")
+                source_counts.pop("LOG_FILE", None)
     while state.status == "INVESTIGATING":
         report("INVESTIGATION", "started", "Asking Echo to select the next investigation action")
         plan = plan_next_step(state, ask=ask_investigation, available_source_types=tuple(available_types),
                               available_source_counts=source_counts,
-                              log_inventory=log_source.inventory() if log_source is not None else None)
+                              log_inventory=log_source.inventory() if log_source is not None else None,
+                              **({"case_background": background} if background else {}),
+                              **({"log_narrowing": True} if narrowing else {}))
         state = persist(apply_investigation_plan(state, plan.output, plan.usage))
         report("INVESTIGATION", "failed" if plan.output.status == "BLOCKED" else "completed",
                plan.output.reason, next_step=plan.output.next_step, usage=plan.usage.model_dump(mode="json"))
@@ -405,7 +513,9 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
     reply = None
     kind = reply_kind(state)
     if kind is not None:
-        what = "answer" if kind == "ANSWER" else "request for information"
+        what = "answer" if kind == "ANSWER" else (
+            "explanation of what the log showed" if kind == "FOLLOW_UP" and state.log_findings
+            else "request for information")
         report("ORCHESTRATOR", "started", f"Writing a customer-safe {what} from the validated result",
                step="WRITING_REPLY")
         reply = write_customer_reply(state, llm)
@@ -425,6 +535,7 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         "classification_reason": decision.reason if decision else classification.error,
         "final_route": state.route, "events": events, "state": state.model_dump(mode="json"),
         "reviewer_draft": state.review_draft.body, "review_required": state.review_draft.review_required,
+        "usage_cost": usage_cost(state.model_dump(mode="json").get("usage_calls")),
     }
 
 

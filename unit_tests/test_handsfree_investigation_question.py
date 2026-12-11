@@ -58,6 +58,22 @@ class TestQuestionAdapters(unittest.TestCase):
         self.assertIsNone(result.decision)
         self.assertEqual(result.usage.status, "FAILED")
 
+    def test_a_failed_classifier_call_says_what_the_model_service_answered(self):
+        class ModelRejected(Exception):
+            pass
+
+        def reject(**kwargs):
+            raise ModelRejected("The model `claude-sonnet-5-5`\n  does not exist " + "x" * 400)
+        llm = fake_llm("", model="claude-sonnet-5-5")
+        llm.client.chat.completions.create = reject
+        result = classify_input(make_state(), llm)
+        self.assertIsNone(result.decision)
+        self.assertTrue(result.error.startswith("Classifier unavailable (claude-sonnet-5-5): ModelRejected: "))
+        self.assertIn("does not exist", result.error)
+        self.assertNotIn("\n", result.error)                          # one readable line
+        self.assertLess(len(result.error), 300)                       # bounded
+        self.assertEqual(result.usage.model_or_deployment, "claude-sonnet-5-5")
+
     def test_classifier_accepts_fenced_json_but_not_extra_prose(self):
         content = '{"route":"QUESTION","reason":"documentation"}'
         result = classify_input(make_state(), fake_llm("```json\n" + content + "\n```"))

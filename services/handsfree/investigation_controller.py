@@ -49,6 +49,9 @@ def _echo_lines(state: CaseState, *, include_answer: bool = True) -> list[str]:
     return lines
 
 
+MAX_DRAFT_LOG_LINES = 40     # verified log lines per analysis shown in the draft; the state keeps them all
+
+
 def _investigation_sections(state: CaseState) -> list[tuple[str, str]]:
     """Reviewer-facing findings (evidence and log observations) as (title, body) pairs."""
     sections: list[tuple[str, str]] = []
@@ -72,11 +75,15 @@ def _investigation_sections(state: CaseState) -> list[tuple[str, str]]:
         sections.append(("Possible causes (hypotheses from Echo, checked only against case evidence; "
                          "not a root-cause diagnosis):", "\n".join(lines)))
     if state.log_findings:
-        observations = [
-            f"[{finding.evidence_id} line {observation.source_location.line_start or 'unknown'}] "
-            f"{observation.text.split('Source excerpt:', 1)[0].strip()}"
-            for finding in state.log_findings for observation in finding.observations
-        ]
+        observations = []
+        for finding in state.log_findings:
+            for observation in finding.observations[:MAX_DRAFT_LOG_LINES]:
+                observations.append(f"[{finding.evidence_id} line {observation.source_location.line_start or 'unknown'}] "
+                                    f"{observation.text.split('Source excerpt:', 1)[0].strip()}")
+            hidden = len(finding.observations) - MAX_DRAFT_LOG_LINES
+            if hidden > 0:
+                observations.append(f"[{finding.evidence_id}] ... and {hidden} more verified line(s) kept in the saved "
+                                    "case state")
         sections.append(("Log observations (source-backed; not a root-cause diagnosis):",
                          "\n".join(observations) or "No supported event patterns detected."))
         sections.append(("Log-analysis limitations:", "\n".join(
@@ -104,15 +111,20 @@ def _customer_draft_parts(state: CaseState, kind: str, reply) -> list[str]:
     else:
         from .investigation_reply import MANUAL_REQUEST, request_items
         body = MANUAL_REQUEST
+        findings = reply is not None and getattr(reply, "kind", "") == "FINDINGS"
         if text:
-            # The fixed handsfree fallback already carries its own lead-in.
-            body = text if text.startswith("To continue") else (
+            # The fixed handsfree fallback already carries its own lead-in; a findings reply stands on its own.
+            body = text if (findings or text.startswith("To continue")) else (
                 "To continue, we need some additional information:\n\n" + text)
         customer = [composer.AI_MARKER, "", "Hello,", "", "Thank you for reporting this issue.", "",
                     body, "", "Thank you!"]
         items = request_items(state)
         internal = [*_REVIEW_NOTES, "", "Original customer message:", state.customer_input.text]
-        if kind == "FOLLOW_UP":
+        if kind == "FOLLOW_UP" and findings:
+            internal.extend(["", "Customer reply: an explanation of what the log showed, written from the "
+                                 "verified log lines only; the investigation ended without a confirmed cause. "
+                                 "Check it against the findings below before sending."])
+        elif kind == "FOLLOW_UP":
             internal.extend(["", "Customer request: handsfree's fixed information request, used because the "
                                  "investigation ended without a conclusion. The internal findings below are "
                                  "not for the customer."])
@@ -232,15 +244,17 @@ def _new_run(state: CaseState, run_id: str, decision: str, reason: str, **change
 
 def resume_with_comment(state: CaseState, comment: CustomerInput, *, run_id: str,
                         source_snapshot: str) -> CaseState:
-    """A new customer comment arrived for a case that was waiting for the customer or had finished.
+    """A new customer comment arrived for a case that was waiting for the customer or had stopped
+    (completed, blocked or inconclusive): a stopped run must never keep a case from taking a later comment,
+    for example a run that was BLOCKED only because the model service was down.
 
     The new comment becomes the trigger and the old one moves to previous_inputs. An identical comment
     (same ID and text) is refused; an edited one counts as new. The source snapshot must change, which
     also lets earlier evidence requests be asked again against the new sources."""
     state = CaseState.model_validate(state)
     comment = CustomerInput.model_validate(comment)
-    if state.status not in {"WAITING_CUSTOMER", "COMPLETED"}:
-        raise InvalidTransition("only a case waiting for the customer or already completed can take a new comment")
+    if state.status not in {"WAITING_CUSTOMER", "COMPLETED", "BLOCKED", "INCONCLUSIVE"}:
+        raise InvalidTransition("only a case waiting for the customer or one whose run has stopped can take a new comment")
     if (comment.comment_id, comment.text) in {(item.comment_id, item.text)
                                               for item in [state.customer_input, *state.previous_inputs]}:
         raise InvalidTransition("this customer comment was already handled")
@@ -261,6 +275,40 @@ def retry_run(state: CaseState, *, run_id: str, reason: str) -> CaseState:
     if not isinstance(reason, str) or not reason.strip():
         raise InvalidTransition("a retry requires a reason")
     return _new_run(state, run_id, "RUN_RETRIED", reason.strip())
+
+
+def record_log_archive_choice(state: CaseState, note: str, archive: str = "") -> CaseState:
+    """Audit which archive's log the investigation reads and why. It can differ from the archive Handsfree's
+    own analysis used: the investigation prefers the upload closest to the comment that triggered it."""
+    state = CaseState.model_validate(state)
+    if state.status != "INVESTIGATING":
+        raise InvalidTransition("the log archive is chosen while investigating")
+    if not isinstance(note, str) or not note.strip():
+        raise InvalidTransition("the choice of log archive needs an explanation")
+    decision = AgentDecision(
+        decision_id=f"log-archive-{uuid.uuid4().hex}", agent="ORCHESTRATOR",
+        input_reference=f"{state.case_id}@{state.revision}", decision="LOG_ARCHIVE_CHOSEN", reason=note.strip(),
+        output_reference=archive.strip() or state.case_id, timestamp=datetime.now(timezone.utc),
+        state_revision=state.revision,
+    )
+    return _update(state, agent_decisions=[*state.agent_decisions, decision])
+
+
+def record_evidence_log_choice(state: CaseState, note: str, archive: str = "") -> CaseState:
+    """Audit that Evidence Retrieval chose (or failed to find) the archive whose log covers the time the
+    customer gave. Same record as record_log_archive_choice, made while a log request is being served."""
+    state = CaseState.model_validate(state)
+    if state.status != "RETRIEVING":
+        raise InvalidTransition("Evidence Retrieval chooses the log archive while retrieving")
+    if not isinstance(note, str) or not note.strip():
+        raise InvalidTransition("the choice of log archive needs an explanation")
+    decision = AgentDecision(
+        decision_id=f"log-archive-{uuid.uuid4().hex}", agent="EVIDENCE_RETRIEVAL",
+        input_reference=f"{state.case_id}@{state.revision}", decision="LOG_ARCHIVE_CHOSEN", reason=note.strip(),
+        output_reference=archive.strip() or state.case_id, timestamp=datetime.now(timezone.utc),
+        state_revision=state.revision,
+    )
+    return _update(state, agent_decisions=[*state.agent_decisions, decision])
 
 
 def _update(state: CaseState, **changes) -> CaseState:
@@ -507,6 +555,19 @@ def finish_investigation(state: CaseState, result: InvestigationOutput) -> CaseS
                    confirmed_facts=[*state.confirmed_facts, *result.confirmed_facts],
                    inferences=[*state.inferences, *result.inferences],
                    missing_information=[*state.missing_information, *result.missing_information])
+
+
+def stop_for_customer(state: CaseState, reason: str) -> CaseState:
+    """The log cannot be analyzed until the customer supplies something (a time, or a log that covers it).
+    The case ends INCONCLUSIVE with the gap recorded, so the debug follow-up reply asks for it. Distinct from
+    BLOCKED, which is a service-side stop that never reaches the customer."""
+    if state.status != "INVESTIGATING":
+        raise InvalidTransition("asking the customer for log information requires an investigating case")
+    reason = " ".join(str(reason or "").split())
+    if not reason:
+        raise InvalidTransition("a reason is required")
+    return _update(state, status="INCONCLUSIVE", stop_reason=reason,
+                   missing_information=[*state.missing_information, reason])
 
 
 def _hypothesis_status(support: list[str], contradict: list[str], evidence: dict) -> tuple[str, str]:

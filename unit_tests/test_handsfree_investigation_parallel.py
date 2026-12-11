@@ -70,6 +70,27 @@ class TestParallel(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertIsNone(result)
 
+    def test_a_run_that_stops_before_any_result_keeps_the_reason_for_the_replay_page(self):
+        from services.handsfree.investigation_controller import InvalidTransition
+        from services.handsfree.investigation_parallel import replay_error
+
+        def refused(text, root, **kw):
+            raise InvalidTransition("only a case waiting for the customer can take a new comment")
+        self.run_case([CUSTOMER_1], runner=refused)
+        self.assertEqual(replay_error(self.root, "01090001"),
+                         "InvalidTransition: only a case waiting for the customer can take a new comment")
+        self.assertIn("stopped (InvalidTransition: only a case waiting", self.messages[-1])
+
+    def test_an_unexpected_error_is_named_by_type_only_never_by_its_message(self):
+        from services.handsfree.investigation_parallel import replay_error
+
+        def leaking(text, root, **kw):
+            raise RuntimeError("401 for https://gateway.invalid with token sk-secret-123")
+        self.run_case([CUSTOMER_1], runner=leaking)
+        self.assertEqual(replay_error(self.root, "01090001"), "RuntimeError")
+        self.assertNotIn("sk-secret-123", " ".join(self.messages))
+        self.assertEqual(replay_error(self.root, "NOSUCHCASE"), "")
+
     def test_a_case_never_run_has_nothing_to_replay(self):
         self.assertEqual(load_replay(self.root, "NOSUCHCASE"), ([], None))
 

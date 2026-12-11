@@ -26,6 +26,20 @@ class TestNewestAttachments(unittest.TestCase):
         items = [attachment("a.zip", ""), attachment("b.zip", "12/01/2026 10:00"), attachment("c.7z", "not a date")]
         self.assertEqual([row["name"] for row in newest_attachments(items)], ["b.zip", "a.zip", "c.7z"])
 
+    def test_a_stamp_with_an_offset_is_compared_in_utc_like_handsfrees_own_parser(self):
+        items = [attachment("late_in_utc.zip", "2026-12-07 14:00:00"),            # IPS: UTC, no zone written
+                 attachment("early_in_utc.zip", "2026-12-07T20:49:24+08:00")]    # = 12:49 UTC, earlier
+        self.assertEqual([row["name"] for row in newest_attachments(items)], ["late_in_utc.zip", "early_in_utc.zip"])
+        self.assertEqual(newest_attachments(items)[1]["uploaded"], "2026-12-07 12:49")
+        self.assertEqual(newest_attachments([attachment("a.zip", "2026-12-04 06:29:04")])[0]["uploaded"],
+                         "2026-12-04 06:29")                                      # stamps with seconds parse too
+
+    def test_the_ordering_agrees_with_handsfrees_own_choice_of_archive(self):
+        from services.handsfree.runner import _pick_latest_archive
+        items = [attachment("WRT.zip", "2026-12-04 05:00:00"), attachment("WRT_2.zip", "2026-12-04 06:29:04"),
+                 attachment("old.7z", "2026-12-01 10:00:00"), attachment("later_offset.zip", "2026-12-04T15:00:00+08:00")]
+        self.assertEqual(newest_attachments(items)[0]["name"], _pick_latest_archive(items)[0])
+
     def test_every_supported_archive_type_and_missing_lists(self):
         items = [attachment("a.ZIP", "12/01/2026 10:00"), attachment("b.rar", "12/02/2026 10:00"),
                  attachment("c.7z", "12/03/2026 10:00")]

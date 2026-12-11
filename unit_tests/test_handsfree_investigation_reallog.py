@@ -244,6 +244,7 @@ class TestFormalAgentAnalysis(TempFiles):
         self.assertEqual(output.status, "COMPLETE")
         self.assertTrue(seen["objective"].startswith("Operating channel"))
         self.assertIn("Look for: disconnect", seen["objective"])
+        self.assertIn("read_log_lines", seen["objective"])                      # told when the raw-line tool fits
         self.assertEqual((seen["time_hint"] if "time_hint" in seen else seen["issue_time"]),
                          "12/01/2026 10:02:01")
         self.assertEqual(seen["domain"], "wifi")
@@ -267,6 +268,29 @@ class TestFormalAgentAnalysis(TempFiles):
         self.assertTrue(any("unverified" in item for item in finding.unknowns))
         self.assertTrue(any("CAP_A" in item for item in finding.unknowns))
         self.assertEqual(finding.interpretations, ["Findings"])
+
+    def test_a_long_cited_list_is_kept_up_to_the_cap_and_the_draft_shows_only_the_first_forty(self):
+        from services.handsfree.investigation_controller import _investigation_sections, apply_log_analysis
+        lines = [f"{number:05d} some event" for number in range(1, 301)]
+        rows = [{"lineNumber": number, "text": lines[number - 1]} for number in range(1, 261)]       # 260 cited
+
+        def analyze(**kwargs):
+            kwargs["client"].chat.completions.create(model="m", messages=[{"role": "user", "content": "x"}])
+            return {"type": "report", "data": {"markdown_summary": "Findings"}, "key_log_rows": rows}
+
+        source = self.make_source(analyze=analyze)
+        Path(source.capture("CAP_A").log_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        state, running, handoff = self.analyzing(source)
+        output, usage = analyze_with_formal_agent(source, source.capture("CAP_A"), handoff, state,
+                                                  self.llm([]), request=running)
+        self.assertEqual((output.status, len(output.finding.observations)), ("COMPLETE", 200))
+        self.assertEqual(output.finding.observations[-1].source_location.line_start, 200)
+        self.assertEqual(len([item for item in output.finding.unknowns if "left out" in item]), 0)
+        after = apply_log_analysis(state, output, usage_calls=usage)
+        body = dict(_investigation_sections(after))["Log observations (source-backed; not a root-cause diagnosis):"]
+        self.assertEqual(body.count(" line "), 40)
+        self.assertIn("and 160 more verified line(s) kept in the saved case state", body)
+        self.assertEqual(len(after.log_findings[0].observations), 200)                              # the state keeps all
 
     def test_nothing_verifiable_makes_the_result_partial(self):
         report = {"type": "report", "data": {"markdown_summary": "Findings"},

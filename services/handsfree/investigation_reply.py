@@ -8,8 +8,12 @@ copying them:
 * Customer must supply more information -> Claude rewrites the internal "missing information" notes
   (rules modelled on the question rewrite). With nothing to rewrite, composer._INFO_ASKS' fixed text
   is used and no model is called.
-* A DEBUG investigation that ends INCONCLUSIVE (round limit, repeated request, no new evidence) ->
-  composer._INFO_ASKS fixed text asking for the issue time and reproduction steps; no model call.
+* A DEBUG investigation that ends INCONCLUSIVE with log observations -> Claude explains to the customer
+  what the log showed (only what the verified lines say, no root cause) and asks for nothing the customer
+  already gave. One model call, written from the verified observations.
+* A DEBUG investigation that ends INCONCLUSIVE without any log observation (round limit, repeated
+  request, no new evidence) -> composer._INFO_ASKS fixed text asking for the issue time and
+  reproduction steps; no model call.
 * DEBUG that is BLOCKED / everything else -> no customer text. Handsfree analysis drafts stay
   Private-to-Intel.
 
@@ -49,11 +53,20 @@ REQUEST_REWRITE_RULES = (
 )
 
 
+FINDINGS_SYSTEM = ("You are an Intel Wireless support engineer. Write a factual, customer-safe reply that "
+                   "explains what the customer's own log shows, without claiming a root cause.")
+MAX_FINDING_LINES = 40
+MAX_FINDING_CHARS = 220
+_SIGNIFICANT = ("[error]", "fatal", "assert", "sw_error", "disconnect", "failure", "failed", "pldr",
+                "timeout", "different than")
+
+
 @dataclass(frozen=True)
 class ReplyResult:
     text: str
     usage: ModelCallUsage | None = None
     error: str = ""
+    kind: str = ""          # "FINDINGS" when the text explains what the log showed
 
 
 def _composer():
@@ -75,6 +88,56 @@ def reply_kind(state: CaseState) -> str | None:
     if state.route == "DEBUG_REQUIRED" and state.status == "INCONCLUSIVE":
         return "FOLLOW_UP"
     return None
+
+
+def findings_lines(state: CaseState) -> list[str]:
+    """The log lines the analysis cited and the program verified against the log, de-duplicated, in log order,
+    at most MAX_FINDING_LINES of them: the lines that look like a failure first, then the earliest others."""
+    seen: dict[str, int] = {}
+    for finding in state.log_findings:
+        for observation in finding.observations:
+            text = " ".join(observation.text.split())[:MAX_FINDING_CHARS]
+            line = observation.source_location.line_start or 0
+            if text and text not in seen:
+                seen[text] = line
+    ordered = sorted(seen.items(), key=lambda item: item[1])
+    chosen = [item for item in ordered if any(mark in item[0].lower() for mark in _SIGNIFICANT)]
+    chosen = chosen[:MAX_FINDING_LINES]
+    if len(chosen) < MAX_FINDING_LINES:
+        rest = [item for item in ordered if item not in chosen]
+        chosen = chosen + rest[:MAX_FINDING_LINES - len(chosen)]
+    return [text for text, _ in sorted(chosen, key=lambda item: item[1])]
+
+
+FINDINGS_RULES = (
+    "Write the reply to the customer's IPS comment from the verified log lines below.\n"
+    "Rules:\n"
+    "- Explain in plain language what the log shows around the time the customer reported: what happened, "
+    "in order, with the times as they appear in the lines. Use only what the lines show. You may quote a "
+    "message or code exactly as written; do not explain what a code or register value means unless the line "
+    "itself says it.\n"
+    "- Say clearly that this is a preliminary reading of the log and that the cause is not yet confirmed. Do "
+    "not state a root cause, a hardware fault, a defect, or who is responsible.\n"
+    "- Say what the investigation did NOT establish, using the notes below, in the customer's terms.\n"
+    "- Do not ask the customer for the date, time or reproduction steps they already gave. Ask for nothing "
+    "unless it is something only the customer can supply and the notes below say it is needed.\n"
+    "- Do not promise a fix or a date. You may say that the findings need further engineering review.\n"
+    "- Remove internal case numbers, evidence ids, line numbers, tool or agent names (Echo, Beacon, "
+    "Investigator, Log Analyzer) and reviewer-only wording.\n"
+    "- IPS does not support Markdown. Return plain text only: short paragraphs, no bold, headings, bullets, "
+    "code fences, links or tables. Do not add a greeting or a closing line.\n\n"
+)
+
+
+def build_findings_prompt(state: CaseState, lines: list[str]) -> str:
+    notes = []
+    if state.stop_reason:
+        notes.append(state.stop_reason)
+    notes.extend(state.missing_information)
+    return (FINDINGS_RULES + f"Customer comment:\n{state.customer_input.text[:4000]}\n\n"
+            "Verified log lines (the customer's own log, in order):\n" + "\n".join(lines) + "\n\n"
+            "Notes on what the investigation established and did not establish (internal wording):\n"
+            + "\n".join(f"- {item}" for item in notes if item))
 
 
 def request_items(state: CaseState) -> list[str]:
@@ -130,7 +193,17 @@ def write_customer_reply(state: CaseState, llm) -> ReplyResult:
     if kind is None:
         return ReplyResult("")
     if kind == "FOLLOW_UP":
-        return ReplyResult(_fixed_request_text("issue_time", "repro_steps"))
+        lines = findings_lines(state)
+        if not lines:
+            return ReplyResult(_fixed_request_text("issue_time", "repro_steps"))
+        try:
+            content, usage = _call(state, llm, build_findings_prompt(state, lines), FINDINGS_SYSTEM)
+        except ReplyCallFailed as failure:
+            return ReplyResult("", failure.usage, f"Model call error: {failure}")
+        text = _composer()._ips_question_text(clean_rewritten_answer(content)) if isinstance(content, str) else ""
+        if not text:
+            return ReplyResult("", usage, "The rewrite returned an empty reply")
+        return ReplyResult(text, usage, kind="FINDINGS")
     question = state.customer_input.text[:4000]
     if kind == "ANSWER":
         # Like handsfree, only a successfully ANSWERED question is rewritten.

@@ -8,6 +8,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Callable, Optional
 
+from services.chatbot.engine import raw_log_reader
 from services.chatbot.engine.report_quality import _shared_prompt
 from utils.assert_code_utils import lookup_assert_code
 from utils.softAP_supported_channel import softAP_supported_channel
@@ -292,7 +293,12 @@ TOOLS: tuple[Tool, ...] = (
     Tool("softAP_supported_channel", _run_softap_supported_channel,
          _schema_softap_supported_channel),
     Tool("submit_final_report", _run_submit_final_report, _schema_submit_final_report),
+    Tool(raw_log_reader.TOOL_NAME, raw_log_reader.run, raw_log_reader.schema),
 )
+
+# Tools that exist in the registry but are offered only to an agent whose policy opts in
+# (AgentCapabilityPolicy.raw_line_reader). Every existing profile leaves it off and keeps its old menu.
+OPT_IN_TOOLS: frozenset[str] = frozenset({raw_log_reader.TOOL_NAME})
 
 TOOLS_BY_NAME: dict[str, Tool] = {t.name: t for t in TOOLS}
 TOOL_NAMES: frozenset[str] = frozenset(TOOLS_BY_NAME)
@@ -447,6 +453,8 @@ class ToolExecutionMixin:
         gates now read the same registry, so they cannot disagree.
         """
         if tool_name in self.capabilities.disabled_tools:
+            return f"{tool_name} is not available for {self.capabilities.profile} log analysis."
+        if tool_name in OPT_IN_TOOLS and not getattr(self.capabilities, "raw_line_reader", False):
             return f"{tool_name} is not available for {self.capabilities.profile} log analysis."
 
         tool = TOOLS_BY_NAME.get(tool_name)
@@ -791,5 +799,6 @@ class ToolExecutionMixin:
             for tool in TOOLS
             if tool.schema is not None
             and tool.name not in self.capabilities.disabled_tools
+            and (tool.name not in OPT_IN_TOOLS or getattr(self.capabilities, "raw_line_reader", False))
         ]
 

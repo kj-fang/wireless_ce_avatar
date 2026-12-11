@@ -57,8 +57,9 @@ class _AnthropicUsageAdapter:
         #
         # Deliberately kept OUT of prompt_tokens/total_tokens: those feed the
         # MAX_TOKENS_PER_STEP throttle, and folding cache counts in would change
-        # when that trips. Prompt caching is currently off (no cache_control is
-        # set anywhere), so these read 0 until it is enabled.
+        # when that trips. Prompt caching is off unless a caller passes
+        # cache_prompt=True to create() (the multi-agent log analysis does), so
+        # these read 0 otherwise.
         self.cache_read_input_tokens = getattr(usage, "cache_read_input_tokens", 0) or 0
         self.cache_creation_input_tokens = getattr(usage, "cache_creation_input_tokens", 0) or 0
 
@@ -212,13 +213,43 @@ def _convert_messages_to_anthropic(messages):
 
     return system, converted
 
+def _mark_cache_breakpoints(params: dict) -> None:
+    """Ask Anthropic to cache the request's fixed beginning: the system prompt (which follows the tool
+    definitions in the cache order) and everything up to the newest message. A later call that starts with the
+    same content reads it back at a tenth of the input price instead of paying for it again. Two of the four
+    allowed breakpoints are used. Anything that cannot carry a marker (empty text) is left alone."""
+    mark = {"type": "ephemeral"}
+    system = params.get("system")
+    if isinstance(system, str) and system.strip():
+        params["system"] = [{"type": "text", "text": system, "cache_control": dict(mark)}]
+    messages = params.get("messages") or []
+    if not messages or not isinstance(messages[-1], dict):
+        return
+    last = dict(messages[-1])
+    content = last.get("content")
+    if isinstance(content, str):
+        blocks = [{"type": "text", "text": content}] if content.strip() else None
+    elif isinstance(content, list) and content:
+        blocks = [dict(block) if isinstance(block, dict) else block for block in content]
+    else:
+        blocks = None
+    if not blocks or not isinstance(blocks[-1], dict):
+        return
+    tail = blocks[-1]
+    if tail.get("type") == "text" and not str(tail.get("text") or "").strip():
+        return
+    tail["cache_control"] = dict(mark)
+    last["content"] = blocks
+    params["messages"] = list(messages[:-1]) + [last]
+
+
 class _AnthropicCompletions:
     def __init__(self, adapter):
         self._adapter = adapter
 
     def create(self, model, messages, temperature=1.0, top_p=1.0,
                max_tokens=1024, frequency_penalty=None, presence_penalty=None,
-               tools=None, tool_choice=None, **kwargs):
+               tools=None, tool_choice=None, cache_prompt=False, **kwargs):
 
         system, filtered = _convert_messages_to_anthropic(messages)
 
@@ -256,6 +287,9 @@ class _AnthropicCompletions:
                 tc = {"type": "auto"}
             if tc is not None:
                 params["tool_choice"] = tc
+
+        if cache_prompt:
+            _mark_cache_breakpoints(params)
 
         # Retry loop: transparently rotate to the next pool token when the
         # current one hits its daily cost cap OR the gateway refuses the token

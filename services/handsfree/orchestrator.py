@@ -222,7 +222,7 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
         trial = bool(store.load_config().get("trial_mode"))
     trial = bool(trial)
 
-    if analysis.mode == "unsupported":
+    if analysis.mode in ("unsupported", "investigation_only"):
         store.mark_skipped(case_nbr, analysis.error, owner_name=owner_name)
         store.record_skipped(case_nbr=case_nbr, case_id=case_id or analysis.case_id,
                              subject=subject or analysis.subject,
@@ -236,7 +236,7 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
         # would rewrite the record of an earlier one.
         run_stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(started))
         _track_processed({"draft_id": f"{case_nbr}__skipped_{run_stamp}", "case_nbr": case_nbr,
-                          "mode": "unsupported", "source": source, "owner_name": owner_name,
+                          "mode": analysis.mode, "source": source, "owner_name": owner_name,
                           "trial": trial},
                          outcome="skipped", primary=True, started=started)
         return None

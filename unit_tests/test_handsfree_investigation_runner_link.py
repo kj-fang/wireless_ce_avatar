@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from services.chatbot.engine.system import AgentCapabilityPolicy
 from services.handsfree import investigation_parallel
 from services.handsfree.investigation_logsource import LogCapture
 from services.handsfree.runner import CaseAnalysis, HandsfreeRunner
@@ -15,6 +16,7 @@ class FakeAgent:
         self.primed = {}
         self.messages = []
         self.current_log_path = ""
+        self.capabilities = AgentCapabilityPolicy()
 
     def prime_with_context(self, **kwargs):
         self.primed = kwargs
@@ -46,6 +48,12 @@ class TestDirectedAnalysis(unittest.TestCase):
         self.assertTrue(self.agent.primed["description"].startswith("Wi-Fi drops"))
         self.assertEqual(self.agent.messages, [("Find the disconnect cause", 6)])      # Handsfree's own step limit
         self.assertEqual(result["type"], "report")
+
+    def test_only_the_investigations_agent_is_given_the_raw_line_reader(self):
+        self.assertFalse(self.agent.capabilities.raw_line_reader)
+        self.runner.analyze_log_directed(log_path="x.log", domain="bt", objective="Find it")
+        self.assertTrue(self.agent.capabilities.raw_line_reader)
+        self.assertFalse(AgentCapabilityPolicy().raw_line_reader)             # the shared default is untouched
 
     def test_a_time_clue_is_added_to_the_message_like_the_analysis_does_for_an_issue_time(self):
         self.runner.analyze_log_directed(log_path="x.log", domain="bt", objective="Find it", issue_time="10:02")

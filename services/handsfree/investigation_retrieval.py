@@ -102,6 +102,25 @@ def no_log_available(state: CaseState, request: EvidenceRequest, *, case_id: str
     )
 
 
+def log_scope_stopped(state: CaseState, request: EvidenceRequest, *, case_id: str,
+                      reason: str) -> EvidenceRetrievalOutput:
+    """Log narrowing is on and this request cannot be served from a window small enough to analyze (or no
+    usable time/keywords). PARTIAL, never "the evidence does not exist": the log was not read, and the case
+    stops here instead of paying for an analysis. The reason says which check failed."""
+    state = CaseState.model_validate(state)
+    request = EvidenceRequest.model_validate(request)
+    if (state.status != "RETRIEVING" or case_id != state.case_id or request.status != "RUNNING"
+            or request.source_types != ["LOG_FILE"]
+            or not any(item == request for item in state.evidence_requests)):
+        raise ValueError("log retrieval requires the current case-scoped request")
+    return EvidenceRetrievalOutput(
+        schema_version="1", case_id=state.case_id, run_id=state.run_id,
+        handoff_id=f"log-retrieval-{uuid.uuid4().hex}", state_revision=state.revision,
+        role="EVIDENCE_RETRIEVAL", status="PARTIAL",
+        reason=reason.strip() or "The log request was stopped before analysis.",
+    )
+
+
 class TextSource(ContractModel):
     case_id: NonEmptyString
     source_type: Literal["CUSTOMER_COMMENT", "OTHER"]

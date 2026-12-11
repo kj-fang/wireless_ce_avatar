@@ -148,6 +148,29 @@ class TestEchoInvestigation(unittest.TestCase):
         plan_next_step(self.state, ask=lambda prompt: prompts.append(prompt) or response)
         self.assertIn('"earlier_customer_comments": []', prompts[1])
 
+    def test_echo_is_told_how_many_evidence_requests_are_left_and_what_to_do_on_the_last_one(self):
+        prompts = []
+        response = json.dumps({"status": "INCONCLUSIVE", "reason": "Summary", "next_step": "Review"})
+        for used in (0, 2, 3):
+            state = self.state.model_copy(update={"current_round": used})
+            plan_next_step(state, ask=lambda prompt: prompts.append(prompt) or response)
+        self.assertIn('"evidence_requests": {"used": 0, "allowed": 3, "left": 3}', prompts[0])
+        self.assertIn('"evidence_requests": {"used": 2, "allowed": 3, "left": 1}', prompts[1])
+        self.assertIn('"evidence_requests": {"used": 3, "allowed": 3, "left": 0}', prompts[2])
+        self.assertIn("When it is 0, do NOT return NEED_EVIDENCE", prompts[2])
+        self.assertIn("what the evidence gathered so far shows", prompts[2])
+
+    def test_a_planner_that_concludes_on_the_last_round_ends_the_case_with_its_own_summary(self):
+        from services.handsfree.investigation_controller import apply_investigation_plan
+        state = self.state.model_copy(update={"current_round": 3})
+        response = json.dumps({"status": "INCONCLUSIVE", "reason": "Three analyses found an assert but not why recovery failed",
+                               "next_step": "Capture a longer log that includes the recovery"})
+        plan = plan_next_step(state, ask=lambda prompt: response)
+        done = apply_investigation_plan(state, plan.output, plan.usage)
+        self.assertEqual((done.status, done.stop_reason),
+                         ("INCONCLUSIVE", "Three analyses found an assert but not why recovery failed"))
+        self.assertEqual(done.echo_advice[-1].next_step, "Capture a longer log that includes the recovery")
+
     def test_controller_commits_request_and_usage_in_one_revision(self):
         response = json.dumps({"status": "NEED_EVIDENCE", "reason": "Check the channel",
                                "requested_fact": "Channel", "search_hints": ["channel"],

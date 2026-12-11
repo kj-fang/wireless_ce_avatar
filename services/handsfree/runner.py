@@ -1037,6 +1037,24 @@ class HandsfreeRunner:
             self.progress("fetch_case", analysis.error)
             return analysis
 
+        # Investigation-only mode (off by default): everything below is Handsfree's own analysis and costs model
+        # calls; the multi-agent investigation needs none of it, only the case that was just fetched.
+        try:
+            from . import investigation_parallel as _inv_run
+            only_requested = _inv_run.investigation_only_enabled(os.environ)
+            if only_requested and _inv_run.parallel_enabled(os.environ):
+                analysis.mode = "investigation_only"
+                analysis.error = ("Investigation-only mode: Handsfree's own analysis was skipped; the multi-agent "
+                                  "investigation runs on this case instead")
+                self.progress("investigation_only", analysis.error)
+                return analysis
+            if only_requested:
+                self.progress("investigation_only",
+                              f"{_inv_run.ONLY_ENV} is set but {_inv_run.PARALLEL_ENV} is not, so there would be "
+                              "nothing to run: the normal analysis continues")
+        except Exception as e:
+            print(f"[handsfree.runner] investigation-only check failed (ignored): {type(e).__name__}: {e}")
+
         # Latest-customer-update gate. This isolated call happens before any
         # original Beacon triage/log work. Debug/mixed continue below unchanged.
         from .case_reader import (classify_customer_request,
@@ -1169,6 +1187,7 @@ class HandsfreeRunner:
                     trigger_update=trigger_update,
                     request_classification=analysis.case_reader,
                     failure=reader_failure,
+                    any_author=test_any_author,
                 )
                 if reader or attempt == 2:
                     break
@@ -2634,13 +2653,17 @@ class HandsfreeRunner:
     def analyze_log_directed(self, *, log_path: str, domain: str, objective: str, issue_time: str = "",
                              case_nbr: str = "", subject: str = "", description: str = "",
                              issue_type: str = "", attachment_time: str = "", env_detail=None,
-                             max_steps: int = MAX_AGENT_STEPS, client=None) -> dict:
+                             max_steps: int = MAX_AGENT_STEPS, client=None, step_callback=None) -> dict:
         """The same agent run as _run_agent, for one decoded log and one objective, without touching a
         CaseAnalysis: the multi-agent investigation calls it with the Investigator's objective in place
         of the case description as the user message. Returns the agent's result dict (type, data, ...).
         The agent, its tools, skills, playbooks, steps and issue-time alignment are exactly the ones
         _run_agent uses; only what it is asked to look at differs."""
         agent = self._build_agent(domain, client=client)
+        # The investigation may need unfiltered lines (a range, or the end of the capture); _run_agent never
+        # turns this on, so Handsfree's own analysis keeps exactly the tools it always had.
+        from dataclasses import replace as _replace_policy
+        agent.capabilities = _replace_policy(agent.capabilities, raw_line_reader=True)
         agent.current_log_path = log_path
         env_brief = _env_brief(env_detail or {})
         agent.prime_with_context(
@@ -2679,7 +2702,8 @@ class HandsfreeRunner:
             except Exception as e:
                 print(f"[handsfree.runner] issue-time override failed ({t}): {e}")
         message = f"{objective} at around {t}" if t else objective
-        result = agent.chat(message, max_steps=max_steps)
+        result = agent.chat(message, max_steps=max_steps,
+                            **({"step_callback": step_callback} if step_callback else {}))
         return result if isinstance(result, dict) else {"type": "error", "data": None}
 
     def _start_investigation_parallel(self, analysis: "CaseAnalysis") -> None:
@@ -2725,7 +2749,63 @@ class HandsfreeRunner:
             "subject": analysis.subject or "", "issue_type": analysis.issue_type or "",
             "attachment_time": analysis.attachment_time or "", "env_detail": dict(analysis.env_detail or {}),
             "captures": rows, "attachment_list": list(getattr(case_ctx, "attachment_list", None) or []),
+            "formal_archive": analysis.chosen_attachment or "", "yb_case": bool(analysis.yb_case),
+            "case_download_dir": str(getattr(case_ctx, "case_download_dir", "") or ""),
         }
+
+    def prepare_archive_log(self, archive_name: str, snapshot: dict, issue_time: str = "") -> dict:
+        """Download, extract, choose a capture in and decode another archive of the case, the way the analysis
+        does for its own (same download, decomposer, capture choice and decoders). Returns {log_path, etl_path,
+        domain, captures} or {error}. Without `issue_time` the archive's own time is not known, so the capture is
+        chosen as the analysis does without one (the newest); with it (the time the customer gave) the capture
+        whose folder stamp is closest at or after it is chosen. Never touches a CaseAnalysis."""
+        from .case_reader import find_attachment
+        item = find_attachment(snapshot.get("attachment_list"), archive_name)
+        if item is None or not str(item[0]).lower().endswith(_ARCHIVE_EXTS):
+            return {"error": "that archive is not in the case's attachment list"}
+        download_dir = str(snapshot.get("case_download_dir") or "")
+        if not download_dir:
+            return {"error": "the case has no download folder"}
+        self.progress("investigation_archive", f"downloading {archive_name}")
+        downloaded: list = []
+        from utils.attachment_download import run_dload_threads
+        for attempt in (1, 2):
+            try:
+                downloaded.extend(run_dload_threads([item], download_dir, socketio=None))
+            except Exception as e:
+                self.progress("investigation_archive", f"download attempt {attempt} failed: {type(e).__name__}")
+            if downloaded:
+                break
+        if not downloaded:
+            return {"error": "the archive could not be downloaded"}
+        from utils.attachment_decompose import process_single_zip
+        file_path, _name, already = downloaded[0]
+        wifi_files, ddd_files, _evt, bt_files, _fw = process_single_zip(file_path, download_dir, already)
+        domain = "bt" if snapshot.get("domain") == "bt" else "wifi"
+        paths = list(bt_files or []) if domain == "bt" else list(wifi_files or []) + list(ddd_files or [])
+        if not paths:
+            return {"error": f"the archive holds no {domain.upper()} trace"}
+        if domain == "bt":
+            etl_path = self._pick_bt_etl(bt_files)
+        else:
+            etl_path = _pick_etl_yb_earliest(wifi_files, ddd_files) if snapshot.get("yb_case") else ""
+            if not etl_path:
+                etl_path, _rule, _used = self._pick_etl(wifi_files, ddd_files, issue_time or "")
+        if not etl_path:
+            return {"error": "no trace could be chosen in the archive"}
+        rows = _describe_captures(paths, "")
+        by_folder: dict = {}
+        for path in paths:
+            by_folder.setdefault(os.path.basename(os.path.dirname(str(path))), str(path))
+        for row in rows:
+            row["etl_path"] = by_folder.get(row["folder"], "")
+        from .investigation_logsource import LogCapture
+        chosen = LogCapture(capture_id=os.path.basename(os.path.dirname(str(etl_path))) or "capture",
+                            etl_path=str(etl_path), kind="bt" if domain == "bt" else "wifi")
+        log_path = self._decode_capture(chosen)
+        if not log_path:
+            return {"error": "the chosen trace could not be decoded"}
+        return {"log_path": log_path, "etl_path": str(etl_path), "domain": domain, "captures": rows}
 
     def _decode_capture(self, capture) -> str:
         """Decode one more capture of the archive for the investigation (the same decoders the analysis

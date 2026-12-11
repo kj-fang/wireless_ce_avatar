@@ -89,15 +89,31 @@ class TestResumeWithComment(unittest.TestCase):
             with self.assertRaises(InvalidTransition):
                 resume_with_comment(waiting, comment(), **kwargs)
 
-    def test_only_a_waiting_or_completed_case_takes_a_new_comment(self):
+    def test_only_a_case_that_is_waiting_or_has_stopped_takes_a_new_comment(self):
         waiting = waiting_state()
-        completed = waiting.model_copy(update={"status": "COMPLETED"})
-        self.assertEqual(resume_with_comment(completed, comment(), run_id="RUN-09",
-                                             source_snapshot="snap-9").status, "RECEIVED")
-        for status in ("RECEIVED", "INVESTIGATING", "RETRIEVING", "BLOCKED", "INCONCLUSIVE"):
+        for status in ("WAITING_CUSTOMER", "COMPLETED", "BLOCKED", "INCONCLUSIVE"):
+            stopped = waiting.model_copy(update={"status": status})
+            self.assertEqual(resume_with_comment(stopped, comment(), run_id="RUN-09",
+                                                 source_snapshot="snap-9").status, "RECEIVED", status)
+        for status in ("RECEIVED", "ROUTING", "QUESTION_ANSWERING", "INVESTIGATING", "RETRIEVING",
+                       "ANALYZING_LOG"):
             with self.assertRaises(InvalidTransition):
                 resume_with_comment(waiting.model_copy(update={"status": status}), comment(),
                                     run_id="RUN-03", source_snapshot="snap-3")
+
+    def test_a_run_that_was_blocked_by_a_failed_model_call_does_not_wedge_the_case(self):
+        """Case 01038996: the first run was BLOCKED because the classifier call failed; a later comment must
+        start a new run instead of being refused for the rest of the case's life."""
+        blocked = route_case(make_state(), "DEBUG_REQUIRED").model_copy(
+            update={"status": "BLOCKED", "stop_reason": "Classifier unavailable (claude-sonnet-5-5): Error"})
+        resumed = resume_with_comment(blocked, comment("COMMENT-02", "Please help to check why the Wi-Fi didn't work"),
+                                      run_id="RUN-02", source_snapshot="snap-2")
+        self.assertEqual((resumed.status, resumed.run_id, resumed.stop_reason), ("RECEIVED", "RUN-02", None))
+        self.assertEqual([item.comment_id for item in resumed.previous_inputs], ["COMMENT-01"])
+        self.assertIn("after BLOCKED", resumed.agent_decisions[-1].reason)
+        # The comment that was already handled by the blocked run is still not run twice.
+        with self.assertRaises(InvalidTransition):
+            resume_with_comment(blocked, blocked.customer_input, run_id="RUN-03", source_snapshot="snap-3")
 
     def test_the_resumed_case_can_be_finalized_after_a_new_run(self):
         stopped = route_case(resumed_state(), "DEBUG_REQUIRED").model_copy(

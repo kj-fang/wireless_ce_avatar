@@ -28,7 +28,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 # Bump on every rate change (stored alongside each computed cost).
-PRICING_VERSION = "2026-08-04"
+PRICING_VERSION = "2026-12-11"
 
 # Multipliers applied to the INPUT rate for cached tokens. Anthropic bills a
 # cache read at ~0.1x and a cache write at ~1.25x the normal input rate.
@@ -45,6 +45,8 @@ CACHE_WRITE_MULTIPLIER = 1.25
 # suffix (e.g. "claude-sonnet-4-6-intel") or transposes the family and version
 # (e.g. "claude-4-6-sonnet") still resolves.
 RATES_PER_MTOK: dict[str, dict[str, float]] = {
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
+    "claude-sonnet-5":   {"input": 2.00, "output": 10.00},
     "claude-sonnet-4-6": {"input": 3.00, "output": 15.00},
     "claude-sonnet-4-5": {"input": 3.00, "output": 15.00},
     "claude-opus-4-6":   {"input": 5.00, "output": 25.00},

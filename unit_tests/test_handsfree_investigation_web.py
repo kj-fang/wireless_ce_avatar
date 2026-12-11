@@ -148,6 +148,22 @@ class TestInvestigationWeb(unittest.TestCase):
         self.assertEqual(result["state"]["case_id"], "01090001")
         self.assertIn("No step log was saved", result["reviewer_draft"])
 
+    def test_replay_of_a_run_that_stopped_says_why_instead_of_showing_an_empty_page(self):
+        import tempfile
+        from services.handsfree.investigation_parallel import save_replay
+        from services.handsfree.investigation_store import InvestigationStore
+        from unit_tests.test_handsfree_investigation_store import make_state
+        with tempfile.TemporaryDirectory() as root,                 patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}),                 patch("services.handsfree.investigation_web.REPLAY_STEP_DELAY_S", 0):
+            InvestigationStore(root).save(make_state("01090001"), expected_revision=None)
+            save_replay(root, "01090001", [], None, "InvalidTransition: the case could not take a new comment")
+            output = self.client.post("/replay", json={"case_nbr": "01090001"},
+                                      headers={"X-Demo-Token": self.token}).get_data(as_text=True)
+        events = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual([event["type"] for event in events], ["progress", "error", "end"])
+        self.assertIn("stopped without a result", events[1]["message"])
+        self.assertIn("could not take a new comment", events[1]["message"])
+        self.assertNotIn("No step-by-step log was saved", output)          # not mistaken for an old run
+
     def test_replay_of_an_unknown_case_is_a_clean_404(self):
         import tempfile
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):

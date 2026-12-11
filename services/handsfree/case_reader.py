@@ -510,7 +510,8 @@ def read_case_history(llm, *, subject: str, description: str,
                       request_classification: Optional[dict] = None,
                       failure: Optional[dict] = None,
                       images: Optional[list] = None,
-                      image_use: Optional[dict] = None) -> Optional[dict]:
+                      image_use: Optional[dict] = None,
+                      any_author: bool = False) -> Optional[dict]:
     """One LLM call. Returns the parsed reader dict, or None on any failure;
     the reason then goes into `failure["error"]` when the caller passes a
     dict, so the run can say why it stopped.

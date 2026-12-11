@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 ARCHIVE_EXTS = (".zip", ".rar", ".7z")
@@ -44,19 +44,17 @@ class LogCapture:
                 "error_token": self.yb_code, "decoded": self.decoded()}
 
 
-def _upload_time(item: Any):
-    from datetime import datetime
-    try:
-        meta = item[2] if len(item) > 2 else None
-        raw = str(meta[0]) if meta else ""
-    except Exception:
-        return None
-    raw = raw.strip()
+def parse_stamp(raw: Any):
+    """A comment or upload stamp as naive UTC, like Handsfree's own parser (runner._parse_attachment_timestamp):
+    IPS stamps carry no zone and mean UTC, while a stamp that does carry an offset is moved to UTC. Dropping
+    the offset instead would order a 20:49+08:00 stamp after a 14:00 UTC upload that really came later."""
+    from datetime import datetime, timezone
+    raw = str(raw or "").strip()
     if not raw:
         return None
     try:
         parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
     except ValueError:
         pass
     for fmt in ("%m/%d/%Y %H:%M", "%m/%d/%Y %I:%M %p", "%m/%d/%Y", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M"):
@@ -67,20 +65,75 @@ def _upload_time(item: Any):
     return None
 
 
-def newest_attachments(attachment_list: Any, limit: int = MAX_ATTACHMENTS) -> list[dict]:
-    """The `limit` archives uploaded most recently, newest first. Archives with no readable upload time
-    come after every dated one, in their original order. Each row is {name, uploaded}."""
+def _upload_time(item: Any):
+    """When an archive was uploaded (see parse_stamp), or None."""
+    try:
+        meta = item[2] if len(item) > 2 else None
+        return parse_stamp(meta[0] if meta else "")
+    except Exception:
+        return None
+
+
+SAME_COMMENT_WINDOW_S = 600     # an upload this close to the comment is taken to belong to it
+
+
+def rank_archives(attachment_list: Any, trigger_time: Any = None, limit: int = MAX_ATTACHMENTS) -> list[dict]:
+    """The case's archives in the order the investigation should try them, at most `limit`.
+
+    With the time of the comment that triggered the investigation (a stamp or a datetime):
+      tier 0  uploaded within 10 minutes of the comment: the log that comment brought, closest first;
+      tier 1  uploaded later: the closest one after the comment first;
+      tier 2  uploaded earlier: the closest one before the comment first;
+      then archives with no readable upload time, in their original order.
+    Without a usable trigger time: newest upload first, as before.
+    Each row is {name, uploaded, delta_s, tier}: delta_s is the upload minus the comment in seconds
+    (negative = uploaded before the comment), None when either time is unknown."""
+    from datetime import datetime
+    trigger = trigger_time if isinstance(trigger_time, datetime) else parse_stamp(trigger_time)
     items = [item for item in (attachment_list or [])
              if item and str(item[0]).lower().endswith(ARCHIVE_EXTS)]
-    dated = [(item, when) for item in items if (when := _upload_time(item)) is not None]
-    undated = [item for item in items if _upload_time(item) is None]
-    dated.sort(key=lambda pair: pair[1], reverse=True)
-    ordered = [item for item, _ in dated] + undated
-    rows = []
-    for item in ordered[:max(0, limit)]:
+    dated, undated = [], []
+    for item in items:
         when = _upload_time(item)
-        rows.append({"name": str(item[0]), "uploaded": when.strftime("%Y-%m-%d %H:%M") if when else ""})
-    return rows
+        if when is None:
+            undated.append(item)
+            continue
+        delta = int((when - trigger).total_seconds()) if trigger is not None else None
+        if delta is None:
+            tier, key = None, (0, -(when - datetime(1970, 1, 1)).total_seconds())      # newest first
+        elif abs(delta) <= SAME_COMMENT_WINDOW_S:
+            tier, key = 0, (0, abs(delta))
+        elif delta > 0:
+            tier, key = 1, (1, delta)
+        else:
+            tier, key = 2, (2, -delta)
+        dated.append((key, item, when, delta, tier))
+    dated.sort(key=lambda row: row[0])
+    rows = []
+    for _, item, when, delta, tier in dated:
+        rows.append({"name": str(item[0]), "uploaded": when.strftime("%Y-%m-%d %H:%M"), "delta_s": delta,
+                     "tier": tier})
+    for item in undated:
+        rows.append({"name": str(item[0]), "uploaded": "", "delta_s": None, "tier": None})
+    return rows[:max(0, limit)]
+
+
+def newest_attachments(attachment_list: Any, limit: int = MAX_ATTACHMENTS) -> list[dict]:
+    """The `limit` archives uploaded most recently, newest first (rank_archives without a trigger)."""
+    return [{"name": row["name"], "uploaded": row["uploaded"]}
+            for row in rank_archives(attachment_list, None, limit)]
+
+
+def describe_distance(delta_s: int | None) -> str:
+    """'67 s before the trigger comment' for a rank_archives delta, in words a reviewer can read."""
+    if delta_s is None:
+        return "its upload time or the comment time is unknown"
+    seconds = abs(delta_s)
+    if seconds == 0:
+        return "uploaded at the same moment as the trigger comment"
+    span = (f"{seconds} s" if seconds < 120 else f"{seconds // 60} min" if seconds < 7200
+            else f"{seconds / 3600:.1f} h" if seconds < 172800 else f"{seconds / 86400:.1f} days")
+    return f"uploaded {span} {'before' if delta_s < 0 else 'after'} the trigger comment"
 
 
 @dataclass(frozen=True)
@@ -145,27 +198,172 @@ class AnalysisContext:
 
 
 class LogSource:
-    """The captures of one archive, the attachments uploaded to the case, and what may still be decoded."""
+    """The captures of one archive, the attachments uploaded to the case, and what may still be decoded.
+
+    `attachments` is the ranked list of archives (see rank_archives). `formal_archive` is the one Handsfree's
+    own analysis used; when the ranking prefers another one, ensure_ready() asks `archive_loader` to prepare
+    that archive (download, extract, choose a capture, decode) and switches to it. Without a decoded log of
+    its own (`captures` empty) a source needs the loader to be of any use."""
 
     def __init__(self, *, domain: str, captures: list[LogCapture], current_id: str,
                  attachments: list[dict], decode: Callable[[LogCapture], str] | None,
                  analyze: Callable[..., dict] | None, context: AnalysisContext,
-                 extra_decode_budget: int = EXTRA_DECODE_BUDGET):
+                 extra_decode_budget: int = EXTRA_DECODE_BUDGET, formal_archive: str = "",
+                 archive_loader: Callable[..., dict] | None = None,
+                 align: Callable[[str, str], "dict | None"] | None = None):
         if domain not in {"wifi", "bt"}:
             raise ValueError("log domain must be wifi or bt")
         ids = [capture.capture_id for capture in captures]
-        if len(ids) != len(set(ids)) or current_id not in ids:
-            raise ValueError("captures need unique IDs and must include the current one")
+        if len(ids) != len(set(ids)):
+            raise ValueError("captures need unique IDs")
+        if captures and current_id not in ids:
+            raise ValueError("captures must include the current one")
+        if not captures and archive_loader is None:
+            raise ValueError("a source without a decoded capture needs a way to prepare one")
         self.domain = domain
         self.captures = list(captures)
-        self.current_id = current_id
+        self.current_id = current_id if captures else ""
         self.attachments = list(attachments)[:MAX_ATTACHMENTS]
         self.context = context
+        self.formal_archive = formal_archive
+        self.active_archive = formal_archive
+        self.selection_note = ""
+        self._archive_loader = archive_loader
+        self._ready = False
         self._decode = decode
         self._analyze = analyze
         self.extra_decode_budget = max(0, extra_decode_budget)
         self.extra_decodes_used = 0
         self._facts: dict[str, FileFacts] = {}
+        self._align = align
+        self._time_selection: tuple[bool, str] | None = None
+        # What Handsfree itself decoded, kept so a later archive choice can come back to it.
+        self._formal_captures, self._formal_current = list(self.captures), self.current_id
+
+    # ------------------------------------------------------- which archive
+    def _adopt_loaded(self, name: str, loaded: dict) -> bool:
+        """Switch to the archive `archive_loader` prepared. False (nothing changed) when it prepared none."""
+        rows, log_path = loaded.get("captures") or [], str(loaded.get("log_path") or "")
+        if not (rows and log_path and os.path.exists(log_path)):
+            return False
+        etl_path = str(loaded.get("etl_path") or "")
+        current = os.path.basename(os.path.dirname(etl_path)) or os.path.basename(etl_path)
+        captures = [LogCapture(capture_id=str(row["folder"]), etl_path=str(row["etl_path"]),
+                               kind=str(row.get("kind") or self.domain), stamp=str(row.get("stamp") or ""),
+                               yb_code=str(row.get("yb_code") or ""),
+                               log_path=log_path if row["folder"] == current else "")
+                    for row in rows if row.get("folder") and row.get("etl_path")]
+        if current and current not in {item.capture_id for item in captures}:
+            captures.insert(0, LogCapture(capture_id=current, etl_path=etl_path, kind=self.domain,
+                                          log_path=log_path))
+        self.captures, self.current_id = captures, current
+        self.active_archive = name
+        self.extra_decodes_used = 0
+        self.context = replace(self.context, issue_time="")     # the old issue time belongs to the old archive
+        self._facts.clear()
+        return True
+
+    def _restore_formal(self) -> None:
+        self.captures, self.current_id = list(self._formal_captures), self._formal_current
+        self.active_archive = self.formal_archive
+        self.extra_decodes_used = 0
+        self._facts.clear()
+
+    def align_time(self, raw: str, log_path: str) -> "dict | None":
+        """A reported time placed in the log's clock ({"log": datetime, "inside": bool}), or None."""
+        if self._align is None:
+            return None
+        try:
+            return self._align(raw, log_path)
+        except Exception:
+            return None
+
+    def _covers(self, customer_time: str, capture: LogCapture | None) -> bool:
+        if capture is None or not capture.decoded():
+            return False
+        aligned = self.align_time(customer_time, capture.log_path)
+        return bool(aligned and aligned.get("inside"))
+
+    def select_archive_for_time(self, customer_time: str, *, max_tries: int = 4) -> tuple[bool, str]:
+        """Settle which archive and capture the investigation reads when the customer's time is what locates
+        the log: the ranked archives (see rank_archives) are tried in order, at most `max_tries`, and the
+        first whose log covers the time wins. Within an archive the capture the loader chose for that time is
+        checked first, then its other captures while the extra-decode allowance lasts. Each archive that is
+        not the one Handsfree already analyzed costs a download and a decode. Returns (found, account); on
+        failure the account says what was tried. Called once per case; a second call returns the first result."""
+        if self._time_selection is not None:
+            return self._time_selection
+        self._ready = True
+        tried: list[str] = []
+        candidates = [row["name"] for row in self.attachments[:max_tries]]
+        if self.formal_archive and not candidates and self._formal_captures:
+            candidates = [self.formal_archive]
+        for name in candidates:
+            if name == self.formal_archive and self._formal_captures:
+                self._restore_formal()
+            elif self._archive_loader is not None:
+                try:
+                    loaded = self._archive_loader(name, customer_time) or {}
+                except Exception as error:
+                    loaded = {"error": type(error).__name__}
+                if not self._adopt_loaded(name, loaded):
+                    tried.append(f"{name}: could not be prepared ({str(loaded.get('error') or 'no log')[:100]})")
+                    continue
+            else:
+                continue
+            if self._covers(customer_time, self.capture(None)):
+                self.selection_note = (f"Using archive {name}: its log covers the time the customer gave "
+                                       f"({customer_time}).")
+                self._time_selection = (True, self.selection_note)
+                return self._time_selection
+            found = False
+            for other in [item for item in self.captures if item.capture_id != self.current_id]:
+                target, _why = self.prepare(other.capture_id)
+                if target is not None and self._covers(customer_time, target):
+                    self.current_id, found = target.capture_id, True
+                    break
+            if found:
+                self.selection_note = (f"Using archive {name}, capture {self.current_id}: its log covers the time "
+                                       f"the customer gave ({customer_time}).")
+                self._time_selection = (True, self.selection_note)
+                return self._time_selection
+            tried.append(f"{name}: its log does not cover {customer_time}")
+        self.selection_note = (f"No archive of this case holds a log covering the time the customer gave "
+                               f"({customer_time}); tried {len(tried)}: " + "; ".join(tried) if tried else
+                               "No archive of this case could be prepared to check the time the customer gave.")
+        self._time_selection = (False, self.selection_note)
+        return self._time_selection
+    def ensure_ready(self) -> str:
+        """Settle which archive the investigation reads, once. The ranking's first archive wins; it costs a
+        download and a decode only when it is not the archive Handsfree already analyzed. A failure never
+        loses the Handsfree log: it stays in use and the note says why the preferred one was not. Returns a
+        one-line account of the choice for the record."""
+        if self._ready:
+            return self.selection_note
+        self._ready = True
+        wanted = self.attachments[0] if self.attachments else None
+        have = bool(self.captures)
+        if wanted is None or wanted["name"] == self.formal_archive or self._archive_loader is None:
+            self.selection_note = (
+                ("Using the archive Handsfree analyzed: " + self.formal_archive + "." if self.formal_archive
+                 else "Using the log Handsfree decoded.") if have else "No decoded log is available for this case.")
+            return self.selection_note
+        reason = describe_distance(wanted.get("delta_s"))
+        try:
+            loaded = self._archive_loader(wanted["name"]) or {}
+        except Exception as error:
+            loaded = {"error": type(error).__name__}
+        if self._adopt_loaded(wanted["name"], loaded):
+            was = f" instead of {self.formal_archive}" if self.formal_archive else ""
+            self.selection_note = (f"Using archive {wanted['name']}{was}: it was {reason}. "
+                                   "The issue time Handsfree found belongs to the other archive, so it is not "
+                                   "used to place the analysis.")
+        else:
+            why = str(loaded.get("error") or "no log could be prepared")[:200]
+            self.selection_note = (f"Archive {wanted['name']} ({reason}) could not be prepared: {why}. " +
+                                   (f"Keeping the archive Handsfree analyzed: {self.formal_archive}." if have
+                                    else "No decoded log is available for this case."))
+        return self.selection_note
 
     # -------------------------------------------------------------- lookup
     def capture(self, capture_id: str | None) -> LogCapture | None:
@@ -175,9 +373,15 @@ class LogSource:
     def inventory(self) -> dict:
         """Shown to the Investigator. Other archives are listed by name only: switching to one is not offered."""
         return {
+            "archive_in_use": self.active_archive,
             "current_capture": self.current_id,
             "captures": [item.summary() for item in self.captures],
-            "other_archives_by_name_only": list(self.attachments),
+            "other_archives_by_name_only": [
+                {"name": row["name"], "uploaded": row["uploaded"],
+                 "in_use": row["name"] == self.active_archive,
+                 **({"relative_to_trigger_comment": describe_distance(row["delta_s"])}
+                    if row.get("delta_s") is not None else {})}
+                for row in self.attachments],
             "extra_decodes_left": max(0, self.extra_decode_budget - self.extra_decodes_used),
         }
 
@@ -214,27 +418,36 @@ class LogSource:
         return self._facts[key]
 
     # ------------------------------------------------------------- analyze
-    def run_analysis(self, capture: LogCapture, objective: str, *, client=None, time_hint: str = "") -> dict:
+    def run_analysis(self, capture: LogCapture, objective: str, *, client=None, time_hint: str = "",
+                     log_path: str = "", step_callback=None) -> dict:
+        """`log_path` replaces the capture's file when the analyzer should read a filtered excerpt."""
         if self._analyze is None:
             raise RuntimeError("no log analyzer is attached to this source")
-        return self._analyze(log_path=capture.log_path, domain=self.domain, objective=objective,
+        return self._analyze(log_path=log_path or capture.log_path, domain=self.domain, objective=objective,
                              issue_time=time_hint or self.context.issue_time, context=self.context,
-                             client=client)
+                             client=client, **({"step_callback": step_callback} if step_callback else {}))
 
 
 def build_log_source(snapshot: dict, *, decode: Callable[[LogCapture], str] | None,
-                     analyze: Callable[..., dict] | None) -> LogSource | None:
-    """From the plain snapshot the runner takes when its own analysis ends. None when that analysis
-    produced no decoded log (it asked the customer for logs, failed to decode, or was a question)."""
+                     analyze: Callable[..., dict] | None, trigger_time: Any = None,
+                     archive_loader: Callable[..., dict] | None = None,
+                     align: Callable[[str, str], "dict | None"] | None = None) -> LogSource | None:
+    """From the plain snapshot the runner takes when its own analysis ends. `trigger_time` is the time of the
+    comment that started the investigation; the archives are ranked against it. None when there is no log to
+    work with: Handsfree decoded none and no other archive could be prepared (it asked the customer for logs,
+    failed to decode, or the case was a question)."""
     log_path = str(snapshot.get("log_path") or "")
-    if not log_path or not os.path.exists(log_path):
+    ranking = rank_archives(snapshot.get("attachment_list"), trigger_time)
+    formal_archive = str(snapshot.get("formal_archive") or "")
+    has_formal_log = bool(log_path) and os.path.exists(log_path)
+    if not has_formal_log and not (archive_loader and ranking):
         return None
     domain = "bt" if snapshot.get("domain") == "bt" else "wifi"
     etl_path = str(snapshot.get("etl_path") or "")
     current_folder = os.path.basename(os.path.dirname(etl_path)) or os.path.basename(etl_path)
     captures: list[LogCapture] = []
     seen: set[str] = set()
-    for row in snapshot.get("captures") or []:
+    for row in (snapshot.get("captures") or []) if has_formal_log else []:
         folder = str(row.get("folder") or "")
         path = str(row.get("etl_path") or "")
         if not folder or folder in seen or not path:
@@ -243,7 +456,7 @@ def build_log_source(snapshot: dict, *, decode: Callable[[LogCapture], str] | No
         captures.append(LogCapture(capture_id=folder, etl_path=path, kind=str(row.get("kind") or "wifi"),
                                    stamp=str(row.get("stamp") or ""), yb_code=str(row.get("yb_code") or ""),
                                    log_path=log_path if folder == current_folder else ""))
-    if current_folder not in seen:                           # the chosen capture is always selectable
+    if has_formal_log and current_folder not in seen:        # the chosen capture is always selectable
         captures.insert(0, LogCapture(capture_id=current_folder, etl_path=etl_path, kind=domain,
                                       log_path=log_path))
     context = AnalysisContext(
@@ -253,6 +466,7 @@ def build_log_source(snapshot: dict, *, decode: Callable[[LogCapture], str] | No
         attachment_time=str(snapshot.get("attachment_time") or ""),
         issue_time=str((snapshot.get("issue_times") or [""])[0] or ""),
         env_detail=dict(snapshot.get("env_detail") or {}))
-    return LogSource(domain=domain, captures=captures, current_id=current_folder,
-                     attachments=newest_attachments(snapshot.get("attachment_list")),
-                     decode=decode, analyze=analyze, context=context)
+    return LogSource(domain=domain, captures=captures, current_id=current_folder, attachments=ranking,
+                     decode=decode, analyze=analyze, context=context,
+                     formal_archive=formal_archive if has_formal_log else "", archive_loader=archive_loader,
+                     align=align)

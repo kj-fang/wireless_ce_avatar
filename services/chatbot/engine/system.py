@@ -187,6 +187,9 @@ class AgentCapabilityPolicy:
     # customer's clock must be read as-is, even when a system_info.txt from
     # the same case would name a timezone.
     log_in_decode_host_clock: bool = True
+    # Offer the `read_log_lines` tool (unfiltered lines by source line number). Off for every chatbot profile;
+    # the multi-agent investigation turns it on for its own agent only.
+    raw_line_reader: bool = False
 
 
 WIFI_AGENT_POLICY = AgentCapabilityPolicy()

@@ -181,6 +181,7 @@ def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
             return jsonify(error=f"No saved investigation state for case {case_nbr}. Run it from Handsfree "
                                  "first with AVATAR_INVESTIGATION_PARALLEL=1."), 404
         events, result = investigation_parallel.load_replay(inv_root, case_nbr)
+        failure = investigation_parallel.replay_error(inv_root, case_nbr) if result is None else ""
         if result is None:
             result = {
                 "mode": "PARALLEL_REPLAY", "selected_route": state.route, "final_route": state.route,
@@ -189,7 +190,7 @@ def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
                                    "No step log was saved for this run; showing the saved case state only."),
                 "review_required": bool(state.review_draft and state.review_draft.review_required),
             }
-        if not events:
+        if not events and not failure:
             events = [{"role": "ORCHESTRATOR", "phase": "completed",
                        "message": "No step-by-step log was saved for this run; showing the final state only.",
                        "state": state.status, "round": state.current_round}]
@@ -202,6 +203,11 @@ def create_app(*, llm_factory=None, runner=run_manual_question) -> Flask:
             for event in events:
                 yield json.dumps({"type": "progress", **event}, ensure_ascii=False) + newline
                 time.sleep(REPLAY_STEP_DELAY_S)
+            if failure:
+                yield json.dumps({"type": "error", "message": "The saved run for this case stopped without a "
+                                  f"result: {failure}"}, ensure_ascii=False) + newline
+                yield json.dumps({"type": "end"}) + newline
+                return
             yield json.dumps({"type": "result", "result": result}, ensure_ascii=False) + newline
             yield json.dumps({"type": "end"}) + newline
 

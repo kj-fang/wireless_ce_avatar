@@ -15,6 +15,9 @@ from .investigation_question import _classification_usage
 
 
 MAX_WIFI_LOG_CHARS = 100_000
+MAX_TRACE_LINES = 60      # steps of the log agent kept for the reader
+MAX_TRACE_CHARS = 200
+MAX_CITED_ROWS = 200      # log lines of one analysis that are checked against the file and kept
 
 
 def load_beacon_skills(llm, domain: str) -> dict:
@@ -189,8 +192,31 @@ def analyze_with_beacon_agent(text: str, handoff: LogAnalyzerInput, state: CaseS
     return LogAnalyzerOutput(**base, status=status, finding=finding, reason=reason), usage_calls
 
 
+class AnalysisBudgetExceeded(Exception):
+    """The analysis spent its input-token allowance; no further model call is made."""
+
+
+def _input_tokens(response) -> int:
+    """The input this call was billed for, in plain-input-token equivalents: tokens read back from the prompt
+    cache count a tenth and tokens written to it 1.25 times (the shared price table's multipliers), so the
+    allowance follows what the analysis costs rather than how often the same prompt was resent."""
+    from configs.llm_pricing import CACHE_READ_MULTIPLIER, CACHE_WRITE_MULTIPLIER
+    usage = getattr(response, "usage", None)
+
+    def count(name):
+        value = getattr(usage, name, None)
+        return max(0, value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    plain = next((count(name) for name in ("prompt_tokens", "input_tokens")
+                  if isinstance(getattr(usage, name, None), int)), 0)
+    return int(round(plain + count("cache_read_input_tokens") * CACHE_READ_MULTIPLIER
+                     + count("cache_creation_input_tokens") * CACHE_WRITE_MULTIPLIER))
+
+
 def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state: CaseState, llm, *,
-                              request) -> tuple[LogAnalyzerOutput, list]:
+                              request, time_hint: str | None = None,
+                              input_token_cap: int | None = None, prompt_cache: bool = False,
+                              trace: list | None = None, scoped: tuple[str, list[int]] | None = None) -> tuple[LogAnalyzerOutput, list]:
     """Analyze the case's real decoded log the way Handsfree does (its own agent, tools, steps, playbooks and
     issue-time alignment), steered only by the Investigator's objective. `source` is a LogSource and
     `capture` the decoded capture chosen for this request.
@@ -212,19 +238,26 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
         raise ValueError("log input does not match the authorized evidence")
 
     usage_calls: list = []
+    spent = {"input": 0, "stopped": False}
 
     def create(**kwargs):
+        if input_token_cap is not None and spent["input"] >= input_token_cap:
+            spent["stopped"] = True
+            raise AnalysisBudgetExceeded(f"input token allowance of {input_token_cap:,} used")
         started = datetime.now(timezone.utc)
         start = time.monotonic()
         response = None
         status = "SUCCEEDED"
         try:
+            if prompt_cache and type(llm.client.chat.completions).__name__ == "_AnthropicCompletions":
+                kwargs["cache_prompt"] = True        # only the Anthropic adapter understands it
             response = llm.client.chat.completions.create(**kwargs)
             return response
         except Exception:
             status = "FAILED"
             raise
         finally:
+            spent["input"] += _input_tokens(response)
             usage_calls.append(_classification_usage(
                 state, str(kwargs.get("model") or llm.model), started,
                 max(0, int((time.monotonic() - start) * 1000)), status,
@@ -232,12 +265,28 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
             ))
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    def step_callback(step):
+        """What the agent does, one short line per step, so a reader can see where the model calls went."""
+        if trace is None or not isinstance(step, dict) or len(trace) >= MAX_TRACE_LINES:
+            return
+        line = str(step.get("content") or "").strip().splitlines()[0:1]
+        line = line[0][:MAX_TRACE_CHARS] if line else ""
+        if line and "Thinking..." not in line:
+            trace.append(line)
+
     objective = handoff.analysis_objective
     hints = [item for item in request.search_hints if item][:10]
     if hints:
         objective += ". Look for: " + "; ".join(hints)
+    # The tool is offered to this agent only (see raw_log_reader): say when it is the right one to use.
+    objective += (". If the objective needs unfiltered text, use read_log_lines for a line range or for the "
+                  "end of the log; the lines you read can be cited in the report")
     try:
-        result = source.run_analysis(capture, objective, client=client, time_hint=request.log_time_hint or "")
+        result = source.run_analysis(capture, objective, client=client,
+                                     time_hint=(time_hint if time_hint is not None else request.log_time_hint) or "",
+                                     **({"log_path": scoped[0]} if scoped else {}),
+                                     **({"step_callback": step_callback} if trace is not None else {}))
     except Exception:
         result = None
 
@@ -245,8 +294,11 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
                 handoff_id=f"formal-agent-{uuid.uuid4().hex}", state_revision=state.revision,
                 role="LOG_ANALYZER", usage_call_ids=[item.call_id for item in usage_calls])
     if not isinstance(result, dict) or result.get("type") not in {"report", "partial_report", "text"}:
-        return LogAnalyzerOutput(**base, status="ERROR",
-                                 reason="The Beacon Log Agent failed or returned an unsupported result."), usage_calls
+        reason = ("The Beacon Log Agent failed or returned an unsupported result."
+                  if not spent["stopped"] else
+                  f"The log analysis was stopped: it used its {input_token_cap:,}-token input allowance "
+                  "without finishing.")
+        return LogAnalyzerOutput(**base, status="ERROR", reason=reason), usage_calls
     data = result.get("data")
     if isinstance(data, dict):
         report = str(data.get("markdown_summary") or data.get("root_cause_summary") or "").strip()
@@ -259,22 +311,34 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
     invalid_rows = False
     if not isinstance(rows, list):
         rows, invalid_rows = [], True
-    wanted = {row.get("lineNumber") for row in rows[:50] if isinstance(row, dict)
-              and type(row.get("lineNumber")) is int and 1 <= row["lineNumber"] <= facts.lines}
+    # With a filtered excerpt the agent cites the excerpt's line numbers; each is mapped back to the original
+    # log and the text is checked against the ORIGINAL decoded file, so what is kept is verified as before.
+    line_map = scoped[1] if scoped else None
+    limit = len(line_map) if line_map else facts.lines
+
+    def original(number):
+        return line_map[number - 1] if line_map else number
+
+    wanted = {original(row.get("lineNumber")) for row in rows[:MAX_CITED_ROWS] if isinstance(row, dict)
+              and type(row.get("lineNumber")) is int and 1 <= row["lineNumber"] <= limit}
     actual = read_lines(capture.log_path, wanted)
     observations = []
-    for row in rows[:50]:
+    for row in rows[:MAX_CITED_ROWS]:
         if not isinstance(row, dict):
             invalid_rows = True
             continue
         number, raw = row.get("lineNumber"), row.get("text")
-        if (type(number) is not int or number not in actual or not isinstance(raw, str)
-                or raw.rstrip("\r\n") != actual[number]):
+        if type(number) is int and 1 <= number <= limit:
+            number = original(number)
+        else:
+            number = None
+        if (number is None or number not in actual or not isinstance(raw, str) or not raw.strip()
+                or raw.rstrip("\r\n") != actual[number]):       # a blank line carries nothing to cite
             invalid_rows = True
             continue
         observations.append(LogObservation(text=raw.rstrip("\r\n"),
                                            source_location=SourceLocation(line_start=number, line_end=number)))
-    dropped = max(0, min(len(rows), 50) - len(observations))
+    dropped = max(0, min(len(rows), MAX_CITED_ROWS) - len(observations))
     finding = LogFinding(
         finding_id=f"formal-agent-finding-{uuid.uuid4().hex}", evidence_id=handoff.evidence_id,
         analysis_objective=handoff.analysis_objective, observations=observations,
@@ -282,6 +346,8 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
         unknowns=[
             "Agent-generated analysis is unverified and requires human technical review; it is not a confirmed root cause.",
             f"The analysis ran on capture {capture.capture_id}; other captures of the archive were not read.",
+            *([f"The analyzer read only {len(line_map):,} lines of the log, selected by keywords around the "
+               "reported time; other lines were not read."] if line_map else []),
             *([f"{dropped} line(s) the agent cited did not match the decoded file and were left out."]
               if dropped else []),
             "Verified source lines do not prove that every agent interpretation follows from the log.",

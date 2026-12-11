@@ -211,5 +211,84 @@ class TestCustomerReply(unittest.TestCase):
         self.assertEqual(reply_kind(clarified), "REQUEST")
 
 
+def inconclusive_with_log_findings(lines):
+    from services.handsfree.investigation_contracts import LogFinding, LogObservation, SourceLocation
+    from services.handsfree.investigation_contracts import EvidenceItem, EvidenceRequest
+    request = EvidenceRequest(request_id="R1", objective="Look at the failure", requested_fact="The failure",
+                              reason="Log request", source_types=["LOG_FILE"], priority="HIGH", status="FOUND",
+                              created_by="INVESTIGATION")
+    state = debug_state_with_echo_advice(
+        "INCONCLUSIVE", "A firmware assert and failed reloads were seen; they do not show the root cause.")
+    evidence = EvidenceItem(
+        evidence_id="E1", request_id="R1", source_type="LOG_FILE", source_reference="capture (analysis 1)",
+        source_location=SourceLocation(line_start=1, line_end=37056), extracted_fact="The decoded log of the case",
+        raw_excerpt="", relevance="CONTEXT_ONLY", confidence="LOW", modality="LOG", integrity_notes="hash checked",
+        content_hash="abc", access_scope="case")
+    finding = LogFinding(
+        finding_id="F1", evidence_id="E1", analysis_objective="Look at the failure",
+        observations=[LogObservation(text=text, source_location=SourceLocation(line_start=number, line_end=number))
+                      for number, text in lines])
+    return state.model_copy(update={"log_findings": [finding], "evidence_items": [evidence],
+                                    "evidence_requests": [request],
+                                    "missing_information": ["Firmware-build-matched meaning of the assert"]})
+
+
+ASSERT_LINES = [
+    (197, "11/25/2026-17:02:54.146 [13] [ISR] Got SW_ERROR interrupt"),
+    (292, "11/25/2026-17:02:54.147 [11] [NIC_DEBUG] [ERROR] FATAL_ERROR: uCode ASSERT(LMAC1, rtStatus = 0x00000085)"),
+    (3103, "11/25/2026-17:02:55.251 [7] [ISR] Got SW_ERROR interrupt"),
+]
+
+
+class TestInconclusiveWithLogFindings(unittest.TestCase):
+    def test_what_the_log_showed_is_explained_instead_of_asking_for_what_the_customer_gave(self):
+        state = inconclusive_with_log_findings(ASSERT_LINES)
+        llm, calls = make_llm("The log shows a firmware error at 17:02:54. The cause is not confirmed yet.")
+        reply = write_customer_reply(state, llm)
+        self.assertEqual(reply.kind, "FINDINGS")
+        self.assertEqual(len(calls), 1)
+        prompt = calls[0]["messages"][-1]["content"]
+        for _, text in ASSERT_LINES:
+            self.assertIn(text, prompt)                                     # the verified lines are what it is given
+        self.assertIn("A firmware assert and failed reloads were seen", prompt)       # and what was not established
+        publishable = composer.strip_echo_section(finalize_review_draft(state, customer_reply=reply).review_draft.body)
+        self.assertIn("The log shows a firmware error at 17:02:54", publishable)
+        self.assertNotIn("To continue", publishable)
+        self.assertNotIn(composer._INFO_ASKS["issue_time"], publishable)
+        self.assertNotIn("SECRET-NEXT-STEP", publishable)
+
+    def test_the_reviewer_is_told_what_kind_of_reply_it_is(self):
+        state = inconclusive_with_log_findings(ASSERT_LINES)
+        llm, _ = make_llm("The log shows a firmware error.")
+        body = finalize_review_draft(state, customer_reply=write_customer_reply(state, llm)).review_draft.body
+        self.assertIn("an explanation of what the log showed", body)
+        self.assertNotIn("fixed information request", body)
+
+    def test_without_log_lines_it_is_still_the_fixed_request_with_no_model_call(self):
+        state = debug_state_with_echo_advice("INCONCLUSIVE", "Investigation round limit reached")
+        llm, calls = make_llm("unused")
+        reply = write_customer_reply(state, llm)
+        self.assertEqual((calls, reply.kind, reply.usage), ([], "", None))
+        self.assertIn("To continue, please provide:", reply.text)
+
+    def test_a_failed_call_leaves_the_manual_notice_not_the_wrong_request(self):
+        state = inconclusive_with_log_findings(ASSERT_LINES)
+        llm, _ = make_llm(error=TimeoutError("offline"))
+        reply = write_customer_reply(state, llm)
+        self.assertEqual(reply.text, "")
+        body = composer.strip_echo_section(finalize_review_draft(state, customer_reply=reply).review_draft.body)
+        self.assertIn(MANUAL_REQUEST, body)
+        self.assertNotIn(composer._INFO_ASKS["issue_time"], body)
+
+    def test_only_a_bounded_set_of_lines_is_sent_failures_first_and_in_log_order(self):
+        quiet = [(number, f"11/25/2026-17:00:{number % 60:02d}.000 [1] [X] routine line {number}") for number in range(1, 80)]
+        loud = [(500 + number, f"11/25/2026-17:02:54.{number:03d} [1] [ERROR] FATAL_ERROR number {number}") for number in range(30)]
+        from services.handsfree.investigation_reply import MAX_FINDING_LINES, findings_lines
+        picked = findings_lines(inconclusive_with_log_findings(quiet + loud))
+        self.assertEqual(len(picked), MAX_FINDING_LINES)
+        self.assertTrue(all(any(f"FATAL_ERROR number {n}" in line for line in picked) for n in range(30)))
+        self.assertEqual(picked, sorted(picked, key=lambda line: ([n for n, text in quiet + loud if text == line][0])))
+
+
 if __name__ == "__main__":
     unittest.main()

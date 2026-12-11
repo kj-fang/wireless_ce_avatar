@@ -297,13 +297,35 @@ def read_image_file(path, limit: int = MAX_IMAGE_BYTES) -> Optional[bytes]:
     return data if len(data) <= limit else None
 
 
+def _read_images(files: list) -> tuple[list[tuple[str, bytes]], int]:
+    """-> (the readable images of these attachments, how many were oversized)."""
+    from .comment_images import sniff_media_type, _ALLOWED_MEDIA
+    images: list[tuple[str, bytes]] = []
+    oversized = 0
+    for a in files:
+        try:
+            data = read_image_file(a["path"])
+        except Exception:
+            continue
+        if data is None:
+            oversized += 1
+            continue
+        media = sniff_media_type(data, "")
+        if media in _ALLOWED_MEDIA:
+            images.append((media, data))
+    return images, oversized
+
+
 def annotate_email_images(llm, ctx, *, cache_path: Optional[Path] = None,
-                          progress: Optional[Callable[[str], None]] = None) -> tuple[list, list[dict]]:
+                          progress: Optional[Callable[[str], None]] = None,
+                          keep_images: Optional[list] = None) -> tuple[list, list[dict]]:
     """Describe the image attachments of the thread (vision), one call per
     mail, cached per mail under email:<entry id> (same cache file as the
     IPS comment images). -> (comment rows incl. the synthetic image rows,
-    details) in the shape annotate_case_comments returns."""
-    from .comment_images import describe_images, sniff_media_type, _ALLOWED_MEDIA
+    details) in the shape annotate_case_comments returns. `keep_images`: as
+    there - a list to fill with the pictures themselves for the case reader."""
+    from .comment_images import (MAX_DIRECT_IMAGES, describe_images, newest_first_quota,
+                                 no_text_note)
     say = progress or (lambda m: None)
     rows = list(ctx.comments or [])
     details: list[dict] = []
@@ -315,61 +337,70 @@ def annotate_email_images(llm, ctx, *, cache_path: Optional[Path] = None,
     cached = _load_cache(cache_path)
     budget = MAX_IMAGES_PER_THREAD
     changed = False
+    keep = keep_images is not None
+    direct = (newest_first_quota(
+        [(eid, len(fs)) for eid, (mm, fs) in sorted(groups.items(),
+                                                    key=lambda g: str(g[1][0].received))],
+        MAX_DIRECT_IMAGES) if keep else {})
     first_id = ctx.messages[0].entry_id if getattr(ctx, "messages", None) else ""
     for entry_id, (m, files) in groups.items():
         key = f"email:{entry_id}"
         author = f"{author_type(m)} ({m.sender_name or m.sender_email})"
+        want = direct.get(entry_id, 0)
+        kept: list[tuple[str, bytes]] = []
         entry = cached.get(key)
         if entry and entry.get("url_count") == len(files):
             descs = entry["descriptions"]
             say(f"{len(files)} image(s) in the mail of {m.received[:10]} from {m.sender_name}: cached")
+            if want:
+                kept = _read_images(files[:want])[0]
         else:
-            if budget <= 0:
+            if budget <= 0 and not want:
                 say(f"image budget ({MAX_IMAGES_PER_THREAD}) exhausted — skipping the mail of {m.received[:10]}")
                 continue
-            images: list[tuple[str, bytes]] = []
-            oversized = 0
-            for a in files[:budget]:
-                try:
-                    data = read_image_file(a["path"])
-                except Exception:
-                    continue
-                if data is None:
-                    oversized += 1
-                    continue
-                media = sniff_media_type(data, "")
-                if media in _ALLOWED_MEDIA:
-                    images.append((media, data))
+            got_all, oversized = _read_images(files[:max(budget, want)])
+            images = got_all[:max(0, budget)]
+            kept = got_all[:want]
             budget -= len(images)
+            descs = []
             if oversized:
                 say(f"{oversized} image(s) of the mail of {m.received[:10]} are larger than "
                     f"{MAX_IMAGE_BYTES // (1024 * 1024)} MB — not read")
-            if not images:
+            if not got_all:
                 if not oversized:
                     say(f"the image(s) attached to the mail of {m.received[:10]} could not be read")
                 continue
-            say(f"describing {len(images)} image(s) attached to the mail of {m.received[:10]} from {m.sender_name}")
-            descs = describe_images(llm, images, author=author, date=m.received[:16],
-                                    comment_text=(m.body or "")[:2000])
-            if any(descs):
-                cached[key] = {"descriptions": descs, "url_count": len(files),
-                               "date": m.received, "author": author}
-                changed = True
+            if images:
+                say(f"describing {len(images)} image(s) attached to the mail of {m.received[:10]} from {m.sender_name}")
+                descs = describe_images(llm, images, author=author, date=m.received[:16],
+                                        comment_text=(m.body or "")[:2000])
+                if any(descs):
+                    cached[key] = {"descriptions": descs, "url_count": len(files),
+                                   "date": m.received, "author": author}
+                    changed = True
+            else:
+                say(f"image budget ({MAX_IMAGES_PER_THREAD}) exhausted — the {len(kept)} image(s) of the "
+                    f"mail of {m.received[:10]} go to the reader without a description")
         descs = [d for d in descs if d]
-        if not descs:
+        if not descs and not kept:
             continue
         text = (f"[Images attached to the mail of {m.received[:10]} from {m.sender_name or m.sender_email}] "
-                + " ".join(f"{i}) {d}" for i, d in enumerate(descs, 1)))
+                + (" ".join(f"{i}) {d}" for i, d in enumerate(descs, 1))
+                   if descs else no_text_note(len(kept))))
         row = [m.received, author_type(m), text]
         if entry_id == first_id:
             rows.insert(0, row)
         else:
             rows.append(row)
-        details.append({"comment_id": entry_id, "date": m.received, "author": author,
-                        "count": len(files), "descriptions": descs})
+        if kept:
+            keep_images.append({"row_text": text, "date": m.received, "author": author,
+                                "images": kept})
+        if descs:
+            details.append({"comment_id": entry_id, "date": m.received, "author": author,
+                            "count": len(files), "descriptions": descs})
     if changed:
         _save_cache(cache_path, cached)
-    if details:
+    if details or keep_images:
         head = rows[0] if rows and rows[0][0] == (ctx.messages[0].received if ctx.messages else None) else None
         rest = rows[1:] if head else rows
         rows = ([head] if head else []) + sorted(rest, key=lambda r: str(r[0]))

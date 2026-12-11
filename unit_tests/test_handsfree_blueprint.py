@@ -257,6 +257,23 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
                                            "settings_scope": "server"})
         store.save_config.assert_called_once_with({"owner_name": "Tester", "dry_run": True})
 
+    @patch(f"{SCHEDULER}.can_schedule_here", return_value=True)
+    def test_post_config_saves_reader_sees_images_on_the_server(self, _mock_can, mock_store_cls):
+        """The server may switch the AI reader to seeing the comment screenshots.
+
+        Input: POST /handsfree/config {"reader_sees_images": true} on the server.
+        Expected: 200; the key reaches save_config.
+        """
+        store = mock_store_cls.return_value
+        store.load_config.return_value = {}
+        store.save_config.return_value = {"reader_sees_images": True}
+
+        resp = self.client.post("/handsfree/config", json={"reader_sees_images": True})
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["reader_sees_images"])
+        store.save_config.assert_called_once_with({"reader_sees_images": True})
+
     @patch(f"{LOCAL}.load", return_value={"dry_run": True, "post_backend": "ui"})
     @patch(f"{LOCAL}.save")
     @patch(f"{SCHEDULER}.can_schedule_here", return_value=False)
@@ -310,6 +327,10 @@ class TestHandsfreeIndexAndConfig(BaseTestCase):
         self.assertIn("auto_post_first_response, trial_mode", only_server.get_json()["error"])
         self.assertIn("max_cases_per_run", mixed.get_json()["error"])
         self.assertNotIn("dry_run", mixed.get_json()["error"])
+        # What the AI reader is shown is decided where the analysis runs.
+        reader = self.client.post("/handsfree/config", json={"reader_sees_images": True})
+        self.assertEqual(reader.status_code, 403)
+        self.assertIn("reader_sees_images", reader.get_json()["error"])
         self.assertFalse(mixed.get_json()["ok"])
         store.save_config.assert_not_called()
         mock_save.assert_not_called()

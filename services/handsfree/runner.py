@@ -507,6 +507,8 @@ class CaseAnalysis:
                                                        #   ddd, event_logs, bt, fw
     comment_images: list = field(default_factory=list)  # [{comment_id, date, author,
                                                        #   count, descriptions}]
+    reader_images: dict = field(default_factory=dict)  # setting reader_sees_images: {sent,
+                                                       #   rows, text_only_retry}; {} = off
     first_response_done: bool = False                  # overview checklist already sent on
                                                        #   this case (later rounds skip it)
     bsod_case: bool = False                            # BSOD issue: the crash dump replaces
@@ -741,6 +743,7 @@ def live_fields(a: "CaseAnalysis") -> dict:
                             "author": i.get("author"), "count": i.get("count"),
                             "descriptions": [str(x)[:900] for x in (i.get("descriptions") or [])]}
                            for i in (a.comment_images or []) if isinstance(i, dict)][:10],
+        "reader_images": dict(a.reader_images or {}),
         "domain_decision": dict(a.domain_decision or {}),
         "driver_version": a.driver_version,
         "driver_version_source": a.driver_version_source,
@@ -909,18 +912,24 @@ class HandsfreeRunner:
     # ------------------------------------------------------------------
     def analyze_case(self, case_nbr: str, *, max_steps: int = MAX_AGENT_STEPS,
                      max_incidents: int = MAX_INCIDENTS, case_ctx=None,
-                     trigger_update: str = "") -> CaseAnalysis:
+                     trigger_update: str = "",
+                     reader_sees_images: bool = False) -> CaseAnalysis:
         """Run the pipeline for one case. Whatever path the run takes, a
         background archive prefetch it started is waited for before this
         returns: the caller releases the run lock right after, and an orphan
         download would overlap the next run's use of the shared
-        DriverManager / download globals."""
+        DriverManager / download globals.
+
+        `reader_sees_images` (the setting of that name): the case reader is
+        given the pictures embedded in the comments themselves, next to the
+        text descriptions of them."""
         self._prefetch = None
         self._echo_thread = None
         try:
             analysis = self._analyze_case(case_nbr, max_steps=max_steps,
                                           max_incidents=max_incidents, case_ctx=case_ctx,
-                                          trigger_update=trigger_update)
+                                          trigger_update=trigger_update,
+                                          reader_sees_images=reader_sees_images)
             self._join_echo_advice(analysis)
             best = analysis.best_incident
             self._snap_analysis(analysis, current_stage="", finished=True,
@@ -939,7 +948,8 @@ class HandsfreeRunner:
 
     def _analyze_case(self, case_nbr: str, *, max_steps: int,
                       max_incidents: int, case_ctx=None,
-                      trigger_update: str = "") -> CaseAnalysis:
+                      trigger_update: str = "",
+                      reader_sees_images: bool = False) -> CaseAnalysis:
         from configs.global_configs import app_config
 
         analysis = CaseAnalysis(case_nbr=str(case_nbr))
@@ -1044,7 +1054,9 @@ class HandsfreeRunner:
         # still link the images. Download + describe them (vision) and add
         # the descriptions as comment rows, so the reader, the checklist
         # fill and the customer history see what the pictures say. Failure
-        # or no images: the rows stay as they were.
+        # or no images: the rows stay as they were. With reader_sees_images
+        # the pictures are kept as well, for the reader's own call (step 3).
+        reader_pictures: Optional[list] = [] if reader_sees_images else None
         with self._stage(analysis, "read_images"):
             from .comment_images import annotate_case_comments
             from .composer import AI_MARKER
@@ -1057,22 +1069,29 @@ class HandsfreeRunner:
                 from .email_case import annotate_email_images
                 rows, info = annotate_email_images(
                     app_config.llm_helper, case_ctx, cache_path=cache,
-                    progress=lambda m: self.progress("read_images", m))
+                    progress=lambda m: self.progress("read_images", m),
+                    keep_images=reader_pictures)
             else:
                 rows, info = annotate_case_comments(
                     IpsClient(), app_config.llm_helper, analysis.case_id,
                     case_ctx.comments, cache_path=cache, skip_marker=AI_MARKER,
-                    progress=lambda m: self.progress("read_images", m))
+                    progress=lambda m: self.progress("read_images", m),
+                    keep_images=reader_pictures)
             analysis.comment_images = info
-            if info:
+            if info or reader_pictures:
                 case_ctx.comments = rows
                 from .case_reader import customer_visible_history
                 analysis.customer_history = customer_visible_history(rows)
+            if info:
                 self.progress("read_images",
                               f"{sum(len(i['descriptions']) for i in info)} image(s) "
                               f"described across {len(info)} comment(s)")
-            else:
+            elif not reader_pictures:
                 self.progress("read_images", "no images in the comments")
+            if reader_pictures:
+                self.progress("read_images",
+                              f"{sum(len(i['images']) for i in reader_pictures)} picture(s) "
+                              f"from {len(reader_pictures)} comment(s) kept for the AI reader")
 
         # -- 3. read the case history (description + comments, chronological) --
         # The reader mirrors how an engineer works the case: description
@@ -1084,8 +1103,12 @@ class HandsfreeRunner:
         with self._stage(analysis, "read_case_history"):
             from .case_reader import read_case_history
             llm = app_config.llm_helper
+            pictures = reader_pictures or None
+            image_use: dict = {}
+            text_only_retry = False
             for attempt in (1, 2):
                 reader_failure.clear()
+                image_use.clear()
                 reader = read_case_history(
                     llm,
                     subject=analysis.subject,
@@ -1096,13 +1119,34 @@ class HandsfreeRunner:
                     trigger_update=trigger_update,
                     request_classification=analysis.case_reader,
                     failure=reader_failure,
+                    images=pictures,
+                    image_use=image_use,
                 )
                 if reader or attempt == 2:
                     break
-                self.progress("read_case_history",
-                              "the AI reader did not answer ("
-                              f"{reader_failure.get('error') or 'no answer'}) — retrying once")
+                if image_use.get("sent"):
+                    # The pictures may be what the call choked on (size, a
+                    # format the model refuses): the retry is the text-only
+                    # call, which is how the reader worked before the setting.
+                    pictures, text_only_retry = None, True
+                    self.progress("read_case_history",
+                                  "the AI reader did not answer with the pictures ("
+                                  f"{reader_failure.get('error') or 'no answer'}) — "
+                                  "retrying with their text descriptions only")
+                else:
+                    self.progress("read_case_history",
+                                  "the AI reader did not answer ("
+                                  f"{reader_failure.get('error') or 'no answer'}) — retrying once")
                 time.sleep(self.READER_RETRY_WAIT_S)
+            if reader_sees_images:
+                seen = int(image_use.get("sent") or 0) if reader else 0
+                analysis.reader_images = {"sent": seen,
+                                          "rows": int(image_use.get("rows") or 0) if reader else 0,
+                                          "text_only_retry": text_only_retry}
+                if seen:
+                    self.progress("read_case_history",
+                                  f"the AI reader was given {seen} picture(s) directly")
+                reader_pictures = None        # the bytes are not needed after this call
             if reader:
                 analysis.case_reader = reader
                 if reader.get("clean_description"):

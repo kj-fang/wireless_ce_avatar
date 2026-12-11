@@ -8,6 +8,7 @@ reader could miss what the picture showed. With the setting
 call, each under the row that describes it. With the setting off nothing
 changes: no extra download, and the reader's prompt is the same string.
 """
+import base64
 import shutil
 import tempfile
 import types
@@ -288,6 +289,58 @@ class TestTheReaderCallCarriesThePictures(unittest.TestCase):
         self.assertEqual(sum(1 for b in blocks if b["type"] == "image"), 1)
         self.assertIn("<<pictures:0:0>>", blocks[-1]["text"])
 
+    SAME = ("[Images attached to the mail of 2026-06-20 from Pat] "
+            "1 image(s); no text description is available.")
+    TWICE = [["2026-06-20 09:00", "Partner", SAME],
+             ["2026-06-20 10:00", "Partner", "any news?"],
+             ["2026-06-20 15:00", "Partner", SAME]]
+
+    @staticmethod
+    def _sent(blocks):
+        return [base64.b64decode(b["source"]["data"]) for b in blocks if b["type"] == "image"]
+
+    def test_two_rows_with_the_same_text_each_keep_their_own_pictures(self):
+        """Two mails of one day from one sender whose pictures got no
+        description have the same row text. Neither mail's pictures are
+        dropped, and each set sits under the row of its own mail - told apart
+        by the row's timestamp, whatever order the pictures were kept in."""
+        kept = [{"row_text": self.SAME, "date": "2026-06-20 15:00", "author": "Partner (Pat)",
+                 "images": [("image/png", PNG + b"late")]},
+                {"row_text": self.SAME, "date": "2026-06-20 09:00", "author": "Partner (Pat)",
+                 "images": [("image/png", PNG + b"early")]}]
+        llm, use = _Reader(), {}
+        _read(llm, self.TWICE, images=kept, use=use)
+
+        blocks = llm.contents[0]
+        self.assertEqual(use, {"sent": 2, "rows": 2})
+        self.assertEqual(self._sent(blocks), [PNG + b"early", PNG + b"late"])
+        first = next(i for i, b in enumerate(blocks) if b["type"] == "image")
+        self.assertNotIn("any news?", blocks[0]["text"])
+        self.assertIn("#2 (2026-06-20 10:00) [Partner]: any news?", blocks[first + 1]["text"])
+        self.assertNotIn("<<pictures:", "".join(b.get("text", "") for b in blocks))
+
+    def test_same_text_and_no_usable_timestamp_goes_by_order(self):
+        """The timestamps tell nothing: the pictures still all reach the
+        reader, the first kept under the first such row."""
+        kept = [{"row_text": self.SAME, "date": "", "author": "Partner (Pat)",
+                 "images": [("image/png", PNG + b"one")]},
+                {"row_text": self.SAME, "date": "", "author": "Partner (Pat)",
+                 "images": [("image/png", PNG + b"two")]}]
+        llm, use = _Reader(), {}
+        _read(llm, self.TWICE, images=kept, use=use)
+
+        self.assertEqual(use, {"sent": 2, "rows": 2})
+        self.assertEqual(self._sent(llm.contents[0]), [PNG + b"one", PNG + b"two"])
+
+    def test_more_kept_rows_than_rows_with_that_text_sends_only_what_has_a_row(self):
+        kept = [{"row_text": self.NOTE, "date": d, "author": "Partner",
+                 "images": [("image/png", PNG + d.encode())]} for d in ("a", "b")]
+        llm, use = _Reader(), {}
+        _read(llm, self.COMMENTS, images=kept, use=use)
+
+        self.assertEqual(use, {"sent": 1, "rows": 1})
+        self.assertEqual(self._sent(llm.contents[0]), [PNG + b"a"])
+
     def test_a_refused_call_reports_what_it_sent(self):
         """The runner retries text-only when a call that carried pictures fails."""
         llm, use, failure = _Reader(fail_on_pictures=True), {}, {}
@@ -325,6 +378,36 @@ class TestMailImagesAreKeptToo(_Sandbox):
         self.assertEqual(kept[0]["images"], [("image/png", PNG)])
         self.assertIn(kept[0]["row_text"], [r[2] for r in rows])
         self.assertEqual((rows, info), (off_rows, off_info))
+
+
+    def test_two_mails_of_one_day_from_one_sender_both_reach_the_reader(self):
+        """PR 222 review: without a description the two rows have the same
+        text, and the pictures of one mail were dropped."""
+        from services.handsfree.email_case import annotate_email_images
+        mails, files = [], []
+        for entry_id, received, data in (("E1", "2026-06-20 09:00", b"early"),
+                                         ("E2", "2026-06-20 15:00", b"late")):
+            shot = self.dir / f"{entry_id}.png"
+            shot.write_bytes(PNG + data)
+            mail = types.SimpleNamespace(entry_id=entry_id, received=received, body="see attached",
+                                         sender_name="Pat", sender_email="pat@example.com",
+                                         is_own=False)
+            mails.append(mail)
+            files.append((mail, {"path": str(shot)}))
+        ctx = types.SimpleNamespace(comments=[[m.received, "Partner", "see attached"] for m in mails],
+                                    image_files=files, messages=mails)
+        kept = []
+        rows, _info = annotate_email_images(_Describer(answer=False), ctx,
+                                            cache_path=self.cache, keep_images=kept)
+
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(kept[0]["row_text"], kept[1]["row_text"])
+        llm, use = _Reader(), {}
+        _read(llm, rows, images=kept, use=use)
+        self.assertEqual(use, {"sent": 2, "rows": 2})
+        self.assertEqual([base64.b64decode(b["source"]["data"])
+                          for b in llm.contents[0] if b["type"] == "image"],
+                         [PNG + b"early", PNG + b"late"])
 
 
 if __name__ == "__main__":

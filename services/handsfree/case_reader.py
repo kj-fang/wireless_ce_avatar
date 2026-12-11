@@ -240,18 +240,41 @@ def _normalize_comments(comments: Any) -> list[dict]:
     return dated + undated
 
 
+def _marks_by_row(rows: list[dict], marks: Optional[dict]) -> dict:
+    """-> {index in `rows`: marker}. A marker belongs to the row with its text
+    AND its timestamp: two rows can carry the same text (two mails of one day
+    from one sender whose pictures got no description) and each keeps its own
+    pictures. A marker whose timestamp matches no row goes to the first row
+    with that text that is still without one, so none is lost."""
+    left = {text: list(queue) for text, queue in (marks or {}).items()}
+    found: dict = {}
+    for i, r in enumerate(rows):
+        queue = left.get(r["text"]) or []
+        for j, (ts, mark) in enumerate(queue):
+            if ts == r["ts"]:
+                found[i] = mark
+                del queue[j]
+                break
+    for i, r in enumerate(rows):
+        queue = left.get(r["text"])
+        if queue and i not in found:
+            found[i] = queue.pop(0)[1]
+    return found
+
+
 def _format_comments(rows: list[dict], marks: Optional[dict] = None) -> str:
-    """`marks`: {row text: marker} - the marker goes on a line of its own
-    under that row (the place its pictures are put, see _with_pictures). A
-    row that fell out of the most recent N gets none."""
+    """`marks`: {row text: [(row timestamp, marker)]} from _picture_marks -
+    the marker goes on a line of its own under its row (the place the row's
+    pictures are put, see _with_pictures). A row that fell out of the most
+    recent N gets none."""
     if not rows:
         return "(no comments)"
     rows = rows[-_MAX_COMMENTS:]      # keep the most recent N
-    marks = dict(marks or {})
+    by_row = _marks_by_row(rows, marks)
     out = []
     for i, r in enumerate(rows, 1):
         text = r["text"]
-        mark = marks.pop(text, "")    # one row per marker
+        mark = by_row.get(i - 1, "")  # one row per marker
         if len(text) > _MAX_COMMENT_CHARS:
             text = text[:_MAX_COMMENT_CHARS] + " …[truncated]"
         who = f" [{r['author']}]" if r["author"] else ""
@@ -261,9 +284,10 @@ def _format_comments(rows: list[dict], marks: Optional[dict] = None) -> str:
 
 
 def _picture_marks(images: Any) -> tuple[dict, dict]:
-    """-> ({row text: marker}, {marker: [(media type, bytes)]}) for the
-    pictures kept by comment_images (`keep_images`). The marker carries a
-    random token, so no comment text can pass for one."""
+    """-> ({row text: [(row timestamp, marker)]}, {marker: [(media type,
+    bytes)]}) for the pictures kept by comment_images (`keep_images`): one
+    marker per kept row, also when two rows have the same text. The marker
+    carries a random token, so no comment text can pass for one."""
     token = uuid.uuid4().hex
     marks: dict = {}
     by_mark: dict = {}
@@ -272,9 +296,9 @@ def _picture_marks(images: Any) -> tuple[dict, dict]:
             continue
         pictures = [p for p in (item.get("images") or []) if p and len(p) == 2 and p[1]]
         key = str(item.get("row_text") or "").strip()
-        if pictures and key and key not in marks:
+        if pictures and key:
             mark = f"<<pictures:{token}:{k}>>"
-            marks[key] = mark
+            marks.setdefault(key, []).append((str(item.get("date") or ""), mark))
             by_mark[mark] = pictures
     return marks, by_mark
 

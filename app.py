@@ -7,7 +7,6 @@ import os
 import sys
 import webbrowser
 
-_SLEEPSTUDY_CMDS = ("sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-bridge", "*_SLEEPSTUDY_BRIDGE")
 # -i/-s take their own value as the next token; order and position don't matter.
 _TWO_TOKEN_FLAGS = {"-i": "interface", "--interface": "interface",
                     "-s": "service", "--service": "service"}
@@ -62,6 +61,7 @@ def _parse_leading_flags(argv):
 # `sleepstudy-bridge from-mcs | from-mcs-etw | mcp` is the older spelling of the last three.
 #   IntelAvatar.exe -i web -s 003 sleepstudy-analyze ... same, with the -i/-s prefix
 _SLEEPSTUDY_BRIDGE = {"sleepstudy-mcs": "from-mcs", "sleepstudy-mcs-etw": "from-mcs-etw", "sleepstudy-mcp": "mcp"}
+_SLEEPSTUDY_CMDS = ("sleepstudy-analyze", "sleepstudy-collect", "sleepstudy-bridge", *_SLEEPSTUDY_BRIDGE)
 if __name__ == "__main__" and len(sys.argv) > 1:
     _flags, _rest = _parse_leading_flags(sys.argv)
     # A bare -s 003/Sleepstudy with no subcommand can't tell us which of the
@@ -69,17 +69,17 @@ if __name__ == "__main__" and len(sys.argv) > 1:
     if (len(_rest) > 1 and _rest[1] in _SLEEPSTUDY_CMDS
             and _flags.get("service", "003").strip().lower() in _SLEEPSTUDY_SERVICE_ALIASES):
         _cmd = _rest[1]
-		_argv = _rest[2:]
-		if _cmd in _SLEEPSTUDY_BRIDGE:
-	        from services.sleepstudy_bridge import main as _tool
-	        _argv = [_SLEEPSTUDY_BRIDGE[_cmd]] + _argv
-	    elif _cmd == "sleepstudy-bridge":
+        _argv = _rest[2:]
+        if _cmd in _SLEEPSTUDY_BRIDGE:
+            from services.sleepstudy_bridge import main as _tool
+            _argv = [_SLEEPSTUDY_BRIDGE[_cmd]] + _argv
+        elif _cmd == "sleepstudy-bridge":
             from services.sleepstudy_bridge import main as _tool
         elif _cmd == "sleepstudy-collect":
             from services.sleepstudy_cli import collect_main as _tool
         else:
             from services.sleepstudy_cli import main as _tool
-    	sys.exit(_tool(_argv, flat=True) if _cmd in _SLEEPSTUDY_BRIDGE else _tool(_argv))
+        sys.exit(_tool(_argv, flat=True) if _cmd in _SLEEPSTUDY_BRIDGE else _tool(_argv))
 
 # Force UTF-8 stdout/stderr so emoji print() calls don't crash on Windows
 # cp1252 consoles (this is undone by cachelib/flask-session locale init).

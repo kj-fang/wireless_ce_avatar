@@ -265,16 +265,19 @@ def _marks_by_row(rows: list[dict], marks: Optional[dict]) -> dict:
 def _format_comments(rows: list[dict], marks: Optional[dict] = None) -> str:
     """`marks`: {row text: [(row timestamp, marker)]} from _picture_marks -
     the marker goes on a line of its own under its row (the place the row's
-    pictures are put, see _with_pictures). A row that fell out of the most
-    recent N gets none."""
+    pictures are put, see _with_pictures). Markers are matched against every
+    row, and only then are the most recent N kept: a row that fell out takes
+    its marker with it, so its pictures cannot land under a newer row with
+    the same text."""
     if not rows:
         return "(no comments)"
-    rows = rows[-_MAX_COMMENTS:]      # keep the most recent N
     by_row = _marks_by_row(rows, marks)
+    cut = max(0, len(rows) - _MAX_COMMENTS)
+    rows = rows[cut:]                 # keep the most recent N
     out = []
     for i, r in enumerate(rows, 1):
         text = r["text"]
-        mark = by_row.get(i - 1, "")  # one row per marker
+        mark = by_row.get(cut + i - 1, "")  # one row per marker
         if len(text) > _MAX_COMMENT_CHARS:
             text = text[:_MAX_COMMENT_CHARS] + " …[truncated]"
         who = f" [{r['author']}]" if r["author"] else ""

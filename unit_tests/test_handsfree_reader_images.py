@@ -332,6 +332,41 @@ class TestTheReaderCallCarriesThePictures(unittest.TestCase):
         self.assertEqual(use, {"sent": 2, "rows": 2})
         self.assertEqual(self._sent(llm.contents[0]), [PNG + b"one", PNG + b"two"])
 
+    def test_pictures_of_a_row_that_fell_out_do_not_move_to_a_newer_row(self):
+        """PR 222 review: two rows with the same text, the older one beyond
+        the most recent comments and the newer one without pictures of its
+        own (they could not be read again). The older row's pictures are not
+        shown under the newer row's timestamp."""
+        between = [[f"2026-07-{d:02d} 01:00:00", "Partner", f"update {d}"]
+                   for d in range(1, case_reader._MAX_COMMENTS)]
+        comments = ([["2026-06-20 09:00", "Partner", self.SAME]] + between
+                    + [["2026-08-01 09:00", "Partner", self.SAME]])
+        kept = [{"row_text": self.SAME, "date": "2026-06-20 09:00", "author": "Partner (Pat)",
+                 "images": [("image/png", PNG + b"early")]}]
+        llm, use = _Reader(), {}
+        _read(llm, comments, images=kept, use=use)
+
+        self.assertIsInstance(llm.contents[0], str)
+        self.assertIn("(2026-08-01 09:00) [Partner]: " + self.SAME, llm.contents[0])
+        self.assertNotIn("2026-06-20 09:00", llm.contents[0])
+        self.assertEqual(use, {"sent": 0, "rows": 0})
+
+    def test_the_newer_of_two_such_rows_keeps_its_own_pictures(self):
+        """Same thread, both rows with pictures: the one still in the prompt
+        gets its own, the other's are not sent."""
+        between = [[f"2026-07-{d:02d} 01:00:00", "Partner", f"update {d}"]
+                   for d in range(1, case_reader._MAX_COMMENTS)]
+        comments = ([["2026-06-20 09:00", "Partner", self.SAME]] + between
+                    + [["2026-08-01 09:00", "Partner", self.SAME]])
+        kept = [{"row_text": self.SAME, "date": date, "author": "Partner (Pat)",
+                 "images": [("image/png", PNG + data)]}
+                for date, data in (("2026-06-20 09:00", b"early"), ("2026-08-01 09:00", b"late"))]
+        llm, use = _Reader(), {}
+        _read(llm, comments, images=kept, use=use)
+
+        self.assertEqual(use, {"sent": 1, "rows": 1})
+        self.assertEqual(self._sent(llm.contents[0]), [PNG + b"late"])
+
     def test_more_kept_rows_than_rows_with_that_text_sends_only_what_has_a_row(self):
         kept = [{"row_text": self.NOTE, "date": d, "author": "Partner",
                  "images": [("image/png", PNG + d.encode())]} for d in ("a", "b")]

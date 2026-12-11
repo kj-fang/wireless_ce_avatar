@@ -783,7 +783,7 @@ def config():
     allowed = {"owner_name", "post_backend", "max_cases_per_run",
                "dry_run", "rest_field_map", "ui_locators", "trial_mode",
                "email_reply_all", "email_display_draft", "auto_post_first_response",
-               "latest_driver_manual"}
+               "latest_driver_manual", "reader_sees_images"}
     updates = {k: v for k, v in body.items() if k in allowed}
     shared = store.load_config()
     unverified = scheduler.registration_unverified(shared)

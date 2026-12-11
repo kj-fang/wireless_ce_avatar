@@ -204,8 +204,12 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
                                     "fr_draft_id": ""})
     started = time.time()
     runner = HandsfreeRunner(progress_cb=_progress, snapshot_cb=_snapshot)
+    # Setting "reader_sees_images": passed only when on, so with it off the
+    # call is the one every runner (and stand-in for it) has always taken.
+    reader_images = ({"reader_sees_images": True}
+                     if store.load_config().get("reader_sees_images") else {})
     analysis = runner.analyze_case(
-        case_nbr, case_ctx=case_ctx, trigger_update=trigger_update)
+        case_nbr, case_ctx=case_ctx, trigger_update=trigger_update, **reader_images)
     _update_case_details(case_nbr, {"source": source})
     if not owner_name and source == "ips":
         # A single-case run knows no owner from a scan: ask IPS, so the draft

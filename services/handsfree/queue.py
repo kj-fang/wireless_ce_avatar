@@ -307,6 +307,10 @@ class HandsfreeStore:
         # Opt-in: a case's first reply that asks the customer for missing
         # items (request_logs / request_info / first_response) posts without review.
         "auto_post_first_response": False,
+        # Screenshots in comments: off = the case reader sees the text
+        # descriptions of them only; on = it is also given the pictures
+        # themselves (runner step 2b/3; more input tokens on every run).
+        "reader_sees_images": False,
         # Drafts (and their shared logs) older than this are removed by the
         # nightly cleanup; drafts of closed cases go regardless of age.
         "retention_days": 30,

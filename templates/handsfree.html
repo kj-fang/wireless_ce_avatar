@@ -460,6 +460,9 @@
         <label class="server-only" title="A case's first reply that asks the customer for missing items (request logs / request info / first response) posts PUBLICLY without review, under the IPS account of the machine running the analysis. Dry run still blocks it.">
           <input type="checkbox" id="cfg-auto-post-fr"> auto-post first response (missing items)
         </label>
+        <label class="server-only" title="Screenshots embedded in IPS comments (or attached to a mail). Unchecked: the AI that reads the case history sees the text descriptions of them only. Checked: it is also given the pictures themselves, each under its comment, so it reads them with the whole case in view (at most 8 per case, the newest comments first). The text descriptions are still made for the checklist and this page. Costs more input tokens on every analysis of a case with screenshots.">
+          <input type="checkbox" id="cfg-reader-images"> AI reader sees comment screenshots
+        </label>
         <label title="How an approved draft is written into IPS from this PC: rest = the IPS REST API, ui = the IPS web page driven in Chrome (Private-to-Intel only), auto = REST first, the web page if REST cannot post.">Post backend:
           <select id="cfg-backend">
             <option value="rest">rest</option>
@@ -804,6 +807,7 @@
     document.getElementById('cfg-max-cases').value = cfg.max_cases_per_run ?? 3;
     document.getElementById('cfg-dry-run').checked = !!cfg.dry_run;
     document.getElementById('cfg-auto-post-fr').checked = !!cfg.auto_post_first_response;
+    document.getElementById('cfg-reader-images').checked = !!cfg.reader_sees_images;
     document.getElementById('cfg-backend').value = cfg.post_backend || 'auto';
     document.getElementById('cfg-trial').checked = !!cfg.trial_mode;
     const ldEl = document.getElementById('cfg-latest-driver');
@@ -1047,6 +1051,7 @@
       ...(scanRefusedHere ? {} : {max_cases_per_run: Math.min(15, Math.max(1, isNaN(maxRaw) ? 3 : maxRaw))}),
       dry_run: document.getElementById('cfg-dry-run').checked,
       auto_post_first_response: document.getElementById('cfg-auto-post-fr').checked,
+      reader_sees_images: document.getElementById('cfg-reader-images').checked,
       post_backend: document.getElementById('cfg-backend').value,
       trial_mode: document.getElementById('cfg-trial').checked,
       latest_driver_manual: document.getElementById('cfg-latest-driver').value.trim(),
@@ -2070,11 +2075,15 @@
                   title: 'Summarized from the IPS comment thread in time order'});
     }
     const imgs = analysis.comment_images || [];
-    if (imgs.length) {
+    const seen = (analysis.reader_images || {}).sent || 0;
+    if (imgs.length || seen) {
       const n = imgs.reduce((a, i) => a + (i.descriptions || []).length, 0);
-      chips.push({label: 'images', text: n + ' screenshot' + (n > 1 ? 's' : '') + ' read',
+      chips.push({label: 'images',
+                  text: (n ? n + ' screenshot' + (n > 1 ? 's' : '') + ' read' : 'screenshots')
+                        + (seen ? ' · ' + seen + ' seen by the AI reader' : ''),
                   cls: 'good',
-                  title: imgs.map(i => (i.date || '').slice(0, 10) + ' ' + (i.author || '') + ': '
+                  title: (seen ? 'The AI that reads the case history was given ' + seen + ' of the pictures themselves.\n' : '')
+                         + imgs.map(i => (i.date || '').slice(0, 10) + ' ' + (i.author || '') + ': '
                                    + (i.descriptions || []).join(' | ')).join('\n')});
     }
     if (analysis.issue_domain) {
@@ -2401,7 +2410,10 @@
       case 'read_images': {
         const imgs = d.comment_images || [];
         const n = imgs.reduce((a, i) => a + (i.descriptions || []).length, 0);
-        if (n) return n + ' image' + (n === 1 ? '' : 's') + ' described across ' + imgs.length + ' comment' + (imgs.length === 1 ? '' : 's');
+        const seen = (d.reader_images || {}).sent || 0;
+        const seenText = seen ? seen + ' given to the AI reader as pictures' : '';
+        if (n) return n + ' image' + (n === 1 ? '' : 's') + ' described across ' + imgs.length + ' comment' + (imgs.length === 1 ? '' : 's') + (seenText ? ' · ' + seenText : '');
+        if (seenText) return seenText;
         return ev.status === 'done' ? 'no images in the comments' : (ev.detail && ev.detail !== 'started' ? ev.detail : '');
       }
       case 'category': {
@@ -2709,12 +2721,24 @@
   }
 
   // Under "Read comment screenshots": what the vision model read from each
-  // image embedded in the IPS comments (this text is all the later steps see).
+  // image embedded in the IPS comments. This text is all the later steps see,
+  // except the AI reader when the setting "AI reader sees comment
+  // screenshots" is on: d.reader_images then says how many pictures it got.
+  function readerImagesNote(d) {
+    const ri = d.reader_images || {};
+    if (ri.sent) return `the AI reader was also given ${ri.sent} of the pictures themselves`;
+    if (ri.text_only_retry) return 'the AI reader did not answer with the pictures and read the descriptions only';
+    return '';
+  }
+
   function liveImagesHtml(d, status) {
     const imgs = d.comment_images || [];
-    if (status === 'pending' || status === 'skipped' || !imgs.length) return '';
+    const note = readerImagesNote(d);
+    if (status === 'pending' || status === 'skipped' || !(imgs.length || note)) return '';
     const n = imgs.reduce((a, i) => a + (i.descriptions || []).length, 0);
-    let html = `<div class="lp-live"><div class="lp-cap">${n} image${n === 1 ? '' : 's'} read from ${imgs.length} comment${imgs.length === 1 ? '' : 's'} — the descriptions below are what the later steps see</div>`;
+    let html = `<div class="lp-live"><div class="lp-cap">` +
+      (imgs.length ? `${n} image${n === 1 ? '' : 's'} read from ${imgs.length} comment${imgs.length === 1 ? '' : 's'} — the descriptions below are what the later steps see` : 'No text description of the images could be made') +
+      (note ? ` · ${esc(note)}` : '') + `</div>`;
     imgs.forEach(i => {
       html += `<div class="lp-time-sub" style="margin-top: 6px;">comment of <span class="mono" style="color:#fff;">${esc(i.date || '?')}</span> by ${esc(i.author || 'unknown')}` +
         (i.count && i.count > (i.descriptions || []).length ? ` · ${i.count - i.descriptions.length} of ${i.count} image(s) not read` : '') + `</div>`;

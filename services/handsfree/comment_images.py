@@ -17,6 +17,14 @@ model accepts images. So, per case:
 
 Descriptions are cached per comment id (<handsfree>/image_descriptions.json)
 so a re-run of the case costs no extra vision tokens.
+
+The setting "reader_sees_images" adds a second path: the pictures themselves
+are also kept (`keep_images`) and the case reader gets them in its own call,
+each at the row that describes it (case_reader.read_case_history). The
+descriptions are still made: the checklist fill, the customer history and
+the review page work on text. Kept pictures are not cached - they are
+downloaded again on every run, at most MAX_DIRECT_IMAGES per case, the
+newest comments first (the reader lets later comments supersede earlier ones).
 """
 
 from __future__ import annotations
@@ -31,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 MAX_IMAGES_PER_CASE = 8
+MAX_DIRECT_IMAGES = 8
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _ALLOWED_MEDIA = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 _CACHE_LOCK = threading.Lock()
@@ -166,6 +175,37 @@ class _Cache:
             print(f"[handsfree.images] cache write failed: {e}")
 
 
+def newest_first_quota(sizes: list[tuple[str, int]], limit: int) -> dict:
+    """How many pictures of each row the reader is given: `sizes` is
+    [(key, number of images)] oldest first, the answer {key: n} hands out
+    `limit` from the newest row backwards."""
+    quota: dict = {}
+    left = max(0, int(limit))
+    for key, n in reversed(sizes):
+        take = min(int(n), left)
+        if take > 0:
+            quota[key] = take
+            left -= take
+    return quota
+
+
+def no_text_note(n: int) -> str:
+    """The row text when the pictures are kept for the reader but no
+    description of them could be made."""
+    return f"{n} image{'' if n == 1 else 's'}; no text description is available."
+
+
+def _download(ips, urls: list[str]) -> list[tuple[str, bytes]]:
+    images: list[tuple[str, bytes]] = []
+    for u in urls:
+        got = ips.fetch_binary(u, max_bytes=MAX_IMAGE_BYTES)
+        if got:
+            media = sniff_media_type(got[1], got[0])
+            if media in _ALLOWED_MEDIA:
+                images.append((media, got[1]))
+    return images
+
+
 def _text_of(rich_html: str) -> str:
     t = re.sub(r"<br\s*/?>|</p>", "\n", str(rich_html or ""), flags=re.IGNORECASE)
     t = html.unescape(re.sub(r"<[^>]+>", " ", t))
@@ -175,10 +215,17 @@ def _text_of(rich_html: str) -> str:
 def annotate_case_comments(ips, llm, case_id: str, comments: Any, *,
                            cache_path: Optional[Path] = None,
                            progress: Optional[Callable[[str], None]] = None,
-                           skip_marker: str = "") -> tuple[list, list[dict]]:
+                           skip_marker: str = "",
+                           keep_images: Optional[list] = None) -> tuple[list, list[dict]]:
     """-> (comment rows + synthetic image rows, details). Rows keep the
     [ts, author_type, text] shape the reader expects. `skip_marker`: comments
-    containing it (our own AI posts) are not read."""
+    containing it (our own AI posts) are not read.
+
+    `keep_images`: a list to fill with the pictures themselves, for the case
+    reader - {"row_text", "date", "author", "images": [(media type, bytes)]}
+    per synthetic row, `row_text` being that row's text. None (default):
+    nothing is kept and a comment whose descriptions are cached is not
+    downloaded at all."""
     say = progress or (lambda m: None)
     rows = list(comments or [])
     details: list[dict] = []
@@ -189,6 +236,14 @@ def annotate_case_comments(ips, llm, case_id: str, comments: Any, *,
     cached = cache.load()
     budget = MAX_IMAGES_PER_CASE
     changed = False
+    keep = keep_images is not None
+    with_images: list[tuple[dict, str, list[str]]] = []
+    for c in sorted(rest, key=lambda r: r.get("CreatedDate") or ""):
+        rich = str(c.get(getattr(ips, "FIELD_RICH_BODY", "Core_IPS_Rich_Comment__c")) or "")
+        urls = [u for u in extract_image_urls(rich) if _host_allowed(u)]
+        if urls and not (skip_marker and skip_marker in rich):
+            with_images.append((c, rich, urls))
+    direct: dict = {}                              # row key -> pictures kept for the reader
 
     # The case DESCRIPTION can embed images too (01034043: the failing
     # measurement screenshot was only in the description). Its rich text is
@@ -202,8 +257,15 @@ def annotate_case_comments(ips, llm, case_id: str, comments: Any, *,
             say(f"case description not readable for images: {e}")
             desc = {}
         d_urls = [u for u in extract_image_urls(desc.get("html") or "") if _host_allowed(u)]
+        if keep:
+            direct = newest_first_quota(
+                ([(f"desc:{case_id}", len(d_urls))] if d_urls else [])
+                + [(str(c.get("Id") or ""), len(u)) for c, _r, u in with_images],
+                MAX_DIRECT_IMAGES)
         if d_urls:
             d_key, d_date = f"desc:{case_id}", str(desc.get("created") or "")
+            d_want = direct.get(d_key, 0)
+            d_kept: list[tuple[str, bytes]] = []
             # Unlike a posted comment, the description can be edited: the same
             # NUMBER of images may be different images. The cache entry is
             # valid only for the images it was made from (their URLs).
@@ -216,16 +278,14 @@ def annotate_case_comments(ips, llm, case_id: str, comments: Any, *,
                     entry["urls_fp"] = d_fp
                     changed = True
                 say(f"{len(d_urls)} image(s) in the case description: cached")
+                if d_want:
+                    d_kept = _download(ips, d_urls[:d_want])
             else:
                 if entry:
                     say("the images in the case description changed — reading them again")
-                images = []
-                for u in d_urls[:budget]:
-                    got = ips.fetch_binary(u, max_bytes=MAX_IMAGE_BYTES)
-                    if got:
-                        media = sniff_media_type(got[1], got[0])
-                        if media in _ALLOWED_MEDIA:
-                            images.append((media, got[1]))
+                got_all = _download(ips, d_urls[:max(budget, d_want)])
+                images = got_all[:max(0, budget)]
+                d_kept = got_all[:d_want]
                 budget -= len(images)
                 d_descs = []
                 if images:
@@ -240,56 +300,72 @@ def annotate_case_comments(ips, llm, case_id: str, comments: Any, *,
                 else:
                     say("could not download the image(s) in the case description")
             d_descs = [d for d in d_descs if d]
-            if d_descs:
+            if d_descs or d_kept:
                 text = (f"[Images embedded in the case description ({d_date[:10] or 'creation'})] "
-                        + " ".join(f"{i}) {d}" for i, d in enumerate(d_descs, 1)))
+                        + (" ".join(f"{i}) {d}" for i, d in enumerate(d_descs, 1))
+                           if d_descs else no_text_note(len(d_kept))))
                 rows.insert(0, [d_date, "Customer (case description)", text])
+                if d_kept:
+                    keep_images.append({"row_text": text, "date": d_date,
+                                        "author": "Customer (case description)",
+                                        "images": d_kept})
+            if d_descs:
                 details.append({"comment_id": "description", "date": d_date,
                                 "author": "Customer (case description)",
                                 "count": len(d_urls), "descriptions": d_descs})
-    for c in sorted(rest, key=lambda r: r.get("CreatedDate") or ""):
-        rich = str(c.get(getattr(ips, "FIELD_RICH_BODY", "Core_IPS_Rich_Comment__c")) or "")
-        urls = [u for u in extract_image_urls(rich) if _host_allowed(u)]
-        if not urls or (skip_marker and skip_marker in rich):
-            continue
+    elif keep:
+        direct = newest_first_quota(
+            [(str(c.get("Id") or ""), len(u)) for c, _r, u in with_images],
+            MAX_DIRECT_IMAGES)
+    for c, rich, urls in with_images:
         cid = str(c.get("Id") or "")
         author = str(c.get("Core_IPS_Comment_Author_Type__c") or "")
         date = str(c.get("CreatedDate") or "")
+        want = direct.get(cid, 0)
+        kept: list[tuple[str, bytes]] = []
         entry = cached.get(cid)
         if entry and entry.get("url_count") == len(urls):
             descs = entry["descriptions"]
             say(f"{len(urls)} image(s) in the {date[:10]} comment by {author}: cached")
+            if want:
+                kept = _download(ips, urls[:want])
         else:
-            if budget <= 0:
+            if budget <= 0 and not want:
                 say(f"image budget ({MAX_IMAGES_PER_CASE}) exhausted — skipping "
                     f"{len(urls)} image(s) in the {date[:10]} comment")
                 continue
-            images: list[tuple[str, bytes]] = []
-            for u in urls[:budget]:
-                got = ips.fetch_binary(u, max_bytes=MAX_IMAGE_BYTES)
-                if got:
-                    media = sniff_media_type(got[1], got[0])
-                    if media in _ALLOWED_MEDIA:
-                        images.append((media, got[1]))
+            got_all = _download(ips, urls[:max(budget, want)])
+            images = got_all[:max(0, budget)]
+            kept = got_all[:want]
             budget -= len(images)
-            if not images:
+            descs = []
+            if not got_all:
                 say(f"could not download the image(s) in the {date[:10]} comment")
                 continue
-            say(f"describing {len(images)} image(s) in the {date[:10]} comment by {author}")
-            descs = describe_images(llm, images, author=author, date=date[:16],
-                                    comment_text=_text_of(rich))
-            if any(descs):
-                cached[cid] = {"descriptions": descs, "url_count": len(urls),
-                               "date": date, "author": author}
-                changed = True
+            if images:
+                say(f"describing {len(images)} image(s) in the {date[:10]} comment by {author}")
+                descs = describe_images(llm, images, author=author, date=date[:16],
+                                        comment_text=_text_of(rich))
+                if any(descs):
+                    cached[cid] = {"descriptions": descs, "url_count": len(urls),
+                                   "date": date, "author": author}
+                    changed = True
+            else:
+                say(f"image budget ({MAX_IMAGES_PER_CASE}) exhausted — the {len(kept)} image(s) "
+                    f"in the {date[:10]} comment go to the reader without a description")
         descs = [d for d in descs if d]
-        if not descs:
+        if not descs and not kept:
             continue
         text = (f"[Images embedded in the comment of {date[:16]} by {author or 'unknown'}] "
-                + " ".join(f"{i}) {d}" for i, d in enumerate(descs, 1)))
+                + (" ".join(f"{i}) {d}" for i, d in enumerate(descs, 1))
+                   if descs else no_text_note(len(kept))))
         rows.append([date, author, text])
-        details.append({"comment_id": cid, "date": date, "author": author,
-                        "count": len(urls), "descriptions": descs})
+        if kept:
+            keep_images.append({"row_text": text, "date": date, "author": author,
+                                "images": kept})
+        if descs:
+            details.append({"comment_id": cid, "date": date, "author": author,
+                            "count": len(urls), "descriptions": descs})
     if changed:
         cache.save(cached)
     return rows, details

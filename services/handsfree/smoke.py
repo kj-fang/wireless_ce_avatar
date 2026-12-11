@@ -567,6 +567,15 @@ def smoke_runner(tmp: Path) -> None:
     _plain_chat = lambda messages, system_content=None: fake_llm.chat_text(messages, system_content)
     def _vision_or_text(messages, system_content=None):
         content = messages[0]["content"]
+        if isinstance(content, list) and str(content[0].get("text") or "").startswith(
+                "You are an Intel Wi-Fi support engineer reviewing"):
+            # The case reader with the pictures in its call (setting
+            # reader_sees_images): its blocks are kept, the reply is the
+            # reader's usual one - or the call fails when a test says so.
+            seen_prompts["reader_blocks"] = content
+            if seen_prompts.get("refuse_pictures"):
+                raise RuntimeError("Error code: 400 - image exceeds the size limit")
+            return fake_llm.chat_text(messages, system_content)
         if isinstance(content, list):
             seen_prompts["vision_blocks"] = content
             return '{"images": ["WRT tool screenshot: Dump & Collect button highlighted, preset Alnair applied; annotation: press after issue happens"]}'
@@ -900,6 +909,52 @@ def smoke_runner(tmp: Path) -> None:
               "Reproduced today at 10:17:30" in analysis.customer_history
               and "INTERNAL" not in analysis.customer_history,
               analysis.customer_history)
+
+        # Setting "reader_sees_images": the case reader gets the screenshot
+        # itself, under the row that describes it. The description is cached
+        # by now, so the picture is downloaded again and nothing is described.
+        fetched_before = len(_FakeIps.fetched)
+        seen_prompts.pop("vision_blocks", None)
+        seen_prompts.pop("reader_blocks", None)
+        direct = r.analyze_case("01234567", reader_sees_images=True)
+        blocks = seen_prompts.get("reader_blocks") or []
+        img_at = next((k for k, b in enumerate(blocks)
+                       if b.get("type") in ("image", "image_url")), -1)
+        text_of = lambda bs: "".join(str(b.get("text") or "") for b in bs if b.get("type") == "text")
+        check("S4.i3 reader_sees_images: the reader's own call carries the screenshot, placed under "
+              "the row that describes it and ahead of the attachments; the picture is downloaded "
+              "again, nothing is described again; the analysis records 1 picture seen and is "
+              "otherwise the text run's",
+              direct.reader_images == {"sent": 1, "rows": 1, "text_only_retry": False}
+              and img_at > 0
+              and "[Images embedded in the comment of 2026-06-20" in text_of(blocks[:img_at])
+              and "The 1 picture this row describes follows" in text_of(blocks[:img_at])
+              and "=== ATTACHMENTS" in text_of(blocks[img_at:])
+              and "=== ATTACHMENTS" not in text_of(blocks[:img_at])
+              and "<<pictures:" not in text_of(blocks)
+              and len(_FakeIps.fetched) == fetched_before + 1
+              and "vision_blocks" not in seen_prompts
+              and direct.mode == analysis.mode and direct.issue_times == analysis.issue_times
+              and direct.to_dict().get("reader_images", {}).get("sent") == 1
+              and analysis.reader_images == {},
+              f"reader_images={direct.reader_images} img_at={img_at} blocks={len(blocks)} "
+              f"fetched={len(_FakeIps.fetched) - fetched_before} mode={direct.mode} "
+              f"vision={'vision_blocks' in seen_prompts}")
+        saved_wait_i = runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S
+        runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S = 0
+        seen_prompts["refuse_pictures"] = True
+        seen_prompts.pop("text", None)
+        try:
+            refused = r.analyze_case("01234567", reader_sees_images=True)
+        finally:
+            seen_prompts.pop("refuse_pictures", None)
+            runner_mod.HandsfreeRunner.READER_RETRY_WAIT_S = saved_wait_i
+        check("S4.i4 reader_sees_images: a call the model refuses with the pictures is retried "
+              "with their text descriptions only - the run goes on, and says the reader saw none",
+              refused.mode == analysis.mode and bool(refused.case_reader.get("clean_description"))
+              and refused.reader_images == {"sent": 0, "rows": 0, "text_only_retry": True}
+              and "[Images embedded in the comment of 2026-06-20" in seen_prompts.get("text", ""),
+              f"mode={refused.mode} error={refused.error!r} reader_images={refused.reader_images}")
 
         # queue integration: compose + enqueue like the orchestrator does
         store = HandsfreeStore(tmp / "handsfree_s4")

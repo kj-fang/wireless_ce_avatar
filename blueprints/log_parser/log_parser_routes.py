@@ -1159,9 +1159,17 @@ def open_local_analysis():
         except ValueError:
             pass
 
+    # -s 001/002 CLI flow only: never show this modal -- there's no one to
+    # answer it. Not persisted (unlike check_ips_service.attach() above,
+    # which still runs normally when the path names a case): a later,
+    # genuinely manual SendTo of the same file still gets the real prompt.
+    ips_state = check_ips_service.prompt_state(source_path)
+    if cli_service in ('wifi', 'bt'):
+        ips_state = {**ips_state, 'needs_ips': False}
+
     return render_template('sendto_transmission.html',
                            filename=original_name,
-                           ips_state=check_ips_service.prompt_state(source_path))
+                           ips_state=ips_state)
 
 
 @log_parser_bp.route('/navigate_existing_browser', methods=['POST'])
@@ -1606,7 +1614,13 @@ def register_socketio_handlers(socketio):
         # 428 interception that guards every other entry point, so the refusal
         # is repeated here. The pending path is deliberately left in the
         # session: this is the one error the user can act on and retry.
-        if check_ips_service.needs_ips(source_path):
+        # -s 001/002 CLI flow only: never block here -- there's no one to
+        # answer the prompt. A case already derivable from the file's path
+        # (open_local_analysis's existing derive_ips_from_path, above) is
+        # unaffected; this only lifts the block when nothing could be
+        # derived. Nothing is recorded, so a later, genuinely manual SendTo
+        # of the same file still prompts normally.
+        if not session.get('cli_service') and check_ips_service.needs_ips(source_path):
             socketio.emit('sendto_error',
                           {'message': 'Enter the IPS case number for this log '
                                       'before the analysis starts.'},
@@ -1673,11 +1687,12 @@ def _run_sendto_in_background(socketio, client_sid, source_path: str):
                 cli_service, source_path,
                 question=session.pop('cli_question', None) or None,
                 issue_time=session.pop('cli_issue_time', None) or None,
-                # NOT popped here: the /chat route (chatbot_routes.py) consumes
-                # and pops this itself once the one automatic turn completes.
+                # Neither of these is popped here: the /chat route
+                # (chatbot_routes.py) consumes cli_dest once the one automatic
+                # turn completes, and cli_service to bypass that turn's IPS
+                # prompt gate -- both are one-shot, popped there, not here.
                 dest=session.get('cli_dest', None) or None,
             )
-            session.pop('cli_service', None)
         else:
             # ── Determine file type and emit appropriate pre-step message ────────
             if file_lower.endswith('.dmp'):

@@ -318,6 +318,21 @@ def _log_time_format_note(log_path: str) -> dict:
         return {}
 
 
+def _ips_state_for_set_log(log_path: str) -> dict:
+    """``prompt_state()``, with ``needs_ips`` suppressed for the -s 001/002
+    CLI flow (services/cli_auto_analysis.py) -- there's no one there to
+    answer the modal ``/set_log``'s JS caller would otherwise open. Reads the
+    session flag, doesn't pop it: ``chat()`` still needs it for its own
+    one-shot 428 bypass later. Nothing here is ever persisted via
+    check_ips_service.attach(), so a later manual SendTo of the same file
+    still prompts normally.
+    """
+    state = check_ips_service.prompt_state(log_path)
+    if session.get("cli_service"):
+        state = {**state, "needs_ips": False}
+    return state
+
+
 def _time_only_log_last_time(agent) -> str:
     """Last ``HH:MM:SS`` in a DATELESS log, scanning the raw cache backwards.
 
@@ -1078,7 +1093,7 @@ class AgentRoutes:
                 # so the window cannot be applied".
                 "log_time_format": _log_time_format_note(log_path),
                 "evtx_path": evtx_path,
-                **check_ips_service.prompt_state(log_path),
+                **_ips_state_for_set_log(log_path),
                 # Hints for the client to clear chat history + show the toast.
                 "rotated": rotated,
                 "previous_log_path": prev_log_path if rotated else "",
@@ -1365,6 +1380,13 @@ class AgentRoutes:
         active_agent = self.session_agents.get(sid) if sid else None
         active_log = str(getattr(active_agent, "current_log_path", "") or "")
         blocked = check_ips_service.blocking_state(active_log or None)
+        # -s 001/002 CLI flow only (services/cli_auto_analysis.py): never
+        # block the one automatic turn on an unanswered IPS prompt -- there's
+        # no one there to answer it. Popped unconditionally (one-shot, not
+        # persisted anywhere) so a later manual follow-up turn, or a
+        # genuinely manual SendTo of the same file, still prompts normally.
+        if session.pop("cli_service", None):
+            blocked = None
         if blocked:
             return jsonify(blocked), 428
 
@@ -1584,7 +1606,7 @@ class AgentRoutes:
                     if cli_dest:
                         try:
                             from services.cli_auto_analysis import export_result
-                            export_result(cli_dest, result)
+                            export_result(cli_dest, result, question=user_message)
                         except Exception as exc:
                             print(f"⚠️ [cli] failed to export result to {cli_dest}: {exc}")
                     # Cost accounting: token counts only exist once the LLM has

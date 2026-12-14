@@ -14,12 +14,11 @@ Handsfree's own code.
 from __future__ import annotations
 
 import datetime
-import json
 import os
 from typing import Optional
 from urllib.parse import urlencode
 
-from flask import url_for
+from flask import session, url_for
 
 from blueprints.log_parser.log_parser_routes import _parse_path_timestamp
 from configs.global_configs import app_config
@@ -70,15 +69,16 @@ def run_cli_analysis(service: str, file_path: str, *,
     service: 'wifi' or 'bt' (already resolved from -s's value/alias).
     file_path: the -f path — an archive (.zip/.7z/.rar), an already-decoded
                single file (.log/.hci.txt), or a raw single ETL capture.
-    question: -q's value; becomes the auto_run page's `question` URL param
-              (frontend wiring for auto-send is a separate, later step).
+    question: -q's value; becomes the auto_run page's `question` URL param.
     issue_time: -t's value; becomes the auto_run page's `issue_time` URL
                 param, which the chatbot frontend already reads.
-    dest: -d's value; not used here yet (the md/json export happens after
-          the one /chat call completes, in a later step).
+    dest: -d's value. Defaults to file_path's own directory when omitted. 
+          Resolved here and written to session['cli_dest'] 
+          for chatbot_routes.py's chat() to pop and pass 
+          to export_result() once the one /chat call finishes.
 
     Returns the final chatbot URL (log_chatbot.index/bt_chatbot.index with
-    auto_run=analyze_all&issue_time=...&question=...).
+    auto_run=analyze_all&auto_send=1&issue_time=...&question=...).
     Raises ValueError when no matching capture is found or decode fails.
     """
     is_bt = service == 'bt'
@@ -118,7 +118,11 @@ def run_cli_analysis(service: str, file_path: str, *,
     # use to pre-fill the chatbot page's log path on load.
     app_config.last_analyzed_log_path = decoded_log
 
-    params = {'auto_run': 'analyze_all'}
+    # Resolved (not just passed through) so chat()'s later session.pop('cli_dest')
+    # always finds a value, even when -d was never given.
+    session['cli_dest'] = dest or os.path.dirname(file_path) or os.getcwd()
+
+    params = {'auto_run': 'analyze_all', 'auto_send': '1'}
     if issue_time:
         params['issue_time'] = issue_time
     if question:
@@ -126,9 +130,39 @@ def run_cli_analysis(service: str, file_path: str, *,
     return url_for(endpoint) + '?' + urlencode(params)
 
 
-def export_result(dest: str, result: dict) -> None:
-    """Write a /chat turn's result dict to `dest` as .md (markdown_summary)
-    and .json (the full dict) -- the -d side of the -s 001/002 CLI flow.
+def _compose_markdown(result: dict, question: str = '') -> str:
+    """Question + Event Time + Root Cause + Confidence + Recommended Actions.
+
+    agent.chat()'s return shape is {"type": ..., "data": ..., "issue_time": ...}
+    -- the report fields (root_cause_summary/confidence_score/recommended_actions)
+    live under `data` (a dict only for type=="report"; plain str otherwise),
+    NOT at the top level. `issue_time` is the one field that IS top-level.
+    """
+    lines = []
+    if question:
+        lines.extend(['## Question', question])
+    issue_time = result.get('issue_time')
+    if issue_time:
+        lines.extend(['', '## Event Time', str(issue_time)])
+    report = result.get('data')
+    report = report if isinstance(report, dict) else {}
+    root_cause = report.get('root_cause_summary')
+    if root_cause:
+        lines.extend(['', '## Root Cause', str(root_cause)])
+    confidence = report.get('confidence_score')
+    if confidence is not None:
+        lines.extend(['', f'**Confidence:** {confidence}/100'])
+    actions = report.get('recommended_actions') or []
+    if actions:
+        lines.extend(['', '## Recommended Actions'])
+        lines.extend(f'- {a}' for a in actions)
+    return '\n'.join(lines)
+
+
+def export_result(dest: str, result: dict, question: str = '') -> None:
+    """Write a /chat turn's result to `dest` as a single .md digest (Question /
+    Event Time / Root Cause / Confidence / Recommended Actions) -- the -d side
+    of the -s 001/002 CLI flow. No .json: the caller only wants the digest.
 
     Best-effort: creates `dest` if missing. Raises on failure; the caller
     (chatbot_routes.py's run_chat_with_tools) is expected to log and swallow
@@ -136,9 +170,7 @@ def export_result(dest: str, result: dict) -> None:
     """
     os.makedirs(dest, exist_ok=True)
     stem = 'analysis_result_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    markdown_summary = result.get('markdown_summary') or result.get('root_cause_summary') or ''
     with open(os.path.join(dest, stem + '.md'), 'w', encoding='utf-8') as f:
-        f.write(markdown_summary)
-    with open(os.path.join(dest, stem + '.json'), 'w', encoding='utf-8') as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+        f.write(_compose_markdown(result, question))
+
 

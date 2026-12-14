@@ -33,6 +33,7 @@ import uuid
 import os
 import threading
 from datetime import datetime
+from typing import Optional
 
 from configs.chatbot_ui import NW_UI
 from configs.global_configs import app_config
@@ -585,6 +586,7 @@ def analyze_sleepstudy():
                 gather_service.record_feature_usage(
                     workflow_id=session.get("gather_workflow_id", ""),
                     feature_code="sleepstudy_analysis",
+                    conversation_id=conversation_id,
                     model=llm_model,
                     usage=spend,
                     issue=_extract_issue_context(),
@@ -772,6 +774,7 @@ def sleepstudy_summary():
             gather_service.record_feature_usage(
                 workflow_id=session.get("gather_workflow_id", ""),
                 feature_code="sleepstudy_run_summary",
+                conversation_id=conversation_id,
                 model=llm_model, usage=spend, issue=_extract_issue_context(),
                 domain=GATHER_DOMAIN, trigger="click_ai", status="success",
                 latency_ms=int((datetime.now() - started).total_seconds() * 1000),
@@ -968,6 +971,7 @@ def analyze_sleepstudy_point():
                 gather_service.record_feature_usage(
                     workflow_id=session.get("gather_workflow_id", ""),
                     feature_code="sleepstudy_driver_analysis",
+                    conversation_id=conversation_id,
                     model=llm_model,
                     usage=usage,
                     issue=_extract_issue_context(),
@@ -1196,14 +1200,24 @@ def chat():
         except Exception:
             pass
 
-        def _record_turn_cost(status: str = "completed", error_code: str = "") -> None:
-            """Settle this turn's tokens + USD. Never raises."""
+        def _record_turn_cost(status: str = "completed", error_code: str = "",
+                              model: Optional[str] = None,
+                              usage: Optional[dict] = None,
+                              workflow_id: Optional[str] = None) -> None:
+            """Settle this turn's tokens + USD. Never raises.
+
+            The agent's own counters by default; a turn answered by a one-shot
+            call outside the agent passes that call's model and usage. A caller
+            running outside the request (a streaming generator) passes the
+            workflow id it captured, since `session` is gone by then.
+            """
             try:
                 gather_service.record_usage(
                     conversation_id=conversation_id,
-                    workflow_id=session.get("gather_workflow_id", ""),
-                    model=getattr(agent, "model", "") or "",
-                    usage=getattr(agent, "last_turn_usage", None),
+                    workflow_id=(workflow_id if workflow_id is not None
+                                 else session.get("gather_workflow_id", "")),
+                    model=(model if model is not None else getattr(agent, "model", "")) or "",
+                    usage=usage if usage is not None else getattr(agent, "last_turn_usage", None),
                     issue=_issue_ctx_for_snapshot,
                     domain=GATHER_DOMAIN,
                     turn_id=turn_id,
@@ -1238,7 +1252,7 @@ def chat():
                 yield f"data: {json.dumps({'type': 'step', 'step': step}, ensure_ascii=False)}\n\n"
                 spend = _new_spend()
                 llm_model, llm_call = _one_shot_llm(spend, max_tokens=1500)
-                status, started = "success", datetime.now()
+                status = "success"
                 try:
                     if llm_call is None:
                         raise RuntimeError("No LLM client is configured.")
@@ -1263,14 +1277,14 @@ def chat():
                     traceback.print_exc()
                     yield f"data: {json.dumps({'type': 'error', 'content': f'{type(exc).__name__}: {exc}'}, ensure_ascii=False)}\n\n"
                 finally:
-                    try:
-                        gather_service.record_feature_usage(
-                            workflow_id=workflow_id, feature_code="sleepstudy_report_chat",
-                            model=llm_model, usage=spend, issue=_issue_ctx_for_snapshot,
-                            domain=GATHER_DOMAIN, trigger="chat", status=status,
-                            latency_ms=int((datetime.now() - started).total_seconds() * 1000))
-                    except Exception:
-                        pass
+                    # This answer is a chat turn, so it is settled as one: the
+                    # turn gets its tokens and a terminal status, and the
+                    # workflow (if any) its chatbot_turn invocation. Booking it
+                    # as a separate feature left the turn open with no cost,
+                    # and dropped the spend entirely when no workflow was open.
+                    _record_turn_cost(
+                        status="completed" if status == "success" else "failed",
+                        model=llm_model, usage=spend, workflow_id=workflow_id)
 
             return Response(report_stream(), mimetype="text/event-stream",
                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

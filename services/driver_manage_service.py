@@ -160,6 +160,9 @@ class DriverManager:
             options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
 
         service = Service(self.chrome_driver_path )
+        # Selenium's Service spawns chromedriver.exe as a console subprocess;
+        # on Windows that pops its own visible console window unless told not to.
+        service.creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         # Chrome inherits the environment at spawn, so hiding the proxy only for
         # the launch is enough — and it leaves it in place for everything else.
         with without_proxy_env():
@@ -196,7 +199,9 @@ class DriverManager:
             print(f"✅ ChromeDriver ready: {self.chrome_driver_path}")
         
         with without_proxy_env():
-            self.main_driver = webdriver.Chrome(service=Service(self.chrome_driver_path), options=options)
+            service = Service(self.chrome_driver_path)
+            service.creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            self.main_driver = webdriver.Chrome(service=service, options=options)
         # set a longer timeout for slow-loading pages, default is 120s.
         self.main_driver.set_page_load_timeout(300)
         base_url = f"http://localhost:{port}/"

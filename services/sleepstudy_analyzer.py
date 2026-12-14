@@ -350,10 +350,11 @@ DRIP_METRIC_SW     = "sw"
 
 def filter_qualifying_sessions(sessions: list, devices=(DEVICE_WIFI,), vendor=None,
                                drip_threshold=DRIP_THRESHOLD,
-                               drip_metric=DRIP_METRIC_EITHER) -> list:
+                               drip_metric=DRIP_METRIC_EITHER,
+                               include_ac=False) -> list:
     """
     Return sessions that satisfy ALL three criteria:
-      1. Drain session  (OnAc = False)
+      1. Drain session  (OnAc = False); with `include_ac`, plugged-in ones too
       2. SW Drip < threshold  OR  HW Drip < threshold   (drip_metric="either")
          SW Drip < threshold                            (drip_metric="sw")
       3. a RED top offender from one of `devices`
@@ -374,7 +375,7 @@ def filter_qualifying_sessions(sessions: list, devices=(DEVICE_WIFI,), vendor=No
 
     qualifying = []
     for s in sessions:
-        if s.get("OnAc", True):
+        if s.get("OnAc", True) and not include_ac:
             continue
         if s.get("Type") not in MS_SESSION_TYPES:
             continue
@@ -786,7 +787,7 @@ def _drip_rank(summary: dict) -> float:
 
 def collect_sessions(html_path: str, devices=DEVICE_ORDER,
                      drip_threshold=DRIP_THRESHOLD,
-                     drip_metric=DRIP_METRIC_EITHER) -> dict:
+                     drip_metric=DRIP_METRIC_EITHER, include_ac=False) -> dict:
     """
     Load a Sleep Study report and return its qualifying sessions as data.
 
@@ -799,13 +800,13 @@ def collect_sessions(html_path: str, devices=DEVICE_ORDER,
     """
     return collect_sessions_from_payload(
         load_sleepstudy(html_path), source=html_path, devices=devices,
-        drip_threshold=drip_threshold, drip_metric=drip_metric,
+        drip_threshold=drip_threshold, drip_metric=drip_metric, include_ac=include_ac,
     )
 
 
 def collect_sessions_from_payload(payload: dict, source: str = "", devices=DEVICE_ORDER,
                                   drip_threshold=DRIP_THRESHOLD,
-                                  drip_metric=DRIP_METRIC_EITHER) -> dict:
+                                  drip_metric=DRIP_METRIC_EITHER, include_ac=False) -> dict:
     """
     `collect_sessions` for a report that is already loaded. A large report
     takes seconds to parse, and a caller that also needs the raw sessions
@@ -824,7 +825,7 @@ def collect_sessions_from_payload(payload: dict, source: str = "", devices=DEVIC
 
     qualifying = filter_qualifying_sessions(
         sessions, devices=devices,
-        drip_threshold=drip_threshold, drip_metric=drip_metric,
+        drip_threshold=drip_threshold, drip_metric=drip_metric, include_ac=include_ac,
     )
     summaries = [summarize_session_data(s, devices=devices) for s in qualifying]
     summaries.sort(key=_drip_rank)
@@ -850,6 +851,7 @@ def collect_sessions_from_payload(payload: dict, source: str = "", devices=DEVIC
         "criteria": {
             "drip_threshold_pct": drip_threshold,
             "drip_metric": drip_metric,
+            "include_ac": bool(include_ac),
             "red_activity_level": RED_ACTIVITY_LEVEL,
             "devices": list(devices) if devices is not None else list(DEVICE_ORDER),
         },

@@ -185,6 +185,19 @@ def _js_literal_to_json(text: str) -> str:
     return _JS_ONLY_LITERAL.sub(fix, text)
 
 
+def _active_time_to_100ns(node) -> None:
+    """LocalSprData gives ActiveTime in microseconds, the XML report in 100 ns
+    ticks. Every reader here expects ticks, so the HTML's are converted."""
+    if isinstance(node, dict):
+        if isinstance(node.get("ActiveTime"), (int, float)):
+            node["ActiveTime"] *= 10
+        node = list(node.values())
+    if isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _active_time_to_100ns(item)
+
+
 def load_sleepstudy(html_path: str) -> dict:
     """
     Extract the embedded JSON payload from a Windows Sleep Study HTML report.
@@ -210,6 +223,9 @@ def load_sleepstudy(html_path: str) -> dict:
             data, _ = decoder.raw_decode(script, start)
         except json.JSONDecodeError:
             data, _ = decoder.raw_decode(_js_literal_to_json(script[start:]))
+        for session in data.get("ScenarioInstances") or []:
+            _active_time_to_100ns(session.get("TopBlockers"))
+            _active_time_to_100ns(session.get("BlockerGroups"))
         return data
 
     if sleepstudy_legacy.is_legacy_report_text(raw):
@@ -455,7 +471,7 @@ def extract_wifi_content(session: dict) -> dict:
                     "activity_level": entry.get("ActivityLevel", 0),
                     "activity_label": activity_label(entry.get("ActivityLevel", 0)),
                     "active_time_pct": entry.get("ActiveTimePercent", 0),
-                    # Sleep Study ActiveTime is in 100 ns ticks, unlike Duration.
+                    # ActiveTime is in 100 ns ticks once loaded, unlike Duration.
                     "active_time_us": (entry.get("ActiveTime") or 0) // 10,
                     "metadata": entry.get("Metadata", {}).get("Values", []),
                     "blocking_buckets": entry.get("BlockingTimeBuckets", []),

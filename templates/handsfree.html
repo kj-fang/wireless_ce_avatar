@@ -718,6 +718,15 @@
       <span class="status-line" id="draft-status"></span>
     </div>
     <div id="draft-chips"></div>
+    <div class="controls" id="draft-category-row" style="display:none;">
+      <span style="color: var(--muted);"
+            title="The issue category the reply below was written for. Wrong? Pick the right one and the reply is written again for it.">Issue category:</span>
+      <select id="draft-category" onchange="onDraftCategoryPick()" aria-label="Issue category"></select>
+      <select id="draft-subcategory" onchange="applyCategoryUi()" aria-label="Sub-category" style="display:none;"></select>
+      <button class="ghost" id="draft-category-btn" onclick="changeDraftCategory()" disabled
+              title="Writes the reply again for the category you picked: its required logs, required information and verification steps, pre-filled from what the customer already provided">Rewrite reply for this category</button>
+      <span class="status-line" id="draft-category-status"></span>
+    </div>
     <div id="draft-sent"></div>
     <textarea id="draft-text" rows="18"></textarea>
     <div class="controls" id="draft-visibility-row" style="margin-top:8px;">
@@ -2089,8 +2098,12 @@
     if (analysis.issue_domain) {
       const sub = (analysis.issue_subcategory && analysis.issue_subcategory !== analysis.issue_domain)
         ? ' · ' + analysis.issue_subcategory : '';
-      chips.push({label: 'domain', text: analysis.issue_domain + sub,
-                  title: 'Debug-checklist domain identified from the case'});
+      const rc = (analysis.domain_decision || {}).reviewer_change;
+      chips.push({label: 'domain', text: analysis.issue_domain + sub + (rc ? ' (corrected)' : ''),
+                  cls: rc ? 'good' : '',
+                  title: rc ? 'Corrected' + (rc.by ? ' by ' + rc.by : '') + ' — the analysis had picked '
+                              + ((rc.from || {}).domain || '?')
+                            : 'Debug-checklist domain identified from the case'});
     }
     const mi = analysis.missing_info || [];
     if (mi.length) {
@@ -2224,6 +2237,7 @@
     ].filter(Boolean).join(' · ');
     document.getElementById('draft-text').value = d.draft_plain || '';
     renderDraftChips(d.analysis || {});
+    setupDraftCategory(d);
     renderDraftSent(d.analysis || {});
     if (d.live) showLiveHistory(d);
     document.getElementById('draft-analysis').textContent =
@@ -2232,6 +2246,132 @@
       (d.status === 'posted' || d.status === 'rejected');
     document.getElementById('post-status').textContent = '';
     document.getElementById('draft-panel').scrollIntoView({behavior: 'smooth'});
+  }
+
+  // ---- issue category: the reviewer corrects it, the reply is rewritten ----
+  // Only the replies written from the category (first response / request for
+  // logs or information) offer it, and only while they are still open.
+  const CATEGORY_MODES = ['first_response', 'request_logs', 'request_info'];
+  let issueCategories = null;          // [{name, description, ask, subcategories}] once loaded
+  let draftCategory = null;            // {draftId, domain, subcategory, suggested} of the open draft
+
+  async function loadIssueCategories() {
+    if (issueCategories) return issueCategories;
+    const r = await fetch('/handsfree/categories');
+    const j = await r.json();
+    issueCategories = j.categories || [];
+    return issueCategories;
+  }
+  function categoryByName(name) {
+    return (issueCategories || []).find(c => c.name === name) || null;
+  }
+  function fillSubcategorySelect(domain, selected) {
+    const sel = document.getElementById('draft-subcategory');
+    const cat = categoryByName(domain);
+    const subs = cat ? cat.subcategories : [];
+    sel.style.display = subs.length ? '' : 'none';
+    sel.innerHTML = subs.length
+      ? `<option value="">${esc(cat.ask ? 'Not known — ask the customer which one' : 'Decide from the case text')}</option>`
+        + subs.map(x => `<option value="${esc(x.name)}" title="${esc(x.description)}">${esc(x.name)}</option>`).join('')
+      : '';
+    sel.value = subs.some(x => x.name === selected) ? selected : '';
+  }
+  async function setupDraftCategory(d) {
+    const row = document.getElementById('draft-category-row');
+    const a = d.analysis || {};
+    const open = d.status === 'pending_review' || d.status === 'post_failed';
+    draftCategory = null;
+    if (!CATEGORY_MODES.includes(d.mode) || !open) { row.style.display = 'none'; return; }
+    try { await loadIssueCategories(); }
+    catch (e) { row.style.display = 'none'; return; }
+    if (currentDraftId !== d.draft_id) return;          // another draft was opened meanwhile
+    draftCategory = {draftId: d.draft_id, domain: a.issue_domain || 'Others',
+                     subcategory: a.issue_subcategory || '',
+                     suggested: d.suggested_plain || d.draft_plain || ''};
+    const sel = document.getElementById('draft-category');
+    sel.innerHTML = issueCategories.map(c =>
+      `<option value="${esc(c.name)}" title="${esc(c.description)}">${esc(c.name)}</option>`).join('');
+    sel.value = draftCategory.domain;
+    fillSubcategorySelect(draftCategory.domain, draftCategory.subcategory);
+    // A rewrite still running for the previous draft had switched these off.
+    sel.disabled = false;
+    document.getElementById('draft-subcategory').disabled = false;
+    const rc = (a.domain_decision || {}).reviewer_change;
+    const status = document.getElementById('draft-category-status');
+    status.className = 'status-line';
+    status.textContent = rc ? 'corrected' + (rc.by ? ' by ' + rc.by : '') + ' — the analysis had picked '
+                              + ((rc.from || {}).domain || '?') : '';
+    row.style.display = '';
+    applyCategoryUi();
+  }
+  function onDraftCategoryPick() {
+    if (!draftCategory) return;
+    const domain = document.getElementById('draft-category').value;
+    fillSubcategorySelect(domain, domain === draftCategory.domain ? draftCategory.subcategory : '');
+    applyCategoryUi();
+  }
+  function applyCategoryUi() {
+    if (!draftCategory) return;
+    const domain = document.getElementById('draft-category').value;
+    const sub = document.getElementById('draft-subcategory').value;
+    const same = domain === draftCategory.domain && sub === draftCategory.subcategory;
+    document.getElementById('draft-category-btn').disabled = same;
+    const cat = categoryByName(domain);
+    document.getElementById('draft-category').title = cat ? cat.description : '';
+  }
+  async function changeDraftCategory() {
+    if (!draftCategory || !currentDraftId) return;
+    const domain = document.getElementById('draft-category').value;
+    const sub = document.getElementById('draft-subcategory').value;
+    const box = document.getElementById('draft-text');
+    const label = domain + (sub && sub !== domain ? ' · ' + sub : '');
+    // The reply in the box is replaced. Say so only when it carries the
+    // reviewer's own edits - otherwise picking the old category brings it back.
+    if (box.value.trim() !== draftCategory.suggested.trim()
+        && !confirm('Rewrite this reply for "' + label + '"?\n\nThe text in the box is replaced by a new reply '
+                    + 'for that category. Your edits to it will be lost.')) return;
+    const btn = document.getElementById('draft-category-btn');
+    const status = document.getElementById('draft-category-status');
+    const draftId = currentDraftId;
+    btn.disabled = true;
+    ['draft-category', 'draft-subcategory', 'approve-btn'].forEach(id => { document.getElementById(id).disabled = true; });
+    status.className = 'status-line running';
+    status.textContent = 'rewriting the reply for ' + label + '…';
+    let j = {};
+    try {
+      const r = await fetch('/handsfree/queue/' + encodeURIComponent(draftId) + '/category', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({domain: domain, subcategory: sub, via: 'beacon_page'}),
+      });
+      j = await r.json();
+    } catch (e) {
+      j = {ok: false, error: 'no answer from the app (' + e + ')'};
+    }
+    if (currentDraftId !== draftId) return;             // the reviewer moved on to another draft
+    ['draft-category', 'draft-subcategory', 'approve-btn'].forEach(id => { document.getElementById(id).disabled = false; });
+    if (!j.ok) {
+      status.className = 'status-line error';
+      status.textContent = 'not changed: ' + (j.error || 'unknown error');
+      if (j.draft) openDraft(draftId);                  // it was posted / edited meanwhile: show it as it is
+      else applyCategoryUi();
+      return;
+    }
+    const d = j.draft;
+    box.value = d.draft_plain || '';
+    renderDraftChips(d.analysis || {});
+    document.getElementById('draft-analysis').textContent = JSON.stringify(d.analysis || {}, null, 2);
+    if (d.live) showLiveHistory(d);
+    await setupDraftCategory(d);
+    const was = (j.from || {}).domain || '?';
+    const notes = [];
+    if (!j.text_changed) notes.push('the text is the same: this reply carries no category checklist (the case already got one)');
+    if (j.ai_fill === 'failed' || j.ai_fill === 'no_ai') notes.push('the AI could not check the new items against the case text, so items the customer already answered may be listed as open');
+    status.className = 'status-line ' + (notes.length ? 'running' : 'done');
+    status.textContent = 'reply rewritten for ' + ((j.to || {}).domain || label)
+      + ((j.to || {}).subcategory && j.to.subcategory !== j.to.domain ? ' · ' + j.to.subcategory : '')
+      + ' (was ' + was + ')' + (notes.length ? ' — ' + notes.join('; ') : '');
+    document.getElementById('post-status').textContent = '';
+    loadQueue();
   }
 
   // ---- who sees the post: the reviewer's pick on the draft panel --------
@@ -2691,7 +2831,7 @@
     const sub = cd.subcategory || dd.subcategory_raw;
     if (sub || cd.subcategory_rule === 'ask') {
       const rule = cd.subcategory_rule || '';
-      const how = rule === 'explicit' ? 'named in the case' : rule.startsWith('keyword:') ? 'keyword “' + rule.slice(8) + '” in the case text'
+      const how = rule === 'reviewer' ? 'picked by the reviewer' : rule === 'explicit' ? 'named in the case' : rule.startsWith('keyword:') ? 'keyword “' + rule.slice(8) + '” in the case text'
                 : rule === 'named_like_domain' ? 'default for the domain' : rule === 'ask' ? 'not identified — the reply asks which one' : rule === 'first' ? 'first sub-category' : '';
       html += `<div class="lp-time-sub">sub-category: <b style="color:#fff;">${esc(sub || '?')}</b>${how ? ' — ' + esc(how) : ''}</div>`;
     }

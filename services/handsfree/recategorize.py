@@ -1,0 +1,212 @@
+"""
+A reviewer corrects the issue category of a first-response draft.
+
+The category (the debug-checklist domain: Yellow Bang, OEM Tools, ...) is
+picked by the analysis run. When the reviewer sees it is wrong, the page lets
+them pick the right one and the customer-facing reply is written again for
+it: the category's Required Log / Required Info items and verification steps
+replace the old ones, pre-filled from what the customer already provided.
+
+This runs on the reviewer's own PC (client or server): the draft record
+carries everything the reply is composed from, so no log is parsed and the
+case is not analysed again - one AI pass reads the customer's own text for
+the new category's items, exactly as the run did for the old ones.
+"""
+
+from __future__ import annotations
+
+import copy
+import time
+from dataclasses import fields
+from typing import Optional
+
+from . import orchestrator
+from .checklist import (FALLBACK_DOMAIN, _SUBCAT_ASK, build_fills, domain_subcategories,
+                        load_checklist)
+from .composer import compose
+from .runner import CaseAnalysis, _required_log_items
+
+# The drafts that carry the category checklist (the first-response family).
+CATEGORY_MODES = ("first_response", "request_logs", "request_info")
+# A posted or rejected draft is a record of what happened: it is not rewritten.
+OPEN_STATUSES = ("pending_review", "post_failed")
+
+REVIEWER_SOURCE = "reviewer"
+
+
+def categories() -> list:
+    """The categories a reviewer can choose from, in checklist order:
+    [{name, description, ask, subcategories: [{name, description}]}].
+    `ask`: with no sub-category picked the reply asks the customer which one
+    applies (OEM Tools: which tool)."""
+    out = []
+    for name, dom in (load_checklist().get("domains") or {}).items():
+        out.append({
+            "name": name,
+            "description": str(dom.get("description") or ""),
+            "ask": name in _SUBCAT_ASK,
+            "subcategories": [{"name": sub, "description": str(desc or "")}
+                              for sub, desc in (dom.get("subcategories") or {}).items()],
+        })
+    return out
+
+
+def _analysis_of(rec: dict) -> CaseAnalysis:
+    """The draft's stored analysis as a CaseAnalysis the composer can read.
+    Incidents and stages stay behind: they are stored as plain dicts, and no
+    reply of the first-response family is written from them."""
+    known = {f.name for f in fields(CaseAnalysis)}
+    data = {k: copy.deepcopy(v) for k, v in (rec.get("analysis") or {}).items() if k in known}
+    data["incidents"], data["stages"] = [], []
+    data["case_nbr"] = str(data.get("case_nbr") or rec.get("case_nbr") or "")
+    analysis = CaseAnalysis(**data)
+    analysis.mode = str(rec.get("mode") or analysis.mode)
+    return analysis
+
+
+def _refuse(error: str, status: int = 400, **more) -> dict:
+    return dict({"ok": False, "error": error, "http_status": status}, **more)
+
+
+def _domain_decision(analysis: CaseAnalysis, domain: str, subcategory: str,
+                     change: dict) -> dict:
+    """The run's category decision with the reviewer's correction on top:
+    the reviewer is the first candidate and the winner; what the run had
+    found stays listed under it."""
+    dd = dict(analysis.domain_decision or {})
+    earlier = [c for c in (dd.get("candidates") or [])
+               if isinstance(c, dict) and c.get("source") != REVIEWER_SOURCE]
+    who = change.get("by") or ""
+    dd["candidates"] = [{"source": REVIEWER_SOURCE,
+                         "label": "reviewer's correction" + (f" ({who})" if who else ""),
+                         "raw": domain, "resolved": domain, "specific": True}] + earlier
+    dd.update({"winner": domain, "winner_source": REVIEWER_SOURCE,
+               "winner_label": "reviewer's correction",
+               "subcategory_raw": subcategory,
+               "required_logs": _required_log_items(domain, subcategory),
+               "reviewer_change": dict(change)})
+    return dd
+
+
+def change_category(draft_id: str, domain: str, subcategory: str = "", *,
+                    reviewer: str = "", via: str = "") -> dict:
+    """Rewrite an open first-response draft for the category the reviewer
+    picked. Returns {"ok": True, "draft", "changed", "text_changed", "ai_fill",
+    "from", "to"} or {"ok": False, "error", "http_status"}.
+
+    subcategory "" = decide from the case text (for OEM Tools: ask the
+    customer which tool). The draft's text is replaced - edits the reviewer
+    made to it are gone, which the page confirms first."""
+    store = orchestrator._store()
+    rec = store.get(draft_id)
+    if rec is None:
+        return _refuse("draft not found", 404)
+    if rec.get("mode") not in CATEGORY_MODES:
+        return _refuse("this draft is not a first response to the customer — only those "
+                       "are written from the issue category")
+    if rec.get("status") not in OPEN_STATUSES:
+        return _refuse(f"this draft is already {rec.get('status')} — its text is not rewritten")
+    domain = str(domain or "").strip()
+    subcategory = str(subcategory or "").strip()
+    if domain not in (load_checklist().get("domains") or {}):
+        return _refuse(f"unknown issue category: {domain or '(none)'}")
+    if subcategory and subcategory not in domain_subcategories(domain):
+        return _refuse(f"{domain} has no sub-category {subcategory!r}")
+
+    analysis = _analysis_of(rec)
+    before = {"domain": analysis.issue_domain or FALLBACK_DOMAIN,
+              "subcategory": analysis.issue_subcategory or ""}
+    if before == {"domain": domain, "subcategory": subcategory}:
+        return {"ok": True, "draft": rec, "changed": False, "text_changed": False,
+                "ai_fill": "", "from": before, "to": dict(before)}
+
+    earlier_fills = analysis.checklist_fills or {}
+    analysis.issue_domain = domain
+    analysis.issue_subcategory = subcategory
+    from configs.global_configs import app_config
+    analysis.checklist_fills = build_fills(
+        analysis, llm=getattr(app_config, "llm_helper", None), general_from=earlier_fills)
+    decision = dict(analysis.checklist_decision or {})
+    if subcategory:
+        decision["subcategory_rule"] = REVIEWER_SOURCE
+    analysis.checklist_decision = decision
+    after = {"domain": domain, "subcategory": analysis.issue_subcategory or ""}
+    change = {"from": before, "to": after, "by": str(reviewer or ""), "via": str(via or ""),
+              "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    analysis.domain_decision = _domain_decision(analysis, domain, after["subcategory"], change)
+    draft = compose(analysis)
+
+    # The AI pass above took seconds. Write only when the draft is still the
+    # one that was read: a colleague may have posted, rejected or edited it
+    # meanwhile, and a posted draft must keep the text that went out. The
+    # case's posting claim keeps an approval from starting in between.
+    case_nbr = str(rec.get("case_nbr") or "")
+    holder = store.claim_case(case_nbr, orchestrator._reviewer_id())
+    if holder:
+        return _refuse(f"{holder} is posting to case {case_nbr} right now — "
+                       "refresh and try again in a moment", 409)
+    try:
+        now = store.get(draft_id)
+        if now is None:
+            return _refuse("the draft left the queue while it was being rewritten", 404)
+        if now.get("status") not in OPEN_STATUSES:
+            return _refuse(f"the draft was {now.get('status')} while it was being rewritten — "
+                           "nothing was changed", 409, draft=now)
+        if now.get("updated_at") != rec.get("updated_at"):
+            return _refuse("the draft was changed by someone else while it was being rewritten — "
+                           "open it again and repeat the change", 409, draft=now)
+        stored = dict(now.get("analysis") or {})
+        stored.update({
+            "issue_domain": domain,
+            "issue_subcategory": after["subcategory"],
+            "checklist_fills": analysis.checklist_fills,
+            "checklist_decision": decision,
+            "domain_decision": analysis.domain_decision,
+        })
+        update = {
+            "draft_plain": draft["plain"], "draft_html": draft["html"],
+            # The rewritten text is Beacon's suggestion for the corrected
+            # category: usage tracking compares what finally posts against
+            # it, not against the reply for the wrong category.
+            "suggested_plain": draft["plain"], "suggested_source": "category_change",
+            "analysis": stored,
+            "category_change": change,
+            "category_changes": list(now.get("category_changes") or []) + [change],
+        }
+        live = _live_with_change(now.get("live"), case_nbr, stored)
+        if live is not None:
+            update["live"] = live
+        saved = store.update(draft_id, **update)
+    finally:
+        store.release_case(case_nbr)
+    if saved is None:
+        return _refuse("the draft left the queue while it was being rewritten", 404)
+    # Nothing is reported for usage tracking here: a correction counts once
+    # its reply is posted (orchestrator._track_post reads category_changes),
+    # not while the reviewer is still trying categories.
+    return {"ok": True, "draft": saved, "changed": True,
+            "text_changed": (rec.get("draft_plain") or "") != draft["plain"],
+            "ai_fill": str(decision.get("ai_fill") or ""), "from": before, "to": after}
+
+
+def _live_with_change(live, case_nbr: str, analysis: dict) -> Optional[dict]:
+    """The draft's saved run history (the side panel replays it) with the
+    corrected category, so the panel and the reply say the same thing.
+    None when the draft keeps no history."""
+    if not isinstance(live, dict) or not isinstance(live.get("case_details"), dict):
+        return None
+    live = copy.deepcopy(live)
+    details = live["case_details"].get(case_nbr)
+    if not isinstance(details, dict):
+        return live
+    fills = analysis.get("checklist_fills") or {}
+    filled = sum(1 for sec in fills.values() for e in sec if e.get("provided"))
+    total = sum(len(sec) for sec in fills.values())
+    details.update({
+        "issue_domain": analysis.get("issue_domain", ""),
+        "issue_subcategory": analysis.get("issue_subcategory", ""),
+        "domain_decision": analysis.get("domain_decision") or {},
+        "checklist_decision": analysis.get("checklist_decision") or {},
+        "checklist_summary": f"{filled}/{total}",
+    })
+    return live

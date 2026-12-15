@@ -432,6 +432,32 @@ def save_draft(draft_id: str):
     return jsonify({"ok": True, "draft": rec})
 
 
+@handsfree_bp.route("/categories")
+def issue_categories():
+    """The issue categories (debug-checklist domains) and their
+    sub-categories: what the draft panel offers when the reviewer corrects
+    the category of a first response. Read from the checklist shipped with
+    the app - no share access."""
+    from services.handsfree import recategorize
+    return jsonify({"categories": recategorize.categories()})
+
+
+@handsfree_bp.route("/queue/<draft_id>/category", methods=["POST"])
+def change_category(draft_id: str):
+    """The reviewer corrects the issue category of an open first-response
+    draft; its reply is written again for that category (on this PC, client
+    or server alike - nothing is analysed again). Body: domain, subcategory
+    ("" = decide from the case text), via."""
+    from services.handsfree import recategorize
+    body = request.get_json(silent=True) or {}
+    res = recategorize.change_category(
+        draft_id, str(body.get("domain") or ""), str(body.get("subcategory") or ""),
+        reviewer=_signed_in_name() or _windows_user(),
+        via=_approval_via(body) or "api")
+    status = int(res.pop("http_status", 200))
+    return jsonify(res), status
+
+
 def _track_listed(items: list) -> None:
     """Usage tracking: the reviewer's own open drafts were shown in a queue
     (the "impression" before a view). Rows that cannot be reviewed - skipped

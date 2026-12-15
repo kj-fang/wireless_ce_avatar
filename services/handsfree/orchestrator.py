@@ -1295,9 +1295,39 @@ def _track_post(store: HandsfreeStore, draft_id: str, *, ok: bool,
             echo_stripped=echo_stripped,
             edit_baseline_plain=edit_baseline,
         )
+        if ok:
+            _track_category_correction(draft_id, rec)
     except Exception as e:
         print(f"[handsfree] post of {draft_id} not recorded for usage tracking: "
               f"{type(e).__name__}: {e}")
+
+
+def _track_category_correction(draft_id: str, rec: dict) -> None:
+    """Usage record of a reviewer's category correction (recategorize.py),
+    written when the corrected reply is POSTED - a category the reviewer only
+    tried, or a draft that was never posted, leaves no record. One record
+    per draft: from the category the analysis picked to the one the posted
+    reply was written for, however many changes lay in between. Nothing when
+    the reviewer ended on the category the analysis had picked."""
+    changes = [c for c in (rec.get("category_changes") or []) if isinstance(c, dict)]
+    if not changes:
+        return
+    first, last = changes[0].get("from") or {}, changes[-1].get("to") or {}
+    if (first.get("domain"), first.get("subcategory") or "") == \
+            (last.get("domain"), last.get("subcategory") or ""):
+        return
+    analysis = rec.get("analysis") or {}
+    _track_event(
+        "category_changed", draft_id=draft_id, case_nbr=str(rec.get("case_nbr") or ""),
+        via=getattr(_approval, "via", "") or "api",
+        mode=str(rec.get("mode") or ""),
+        reviewer_name=str(changes[-1].get("by") or ""),
+        from_domain=str(first.get("domain") or ""),
+        from_subcategory=str(first.get("subcategory") or ""),
+        to_domain=str(last.get("domain") or ""),
+        to_subcategory=str(last.get("subcategory") or ""),
+        changes=len(changes),
+        ai_fill=str((analysis.get("checklist_decision") or {}).get("ai_fill") or ""))
 
 
 def approve_and_post(draft_id: str, edited_plain: Optional[str] = None,

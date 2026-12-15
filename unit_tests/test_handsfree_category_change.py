@@ -240,13 +240,13 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
 
     def _bsod_draft(self, uploads=(), **more):
         fields = dict(mode="request_logs", issue_domain="BSOD", log_request_reason="no_dump",
-                      bsod={"dumps": [], "upload_names": list(uploads)})
+                      bsod={"dumps": []}, upload_names=list(uploads))
         fields.update(more)
         return self._draft(self._analysis(**fields))
 
     def _wrt_draft(self, uploads=(), **more):
         return self._draft(self._analysis(
-            mode="request_logs", pick_decision={"upload_names": list(uploads)}, **more))
+            **dict(dict(mode="request_logs", upload_names=list(uploads)), **more)))
 
     def _refused(self, rec, domain, *words):
         before = self.store.get(rec["draft_id"])
@@ -286,8 +286,8 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
         self.assertEqual(res["draft"]["analysis"]["log_request_reason"], "no_dump")
 
     def test_a_log_of_another_time_is_no_dump(self):
-        rec = self._wrt_draft(uploads=["SKU15.zip"], log_request_reason="log_not_covering",
-                              chosen_attachment="SKU15.zip",
+        rec = self._wrt_draft(uploads=["SKU15_WRT.zip"], log_request_reason="log_not_covering",
+                              chosen_attachment="SKU15_WRT.zip",
                               time_mismatch={"log_first": "10:00", "log_last": "11:00",
                                              "issue_times": ["12:00"]})
 
@@ -315,8 +315,16 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
 
     def test_a_possible_dump_among_the_uploads_is_not_asked_for(self):
         for name in ("MEMORY.DMP", "SKU15.zip"):
-            with self.subTest(upload=name):
-                self._refused(self._wrt_draft(uploads=[name]), "BSOD", name)
+            for mode in ("request_logs", "request_info"):
+                with self.subTest(upload=name, mode=mode):
+                    self._refused(self._wrt_draft(uploads=[name], mode=mode), "BSOD", name)
+
+    def test_logs_found_in_an_archive_do_not_rule_out_a_dump_in_it(self):
+        for reason, contents in (("no_wrt_inside", {"event_logs": 3}), ("log_not_covering", {"wifi_wpp": 1})):
+            with self.subTest(reason=reason):
+                self._refused(self._wrt_draft(uploads=["SKU15.zip"], chosen_attachment="SKU15.zip",
+                                              log_request_reason=reason, archive_contents=contents),
+                              "BSOD", "SKU15.zip")
 
     def test_a_log_archive_the_bsod_run_did_not_open_is_not_asked_for(self):
         self._refused(self._bsod_draft(uploads=["WRT_log.7z"]), "WowLAN", "WRT_log.7z")
@@ -325,7 +333,7 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
         # no pick by the case reader does not mean that nothing is attached
         for reader in ({}, {"attachment_name": ""}, {"attachment_name": "WRT_log.zip"}):
             with self.subTest(case_reader=reader):
-                self._refused(self._bsod_draft(case_reader=reader, bsod={"dumps": []}),
+                self._refused(self._bsod_draft(case_reader=reader, upload_names=None),
                               "WowLAN", "does not say which files")
 
     def test_the_run_keeps_the_name_of_every_upload(self):
@@ -349,8 +357,72 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
         self.assertIn(self.DUMP, res["draft"]["draft_plain"])
 
     def test_unknown_uploads_are_not_taken_for_none(self):
-        self._refused(self._draft(self._analysis(mode="request_logs")), "BSOD",
-                      "does not say which files")
+        for mode in ("request_logs", "request_info", "first_response"):
+            with self.subTest(mode=mode):
+                self._refused(self._draft(self._analysis(mode=mode)), "BSOD",
+                              "does not say which files")
+
+    def test_a_request_for_the_time_stays_on_a_bsod_without_a_dump(self):
+        rec = self._wrt_draft(mode="request_info", missing_info=[{"item": "issue_time", "reason": ""}])
+
+        res = recategorize.change_category(rec["draft_id"], "BSOD")
+
+        text = res["draft"]["draft_plain"]
+        self.assertEqual(res["draft"]["mode"], "request_info")
+        self.assertIn("[ ] Kernel Dump", text)
+        self.assertEqual(text.split("===")[0], rec["draft_plain"].split("===")[0])
+
+
+class TestTheFailureTimeFollowsTheCategory(_StoreCase):
+    """A crash dump gives the failure time of a BSOD, and of nothing else."""
+
+    def _time(self, draft):
+        return next(e for e in draft["analysis"]["checklist_fills"]["general_info"]
+                    if "reproduction time" in e["item"].lower())
+
+    def _bsod(self, **more):
+        return self._draft(self._analysis(**dict(dict(
+            issue_domain="BSOD", bsod_case=True, bsod={"dumps": ["MEMORY.zip"]},
+            upload_names=["MEMORY.zip"]), **more)))
+
+    def test_leaving_bsod_asks_for_the_time_again(self):
+        rec = self._bsod()
+        self.assertEqual(self._time(rec)["value"], checklist.DUMP_TIME_WAIVER)
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertFalse(self._time(res["draft"])["provided"])
+        self.assertNotIn("crash dump", res["draft"]["draft_plain"])
+
+        back = recategorize.change_category(rec["draft_id"], "BSOD")
+        self.assertEqual(back["draft"]["draft_plain"], rec["draft_plain"])
+
+    def test_a_time_the_customer_gave_is_kept(self):
+        rec = self._bsod()
+        stated = self.store.get(rec["draft_id"])["analysis"]
+        self._time({"analysis": stated}).update(value="2026-12-01 10:15", source="case text")
+        self.store.update(rec["draft_id"], analysis=stated)
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertEqual(self._time(res["draft"])["value"], "2026-12-01 10:15")
+
+    def test_a_first_response_corrected_to_bsod_ticks_the_attached_dump(self):
+        rec = self._draft(self._analysis(upload_names=["WRT_log.zip", "MEMORY.DMP"]))
+
+        res = recategorize.change_category(rec["draft_id"], "BSOD")
+
+        self.assertIn("Y (included): MEMORY.DMP", res["draft"]["draft_plain"])
+        self.assertEqual(self._time(res["draft"])["value"], checklist.DUMP_TIME_WAIVER)
+        self.assertEqual(res["draft"]["analysis"]["bsod"], {})       # what the run did stays as it was
+
+    def test_a_first_response_does_not_guess_what_an_archive_holds(self):
+        for domain, rec in (("BSOD", self._draft(self._analysis(upload_names=["SKU15.zip"]))),
+                            ("WowLAN", self._bsod(upload_names=["MEMORY.zip", "SKU15.zip"]))):
+            with self.subTest(to=domain):
+                res = recategorize.change_category(rec["draft_id"], domain)
+                self.assertEqual((res["ok"], res["http_status"]), (False, 409))
+                self.assertIn("SKU15.zip", res["error"])
 
 
 class TestTheCorrectionIsRecordedWhenTheReplyIsPosted(_StoreCase):

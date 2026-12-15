@@ -70,55 +70,63 @@ def _refuse(error: str, status: int = 400, **more) -> dict:
     return dict({"ok": False, "error": error, "http_status": status}, **more)
 
 
-def _log_request_for(analysis: CaseAnalysis, domain: str, analysed: str) -> tuple[str, str]:
-    """Which log a request_logs reply asks for once its category is `domain`:
-    (log_request_reason, ""), or ("", why the reply cannot be rewritten).
+def _known_uploads(analysis: CaseAnalysis) -> Optional[list]:
+    """The name of every upload of the case, or None when the draft does not
+    have them all (it is from before they were kept)."""
+    if analysis.upload_names is not None:
+        return [str(n) for n in analysis.upload_names]
+    listed = (analysis.pick_decision or {}).get("archives")
+    # the panel's list is complete as long as it is not full
+    if listed is not None and len(listed) < ATTACHMENTS_LISTED:
+        return [str(u.get("name") or "") for u in listed]
+    return None
 
-    A BSOD needs the crash dump, every other category the WRT logs, and the
-    run looked only for the one its own category needs. `analysed` is the
-    reason that run found. Crossing between the two changes the request - but
-    only when no upload may be the very file the new reply would ask for:
-    the customer must not be told that something they sent is missing."""
-    by_hand = " — nothing was changed; edit the text by hand"
-    bsod = analysis.bsod or {}
-    if domain == BSOD_DOMAIN:
-        if analysed == "no_dump" or bsod:       # the run already handled it as a BSOD
-            return analysed, ""
-        pick = analysis.pick_decision or {}
-        names, listed = pick.get("upload_names"), pick.get("archives")
-        # A draft from before all names were kept: the panel's list is
-        # complete as long as it is not full.
-        if names is None and listed is not None and len(listed) < ATTACHMENTS_LISTED:
-            names = [str(u.get("name") or "") for u in listed]
-        if names is None:
-            return "", ("this draft does not say which files are attached to the case (or not all of "
-                        "them), so it is not known whether a crash dump is among them" + by_hand)
-        chosen = analysis.chosen_attachment
-        # An archive the run opened and found logs in is a log capture, even
-        # when its name does not say so.
-        if ((analysed == "log_not_covering" or any((analysis.archive_contents or {}).values()))
-                and not _DUMP_NAME_RE.search(chosen)):
-            names = [n for n in names if n != chosen]
-        dumps = [str(d[0]) for d in find_dump_attachments([(n,) for n in names])]
+
+def _follow_category(analysis: CaseAnalysis, domain: str, analysed: str) -> str:
+    """Set what the reply asks for, or ticks, because of the category: a BSOD
+    needs the crash dump (which also gives the failure time), every other
+    category the WRT logs. Returns "", or why the reply cannot be rewritten.
+
+    The run looked only for the file its own category needs. So a correction
+    across that line is made only when the uploads show that the file the new
+    reply asks for is not among them: the customer must not be told that
+    something they sent is missing. `analysed` is the log_request_reason the
+    run found."""
+    run_was_bsod = bool(analysis.bsod) or analysed == "no_dump"
+    to_bsod = domain == BSOD_DOMAIN
+    analysis.bsod_case = to_bsod
+    analysis.log_request_reason = analysed
+    if to_bsod == run_was_bsod:
+        return ""
+    uploads = _known_uploads(analysis)
+    if uploads is None:
+        return ("this draft does not say which files are attached to the case (or not all of "
+                f"them), so it is not known whether a {'crash dump' if to_bsod else 'WRT log'} "
+                "is among them")
+    if to_bsod:
+        dumps = [str(d[0]) for d in find_dump_attachments([(n,) for n in uploads])]
+        named = all(_DUMP_NAME_RE.search(n) for n in dumps)
+        if dumps and not (named and analysis.mode == "first_response"):
+            # Also an archive the run opened: it looked for logs in it, and
+            # having found some does not mean there is no dump next to them.
+            return (f"the case has an upload that may be the crash dump ({', '.join(dumps[:3])}), "
+                    "which the analysis did not look at, so the reply could ask for something "
+                    "the customer already sent")
         if dumps:
-            return "", (f"the case has an upload that may be the crash dump ({', '.join(dumps[:3])}), "
-                        "which the analysis did not look at, so a reply asking for a dump could "
-                        "be wrong" + by_hand)
-        return "no_dump", ""
-    if analysed != "no_dump":
-        return analysed, ""
-    # A draft from before the names were kept is refused: the case reader's
-    # pick is its best match, not a list of what is attached.
-    names = bsod.get("upload_names")
-    if names is None:
-        return "", ("this draft does not say which files are attached to the case, so it is "
-                    "not known whether a WRT log is among them" + by_hand)
-    archives = [n for n in names if n.lower().endswith(_ARCHIVE_EXTS)]
-    if archives:
-        return "", (f"the case has a log archive ({', '.join(archives[:3])}) the analysis did not "
-                    "open because it took the case for a BSOD, so a reply asking for WRT logs "
-                    "could be wrong" + by_hand)
-    return "", ""
+            analysis.bsod = {"dumps": dumps}       # ticked as included, as a BSOD run does
+        if analysis.mode == "request_logs":
+            analysis.log_request_reason = "no_dump"
+        return ""
+    unreadable = analysis.chosen_attachment if analysed == "unreadable_archive" else ""
+    logs = [n for n in uploads if n.lower().endswith(_ARCHIVE_EXTS)
+            and not _DUMP_NAME_RE.search(n) and n != unreadable]
+    if logs:
+        return (f"the case has an archive that may be the log ({', '.join(logs[:3])}), which the "
+                "analysis did not open because it took the case for a BSOD, so the reply could ask "
+                "for something the customer already sent")
+    if analysed == "no_dump":
+        analysis.log_request_reason = ""
+    return ""
 
 
 def _domain_decision(analysis: CaseAnalysis, domain: str, subcategory: str,
@@ -177,10 +185,9 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
     # correction starts from it and not from the first one.
     analysed_request = str((rec.get("analysis") or {}).get("log_request_analysed",
                                                            analysis.log_request_reason) or "")
-    if analysis.mode == "request_logs":
-        analysis.log_request_reason, problem = _log_request_for(analysis, domain, analysed_request)
-        if problem:
-            return _refuse(problem, 409)
+    problem = _follow_category(analysis, domain, analysed_request)
+    if problem:
+        return _refuse(problem + " — nothing was changed; edit the text by hand", 409)
 
     earlier_fills = analysis.checklist_fills or {}
     analysis.issue_domain = domain

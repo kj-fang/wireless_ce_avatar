@@ -496,6 +496,8 @@ class CaseAnalysis:
     log_request_reason: str = ""                       # request_logs wording: no_archive |
                                                        #   no_wrt_inside | unreadable_archive |
                                                        #   log_not_covering | no_dump (BSOD)
+    upload_names: Optional[list] = None                # every upload of the case (never cut);
+                                                       #   None: a draft from before it was kept
     subcategory: str = ""                              # IPS Core issue subcategory (customer-selected)
     checklist_fills: dict = field(default_factory=dict)  # pre-filled first-response items
     customer_history: str = ""                         # customer-authored comments only
@@ -1000,6 +1002,7 @@ class HandsfreeRunner:
             analysis.mode = "error"
             analysis.error = "case fetch failed — no subject/description"
             return analysis
+        analysis.upload_names = _upload_names(case_ctx.attachment_list)
         bsod_hint = _bsod.quick_hint(analysis.subject, analysis.subcategory,
                                      analysis.description)
         # BSOD cases go to the BSOD branch whatever their subcategory says.
@@ -1424,7 +1427,6 @@ class HandsfreeRunner:
             chosen_name = (analysis.case_reader or {}).get("attachment_name") or ""
             pd = analysis.pick_decision = {
                 "archives": _describe_attachments(case_ctx.attachment_list),
-                "upload_names": _upload_names(case_ctx.attachment_list),
                 "reader_pick": chosen_name,
                 "reader_reason": str((analysis.case_reader or {}).get("attachment_reason") or "")[:300],
                 "match": "", "fallback_used": False, "chosen": "", "chosen_rule": "",
@@ -2167,7 +2169,6 @@ class HandsfreeRunner:
                     and str(a or "").strip().lower() not in ("", "na", "n/a", "none")):
                 codes = str(a).strip()
         analysis.bsod = {"dumps": names, "bugcheck_codes": codes, "dumps_path": "",
-                         "upload_names": _upload_names(case_ctx.attachment_list),
                          "email": "", "submitted": False, "status": "", "detail": "",
                          "skipped": "", "previous": [], "failed": [],
                          "results": [], "result_html": "", "result_waited_s": 0}

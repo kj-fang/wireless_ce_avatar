@@ -14,8 +14,8 @@ HTML's shape):
                              HW-DRIPS (SoC) blockers, standby settings
 
 Every value that a report does not carry is said to be missing, with the
-reason, never left blank or guessed: the HTML report does not record time
-per PDC phase or phase offenders (only the XML does), and a simulated or
+reason, never left blank or guessed: for a session with DRIPS data, only the
+XML report records time per PDC phase and phase offenders, and a simulated or
 relative-capacity battery gives no drain in mW.
 
 Times in the report's blocker data (ActiveTime) are 100 ns ticks; session
@@ -199,7 +199,8 @@ def standby_context(raw: Optional[dict], battery: Optional[dict] = None) -> dict
         ctx["drain"] = {"status": "ok", "mwh": round(used, 1), "mw": round(used / hours, 1),
                         "text": f"{used / hours:,.0f} mW ({used:,.0f} mWh over {hours:.2f} h)"}
 
-    # Time per PDC phase (XML only: the HTML lists phases with blocking time).
+    # Time per PDC phase (for a session with DRIPS data, XML only: the HTML
+    # lists its phases with blocking time).
     phases, offenders = [], []
     for b in _group(raw, "PDC Phases"):
         name = str(b.get("Name") or "")
@@ -217,8 +218,8 @@ def standby_context(raw: Optional[dict], battery: Optional[dict] = None) -> dict
                                                          key=lambda p: -p["pct"])}
     else:
         ctx["phases"] = {"status": "missing", "text": (
-            "The report records no time per PDC phase for this session: HTML reports never do, and "
-            "XML reports (powercfg /sleepstudy /xml) only for sessions with DRIPS data.")}
+            "The report records no time per PDC phase for this session: HTML reports "
+            "do so only for sessions without DRIPS data, and XML reports (powercfg /sleepstudy /xml) only for sessions with DRIPS data.")}
     ctx["phase_offenders"] = offenders
 
     # Activators: who asked the system to stay up.

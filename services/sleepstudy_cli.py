@@ -28,7 +28,7 @@ The simplest use, on the machine that slept:
 MCS Analyzer generates it); both are read into the same data, and so is the
 older static HTML report (Windows 10 up to about 20H2; local times only, DRIPS
 to the whole percent: report_format "html_static"). It also takes
-a .zip (extracted beside it) or a folder holding exactly one report. Without
+a .zip, .7z (extracted beside it), or a folder holding exactly one report. Without
 --logs, the driver log beside the report is used; when there is none, the
 report is analysed alone and result.json says missing_driver_log. No report
 in it: exit 3, E_NO_SLEEPSTUDY_REPORT; several: E_MULTIPLE_SLEEPSTUDY_REPORTS.
@@ -59,6 +59,10 @@ Options for the first form:
                         --question, --device, --device-id, --evidence and
                         --include-unflagged apply to each --session-id given;
                         an issue time or window belongs to one session only
+    --ac (or -ac)       also take the sessions that ran plugged in (AC mode),
+                        by the same DRIPS and RED blocker rules; without it
+                        only battery sessions are. Drain in mW cannot be
+                        measured on AC
     --window-start/--window-end (or --issue-time) without --session-id
                         analyse that window: the report session it falls in,
                         or the window alone (e.g. another tool's live capture)
@@ -81,7 +85,7 @@ A job file carries the same, for any number of sessions:
          "device": "wifi", "device_id": "\\_SB.PC00.CNVW",
          "evidence": ["ETW: Wi-Fi out of D3 169 s (32% of standby), 12 entries"]}
       ],
-      "options": {"dry_run": false, "collect": false}
+      "options": {"dry_run": false, "collect": false, "include_ac": false}
     }
     ("collect": true replaces "driver_logs" and makes "report" optional.
      A session is a report session by id -- with "include_unflagged": true
@@ -195,6 +199,8 @@ def job_from_args(args) -> dict:
             job.setdefault("options", {})["collect"] = True
         if args.no_elevate:
             job.setdefault("options", {})["no_elevate"] = True
+        if args.include_ac:
+            job.setdefault("options", {})["include_ac"] = True
         return job
     if not (args.report or args.collect or args.logs):
         raise JobError("E_INPUT_INVALID",
@@ -233,7 +239,7 @@ def job_from_args(args) -> dict:
     return {"schema_version": SCHEMA_VERSION, "case_id": args.case_id or "", "report": args.report or "",
             "driver_logs": [args.logs] if args.logs else [], "sessions": sessions,
             "options": {"dry_run": bool(args.dry_run), "collect": bool(args.collect),
-                        "no_elevate": bool(args.no_elevate)}}
+                        "no_elevate": bool(args.no_elevate), "include_ac": bool(args.include_ac)}}
 
 
 DEVICE_NAMES = {"wifi": "wifi", "wi-fi": "wifi", "wlan": "wifi", "bt": "bt", "bluetooth": "bt"}
@@ -359,26 +365,29 @@ def validate(job: dict) -> dict:
     raw_logs = job.get("driver_logs") or []
     raw_logs = [raw_logs] if isinstance(raw_logs, str) else raw_logs
     if not report and not collect and len(raw_logs) == 1:
-        # No report, one capture: a zip or folder that also holds the Sleep
+        # No report, one capture: an archive or folder that also holds the Sleep
         # Study report (a customer's whole upload) is read as both.
         from services import sleepstudy_input
         candidate = str(raw_logs[0]).strip()
-        if os.path.isdir(candidate) or (os.path.isfile(candidate) and candidate.lower().endswith(".zip")):
+        if os.path.isdir(candidate) or (os.path.isfile(candidate) and candidate.lower().endswith((".zip", ".7z"))):
             try:
                 report = sleepstudy_input.resolve(candidate)["report"]
                 job = {**job, "driver_logs": [candidate]}
-            except sleepstudy_input.InputError:
-                pass
+            except sleepstudy_input.InputError as exc:
+                # No single report in it is fine here; an archive that cannot
+                # be opened is not, and its own error says why.
+                if exc.code not in ("E_NO_SLEEPSTUDY_REPORT", "E_MULTIPLE_SLEEPSTUDY_REPORTS"):
+                    raise JobError(exc.code, exc.message, EXIT_INPUT)
     if not report and not collect and not times_only:
         raise JobError("E_INPUT_INVALID",
-                       "give a Sleep Study report (--report: .html, .xml, a .zip or folder holding one) "
+                       "give a Sleep Study report (--report: .html, .xml, a .zip, .7z or folder holding one) "
                        "to pick or name sessions; without one, give the issue time or window "
                        "(--issue-time / --window-start --window-end)", EXIT_INPUT)
     logs = job.get("driver_logs") or []
     if isinstance(logs, str):
         logs = [logs]
     logs = [str(p).strip() for p in logs if str(p).strip()]
-    # The report as the NW page takes it: a zip is extracted, a folder looked
+    # The report as the NW page takes it: an archive is extracted, a folder looked
     # into; with no driver log given, the one beside the report is used.
     missing_driver_log = False
     if report:
@@ -406,19 +415,19 @@ def validate(job: dict) -> dict:
     for i, path in enumerate(logs):
         if not os.path.exists(path):
             raise JobError("E_INPUT_INVALID", f"driver log path not found: {path!r}", EXIT_INPUT)
-        # A zipped capture (e.g. a WRT zip, or the second upload of an MCP
+        # An archived capture (e.g. WRT, or the second upload of an MCP
         # front end) is extracted beside it and read as a folder.
-        if os.path.isfile(path) and path.lower().endswith(".zip"):
+        if os.path.isfile(path) and path.lower().endswith((".zip", ".7z")):
             from services import sleepstudy_input
             try:
-                logs[i] = sleepstudy_input.extract_zip(path)
+                logs[i] = sleepstudy_input.extract_archive(path)
             except sleepstudy_input.InputError as exc:
                 raise JobError(exc.code, exc.message, EXIT_INPUT)
     return {"case_id": str(job.get("case_id") or ""), "report": report,
             "driver_log": logs[0] if logs else "", "sessions": sessions,
             "dry_run": bool(options.get("dry_run")), "collect": collect,
             "no_elevate": bool(options.get("no_elevate")), "collection": None, "warnings": warnings,
-            "missing_driver_log": missing_driver_log}
+            "missing_driver_log": missing_driver_log, "include_ac": bool(options.get("include_ac"))}
 
 
 COLLECTION_FILE = "collection.json"
@@ -614,6 +623,7 @@ def session_entry(p: dict) -> dict:
         "sleep_study": {
             "type": p.get("type_label") or "",
             "duration": p.get("duration") or "",
+            "on_ac": bool(p.get("on_ac")),
             "sw_drips_pct": p.get("sw_drip_pct"), "hw_drips_pct": p.get("hw_drip_pct"),
             "verdict": p.get("html_verdict") or "",
             "short_device_wakes": p.get("short_device_wakes"),
@@ -647,7 +657,8 @@ def session_entry(p: dict) -> dict:
     }
 
 
-def ineligible_reason(raw: Optional[dict], drip_threshold: float) -> tuple[str, str]:
+def ineligible_reason(raw: Optional[dict], drip_threshold: float,
+                      include_ac: bool = False) -> tuple[str, str]:
     """(code, reason) for a requested session the analysis does not take."""
     from services import sleepstudy_analyzer as ssa
 
@@ -655,8 +666,8 @@ def ineligible_reason(raw: Optional[dict], drip_threshold: float) -> tuple[str, 
         return "E_SESSION_NOT_FOUND", "the report has no session with this id"
     if raw.get("Type") not in ssa.MS_SESSION_TYPES:
         return "E_SESSION_NOT_ELIGIBLE", "not a Modern Standby session"
-    if raw.get("OnAc", True):
-        return "E_SESSION_NOT_ELIGIBLE", "on AC (charging); only battery sessions are analysed"
+    if raw.get("OnAc", True) and not include_ac:
+        return "E_SESSION_NOT_ELIGIBLE", "on AC (plugged in); add --ac (include_ac) to take AC sessions too"
     sw, hw = ssa.compute_drip_percentages(raw)
     if not any(v is not None and v < drip_threshold for v in (sw, hw)):
         return "E_SESSION_NOT_ELIGIBLE", f"DRIPS not below {drip_threshold:.0f}%"
@@ -760,6 +771,7 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
     from services import sleepstudy_analyzer as ssa
     from services import sleepstudy_pipeline as sp
 
+    include_ac = bool(job.get("include_ac"))
     job_warnings = list(job.get("warnings") or [])
     for warning in job_warnings:
         log(f"⚠ {warning}")
@@ -797,7 +809,8 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                                  point_template=point_template,
                                  session_ids=([(s["session_id"], s["device"]) for s in job["sessions"]
                                                if s["session_id"]] if job["sessions"] else None),
-                                 overrides=overrides, caller_points=caller_points):
+                                 overrides=overrides, caller_points=caller_points,
+                                 include_ac=include_ac):
         kind = event["type"]
         if kind == "step":
             log(event["content"])
@@ -816,10 +829,10 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
     found = {str(p.get("session_id")) for p in points}
     for sid in dict.fromkeys(wanted):
         if sid not in found:
-            code, reason = ineligible_reason(raw_by_id.get(sid), sp.DRIP_THRESHOLD)
+            code, reason = ineligible_reason(raw_by_id.get(sid), sp.DRIP_THRESHOLD, include_ac)
             sessions.append({"session_id": sid, "status": "not_eligible" if code != "E_SESSION_NOT_FOUND"
                              else "not_found", "code": code, "message": reason, "finding": None})
-    system = (sp.system_sessions(job["report"]) if job["report"] else
+    system = (sp.system_sessions(job["report"], include_ac=include_ac) if job["report"] else
               {"bad_total": 0, "wireless": 0, "system": 0, "groups": []})
     overall = overall_summary(job, points, system, summary_llm, log) if summary_llm is not None else ""
     # The machine the report describes, and whether the driver log is from it.
@@ -847,6 +860,7 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
             # In result.json's warnings; report.html shows it on the System card.
             machine_warnings = [check["message"]]
             log(f"⚠ {check['message']}")
+    advice = sp.os_activity_advice(system)
     reach, reach_md = log_reach(job, payload)
     for line in reach_md.splitlines():
         if line.startswith("- "):
@@ -864,6 +878,8 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         "highlights": [],
         "key_facts": {},
         "dry_run": job["dry_run"],
+        # Whether sessions on AC (plugged in) were taken too (--ac).
+        "include_ac": include_ac,
         "report": job["report"],
         "driver_log": job["driver_log"],
         "missing_driver_log": bool(job.get("missing_driver_log")),
@@ -873,9 +889,13 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         "collection": job.get("collection"),
         "bad_sessions": {"total": system["bad_total"], "wireless": system["wireless"],
                          "system": system["system"],
+                         # Plugged-in ones among them (--ac), or left out without it.
+                         "on_ac": system.get("on_ac", 0), "ac_left_out": system.get("ac_left_out", 0),
                          "system_blockers": [{"blocker": g["blocker"], "sessions": g["sessions"],
                                               "lowest_sw_drips_pct": g["worst_sw"]}
                                              for g in system["groups"]]},
+        # Next steps for system sessions led by Windows background work, or null.
+        "platform_advice": advice,
         "driver_log_reach": reach,
         "sessions": sessions,
         "warnings": job_warnings + machine_warnings + (final or {}).get("warnings", []),
@@ -888,6 +908,9 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         "_markdown": ((f"{system_card}\n\n" if system_card else "")
                       + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
                       + (f"## Overall summary (all sessions)\n\n{overall}\n\n---\n\n" if overall else "")
+                      # The overall summary carries it already.
+                      + (f"## Platform (system) sessions\n\n{sp.os_activity_html(advice)}\n\n"
+                         if advice and not overall else "")
                       + reach_md + (final or {}).get("markdown", "")),
     }
     result["highlights"], result["key_facts"] = brief(result)
@@ -948,7 +971,7 @@ def brief(result: dict) -> tuple[list, dict]:
         "report_format": system.get("report_format") or "",
         "machine_check": check.get("status") or "unknown",
         "driver_log_found": bool(result.get("driver_log")) and not result.get("missing_driver_log"),
-        "bad_sessions": {k: (result.get("bad_sessions") or {}).get(k, 0) for k in ("total", "wireless", "system")},
+        "bad_sessions": {k: (result.get("bad_sessions") or {}).get(k, 0) for k in ("total", "wireless", "system", "on_ac", "ac_left_out")},
         "sessions": {"total": len(sessions), "analysed": len(analysed), **status_counts},
         "causes": [{"cause": c, "sessions": ids}
                    for c, ids in sorted(causes.items(), key=lambda kv: (-len(kv[1]), kv[0]))],
@@ -982,6 +1005,8 @@ def brief(result: dict) -> tuple[list, dict]:
             tags.append(str(ss["duration"]))
         if ss.get("sw_drips_pct") is not None:
             tags.append(f"SW DRIPS {ss['sw_drips_pct']:.0f}%")
+        if ss.get("on_ac"):
+            tags.append("on AC")
         if drain.get("status") == "ok":
             tags.append(f"{drain['mw']:,.0f} mW")
         lines.append(f"Session {s.get('session_id')} ({', '.join(t for t in tags if t)}): "
@@ -1004,6 +1029,13 @@ def brief(result: dict) -> tuple[list, dict]:
             lines.append(f"{sp.DEVICE_LABELS.get(device, device)} driver log reaches back to "
                          f"{'' if r.get('exact') else 'at least '}{r.get('from')}: {len(older)} older bad "
                          "session(s) cannot be analysed from it.")
+    advice = result.get("platform_advice")
+    if advice:
+        lines.append(f"Platform: {advice['summary']} Steps: platform_advice in result.json.")
+    left_out = facts["bad_sessions"]["ac_left_out"]
+    if left_out:
+        lines.append(f"{left_out} low-DRIPS session(s) on AC (plugged in) were left out; add --ac "
+                     "(include_ac) to take them too.")
     if result.get("dry_run"):
         lines.append(f"Dry run: {len(sessions)} session(s) selected and cut; no LLM call was made.")
     if not sessions and not lines:
@@ -1104,7 +1136,8 @@ def log_reach(job: dict, payload: dict) -> tuple[dict, str]:
         return {}, ""
     if job["report"]:
         offset = sp.session_utc_offset(None, (payload.get("ReportInformation") or {}).get("UtcOffset"))
-        bad = sp.time_points(job["report"], max_points=100000, per_device=100000)
+        bad = sp.time_points(job["report"], max_points=100000, per_device=100000,
+                             include_ac=bool(job.get("include_ac")))
     else:
         # No report: the clock of the caller's own times.
         first = next((s["window_start"] for s in job["sessions"] if s["window_start"] is not None), None)
@@ -1199,8 +1232,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sleepstudy-analyze",
         description="Sleep Study -> Wi-Fi / Bluetooth driver log analysis (JSON in, JSON out).")
     ap.add_argument("--input", help="job file (JSON); replaces --report/--logs/--session-id")
-    ap.add_argument("--report", help="Sleep Study report: .html, .xml (powercfg /sleepstudy /xml, MCS Analyzer), or a .zip / folder holding one")
-    ap.add_argument("--logs", help="capture folder or driver log (WiFiLog, WifiDriver*.etl, *.hci.txt)")
+    ap.add_argument("--report", help="Sleep Study report: .html, .xml (powercfg /sleepstudy /xml, MCS Analyzer), or a .zip, .7z or folder holding one")
+    ap.add_argument("--logs", help="capture folder, .zip/.7z archive, or driver log (WiFiLog, WifiDriver*.etl, *.hci.txt)")
     ap.add_argument("--out", help="output folder (result.json, report.md/.html, excerpts/); "
                                   "default %%USERPROFILE%%\\SleepStudyDriverAnalysis\\<date_time>_<id>")
     ap.add_argument("--session-id", action="append", help="session to analyse (repeatable)")
@@ -1218,6 +1251,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--include-unflagged", "--force", dest="force", action="store_true",
                     help="analyse each --session-id even if Sleep Study did not flag it as a bad "
                          "wireless session (--force: the older name)")
+    ap.add_argument("--ac", "-ac", "--include-ac", dest="include_ac", action="store_true",
+                    help="also analyse sessions that ran plugged in (AC mode); without it only "
+                         "battery sessions are taken")
     ap.add_argument("--case-id", help="echoed in result.json")
     ap.add_argument("--dry-run", action="store_true", help="stop before the LLM")
     ap.add_argument("--collect", action="store_true",

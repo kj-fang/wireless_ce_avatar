@@ -861,6 +861,9 @@
         window.__avatarHistoryLoading = (window.__avatarHistoryLoading || 0) + 1;
         window.refreshChatRecipientAvailability?.();
         let contextRestored = false;
+        // A profile that loads reports on its own page (NW) says whether this
+        // load is still the latest one when its response arrives.
+        const isCurrent = typeof onHistoryLoadStarted === 'function' ? onHistoryLoadStarted() : () => true;
         try {
             const res = await fetch(`${CHATBOT_API}/history/load`, {
                 method: 'POST',
@@ -868,6 +871,7 @@
                 body: JSON.stringify({conversation_id: id}),
             });
             const data = await res.json();
+            if (!isCurrent()) return;
             if (!data || !data.success) {
                 if (typeof showToast === 'function') {
                     showToast({message: '⚠️ Could not load conversation.', ttlMs: 4000});

@@ -1422,19 +1422,22 @@ def _approve_under_post_lock(draft_id: str, edited_plain: Optional[str],
                          f"'{VISIBILITY_INTERNAL}' (Private to Intel) or "
                          f"'{VISIBILITY_EXTERNAL}' (visible to the customer)"}
     case_nbr = rec["case_nbr"]
-    # A mail-triggered draft becomes an Outlook reply draft on this PC:
-    # no IPS sign-in and no cross-machine case claim are involved.
-    if rec.get("email"):
-        return _approve_and_post_locked(draft_id, edited_plain, None, visibility)
-    # The comment goes out under the IPS session of this PC, so it must
-    # be the reviewer's own sign-in — resolved now, not from page state.
-    try:
-        reviewer = _signed_in_identity()
-    except Exception as e:
-        return {"ok": False,
-                "error": "not signed in to IPS on this PC, so the comment could "
-                         f"not be posted in your name ({type(e).__name__}: {e}) — "
-                         "use 'Sign in to IPS' on the page and approve again"}
+    # A mail-triggered draft becomes an Outlook reply draft on this PC: no IPS
+    # sign-in is involved. The comment of any other draft goes out under the
+    # IPS session of this PC, so it must be the reviewer's own sign-in —
+    # resolved now, not from page state.
+    reviewer: Optional[dict] = None
+    if not rec.get("email"):
+        try:
+            reviewer = _signed_in_identity()
+        except Exception as e:
+            return {"ok": False,
+                    "error": "not signed in to IPS on this PC, so the comment could "
+                             f"not be posted in your name ({type(e).__name__}: {e}) — "
+                             "use 'Sign in to IPS' on the page and approve again"}
+    # Both kinds take the case claim: it also keeps a category rewrite on
+    # another PC (recategorize) from replacing the draft's text while the old
+    # text is being posted or saved in Outlook.
     holder = store.claim_case(case_nbr, _reviewer_id(reviewer))
     if holder:
         return {"ok": False, "error": f"{holder} is posting to case {case_nbr} "

@@ -495,6 +495,51 @@ class TestWhatIsRefused(_StoreCase):
         self.assertIn("Bob (bob@pc) is posting to case 01090001", res["error"])
         self._unchanged(rec)
 
+    def test_while_an_outlook_reply_is_being_saved(self):
+        """The draft is marked posted after Outlook saved the reply: its text
+        must still be the one that was saved."""
+        self.store.save_config({"dry_run": False})
+        rec = self._draft(email={"entry_id": "E1", "store_id": "S", "subject": "IPS 01090001",
+                                 "sender_name": "Cust"})
+        during = {}
+
+        class _Outlook:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def save_reply_draft(self, email, html, **kw):
+                during["html"] = html
+                during["rewrite"] = recategorize.change_category(rec["draft_id"], "WowLAN")
+                return {"entry_id": "R1", "to": "cust@example.com", "subject": "RE: IPS 01090001"}
+
+        with patch("services.handsfree.outlook_source.Outlook", _Outlook), \
+                patch("services.handsfree.local_settings.effective_config",
+                      return_value=self.store.load_config()):
+            res = orch.approve_and_post(rec["draft_id"], via="beacon_page")
+
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertEqual((during["rewrite"]["ok"], during["rewrite"]["http_status"]), (False, 409))
+        self.assertIn("Yellow Bang", during["html"])
+        self.assertEqual(self.store.get(rec["draft_id"])["status"], "posted")
+        self._unchanged(rec)
+        self.assertIsNone(self.store.claim_case("01090001", "Bob (bob@pc)"))
+
+    def test_an_outlook_reply_waits_for_a_rewrite_on_another_pc(self):
+        self.store.save_config({"dry_run": False})
+        rec = self._draft(email={"entry_id": "E1", "store_id": "S", "subject": "IPS 01090001"})
+        self.assertIsNone(self.store.claim_case("01090001", "bob@pc"))
+
+        with patch("services.handsfree.outlook_source.Outlook") as outlook:
+            res = orch.approve_and_post(rec["draft_id"], via="beacon_page")
+
+        self.assertFalse(res["ok"])
+        self.assertIn("bob@pc", res["error"])
+        outlook.assert_not_called()
+        self.assertEqual(self.store.get(rec["draft_id"])["status"], "pending_review")
+
     def test_the_posting_claim_is_given_back(self):
         rec = self._draft()
 

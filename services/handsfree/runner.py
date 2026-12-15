@@ -494,7 +494,8 @@ class CaseAnalysis:
     issue_domain: str = ""                             # debug-checklist domain (tab name)
     issue_subcategory: str = ""                        # checklist sub-category (e.g. Roaming)
     log_request_reason: str = ""                       # request_logs wording: no_archive |
-                                                       #   no_wrt_inside | unreadable_archive
+                                                       #   no_wrt_inside | unreadable_archive |
+                                                       #   log_not_covering | no_dump (BSOD)
     subcategory: str = ""                              # IPS Core issue subcategory (customer-selected)
     checklist_fills: dict = field(default_factory=dict)  # pre-filled first-response items
     customer_history: str = ""                         # customer-authored comments only
@@ -2155,6 +2156,9 @@ class HandsfreeRunner:
                     and str(a or "").strip().lower() not in ("", "na", "n/a", "none")):
                 codes = str(a).strip()
         analysis.bsod = {"dumps": names, "bugcheck_codes": codes, "dumps_path": "",
+                         # all uploads: a reviewer who corrects the category
+                         # (recategorize) needs to know what is attached
+                         "uploads": _describe_attachments(case_ctx.attachment_list),
                          "email": "", "submitted": False, "status": "", "detail": "",
                          "skipped": "", "previous": [], "failed": [],
                          "results": [], "result_html": "", "result_waited_s": 0}

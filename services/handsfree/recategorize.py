@@ -21,6 +21,7 @@ from dataclasses import fields
 from typing import Optional
 
 from . import orchestrator
+from .bsod import _ARCHIVE_EXTS, _DUMP_NAME_RE, find_dump_attachments
 from .checklist import (FALLBACK_DOMAIN, _SUBCAT_ASK, build_fills, domain_subcategories,
                         load_checklist)
 from .composer import compose
@@ -32,6 +33,7 @@ CATEGORY_MODES = ("first_response", "request_logs", "request_info")
 OPEN_STATUSES = ("pending_review", "post_failed")
 
 REVIEWER_SOURCE = "reviewer"
+BSOD_DOMAIN = "BSOD"
 
 
 def categories() -> list:
@@ -66,6 +68,54 @@ def _analysis_of(rec: dict) -> CaseAnalysis:
 
 def _refuse(error: str, status: int = 400, **more) -> dict:
     return dict({"ok": False, "error": error, "http_status": status}, **more)
+
+
+def _log_request_for(analysis: CaseAnalysis, domain: str, analysed: str) -> tuple[str, str]:
+    """Which log a request_logs reply asks for once its category is `domain`:
+    (log_request_reason, ""), or ("", why the reply cannot be rewritten).
+
+    A BSOD needs the crash dump, every other category the WRT logs, and the
+    run looked only for the one its own category needs. `analysed` is the
+    reason that run found. Crossing between the two changes the request - but
+    only when no upload may be the very file the new reply would ask for:
+    the customer must not be told that something they sent is missing."""
+    by_hand = " — nothing was changed; edit the text by hand"
+    bsod = analysis.bsod or {}
+    if domain == BSOD_DOMAIN:
+        if analysed == "no_dump" or bsod:       # the run already handled it as a BSOD
+            return analysed, ""
+        uploads = (analysis.pick_decision or {}).get("archives")
+        if uploads is None:
+            return "", ("this draft does not say which files are attached to the case, so it is "
+                        "not known whether a crash dump is among them" + by_hand)
+        names = [str(u.get("name") or "") for u in uploads]
+        chosen = analysis.chosen_attachment
+        # An archive the run opened and found logs in is a log capture, even
+        # when its name does not say so.
+        if ((analysed == "log_not_covering" or any((analysis.archive_contents or {}).values()))
+                and not _DUMP_NAME_RE.search(chosen)):
+            names = [n for n in names if n != chosen]
+        dumps = [str(d[0]) for d in find_dump_attachments([(n,) for n in names])]
+        if dumps:
+            return "", (f"the case has an upload that may be the crash dump ({', '.join(dumps[:3])}), "
+                        "which the analysis did not look at, so a reply asking for a dump could "
+                        "be wrong" + by_hand)
+        return "no_dump", ""
+    if analysed != "no_dump":
+        return analysed, ""
+    if "uploads" in bsod:
+        names = [str(u.get("name") or "") for u in bsod["uploads"]]
+    elif analysis.case_reader:                  # a draft from before the uploads were kept
+        names = [str(analysis.case_reader.get("attachment_name") or "")]
+    else:
+        return "", ("this draft does not say which files are attached to the case, so it is "
+                    "not known whether a WRT log is among them" + by_hand)
+    archives = [n for n in names if n.lower().endswith(_ARCHIVE_EXTS)]
+    if archives:
+        return "", (f"the case has a log archive ({', '.join(archives[:3])}) the analysis did not "
+                    "open because it took the case for a BSOD, so a reply asking for WRT logs "
+                    "could be wrong" + by_hand)
+    return "", ""
 
 
 def _domain_decision(analysis: CaseAnalysis, domain: str, subcategory: str,
@@ -120,6 +170,15 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
         return {"ok": True, "draft": rec, "changed": False, "text_changed": False,
                 "ai_fill": "", "from": before, "to": dict(before)}
 
+    # What the analysis run found stays on the draft, so that a second
+    # correction starts from it and not from the first one.
+    analysed_request = str((rec.get("analysis") or {}).get("log_request_analysed",
+                                                           analysis.log_request_reason) or "")
+    if analysis.mode == "request_logs":
+        analysis.log_request_reason, problem = _log_request_for(analysis, domain, analysed_request)
+        if problem:
+            return _refuse(problem, 409)
+
     earlier_fills = analysis.checklist_fills or {}
     analysis.issue_domain = domain
     analysis.issue_subcategory = subcategory
@@ -154,6 +213,8 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
             "checklist_fills": analysis.checklist_fills,
             "checklist_decision": decision,
             "domain_decision": analysis.domain_decision,
+            "log_request_reason": analysis.log_request_reason,
+            "log_request_analysed": analysed_request,
         })
         update = {
             "draft_plain": draft["plain"], "draft_html": draft["html"],
@@ -209,5 +270,6 @@ def _live_with_change(live, case_nbr: str, analysis: dict) -> Optional[dict]:
         "domain_decision": analysis.get("domain_decision") or {},
         "checklist_decision": analysis.get("checklist_decision") or {},
         "checklist_summary": f"{filled}/{total}",
+        "log_request_reason": analysis.get("log_request_reason", ""),
     })
     return live

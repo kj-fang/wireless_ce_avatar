@@ -230,6 +230,109 @@ class TestTheReplyIsWrittenAgain(_StoreCase):
         written.assert_not_called()
 
 
+class TestTheLogRequestFollowsTheCategory(_StoreCase):
+    """A BSOD reply asks for the crash dump, every other one for WRT logs."""
+    DUMP = "To root-cause a BSOD we need the Windows crash dump"
+    WRT = "we need the Intel wireless driver WRT logs"
+
+    def _bsod_draft(self, uploads=(), **more):
+        fields = dict(mode="request_logs", issue_domain="BSOD", log_request_reason="no_dump",
+                      bsod={"dumps": [], "uploads": [{"name": n} for n in uploads]})
+        fields.update(more)
+        return self._draft(self._analysis(**fields))
+
+    def _wrt_draft(self, uploads=(), **more):
+        return self._draft(self._analysis(
+            mode="request_logs", pick_decision={"archives": [{"name": n} for n in uploads]}, **more))
+
+    def _refused(self, rec, domain, *words):
+        before = self.store.get(rec["draft_id"])
+        self.ai.prompts.clear()
+        res = recategorize.change_category(rec["draft_id"], domain)
+        self.assertEqual((res["ok"], res["http_status"]), (False, 409))
+        for word in words + ("nothing was changed",):
+            self.assertIn(word, res["error"])
+        self.assertEqual(self.store.get(rec["draft_id"]), before)
+        self.assertEqual(self.ai.prompts, [])
+
+    def test_from_bsod_to_a_tool_asks_for_wrt_logs(self):
+        rec = self._bsod_draft(uploads=["screenshot.png"])
+        self.assertIn(self.DUMP, rec["draft_plain"])
+
+        res = recategorize.change_category(rec["draft_id"], "OEM Tools", "DRTU")
+
+        text = res["draft"]["draft_plain"]
+        self.assertIn(self.WRT, text)
+        self.assertIn("we could not find a WRT log archive attached to this case", text)
+        self.assertIn("=== Required Log (OEM Tools — DRTU) ===", text)
+        for word in ("BSOD", "crash dump", "MEMORY.DMP"):
+            self.assertNotIn(word, text)
+        analysis = res["draft"]["analysis"]
+        self.assertEqual(analysis["log_request_reason"], "")
+        self.assertEqual(analysis["checklist_decision"]["log_request_reason"], "")
+
+    def test_from_yellow_bang_to_bsod_asks_for_the_dump(self):
+        rec = self._wrt_draft(uploads=["screenshot.png"])
+        self.assertIn(self.WRT, rec["draft_plain"])
+
+        res = recategorize.change_category(rec["draft_id"], "BSOD")
+
+        text = res["draft"]["draft_plain"]
+        self.assertIn(self.DUMP, text)
+        self.assertNotIn("WRT", text)
+        self.assertEqual(res["draft"]["analysis"]["log_request_reason"], "no_dump")
+
+    def test_a_log_of_another_time_is_no_dump(self):
+        rec = self._wrt_draft(uploads=["SKU15.zip"], log_request_reason="log_not_covering",
+                              chosen_attachment="SKU15.zip",
+                              time_mismatch={"log_first": "10:00", "log_last": "11:00",
+                                             "issue_times": ["12:00"]})
+
+        res = recategorize.change_category(rec["draft_id"], "BSOD")
+
+        self.assertIn(self.DUMP, res["draft"]["draft_plain"])
+
+    def test_going_back_asks_again_for_what_the_analysis_asked(self):
+        rec = self._wrt_draft(uploads=["WRT_log.zip"], log_request_reason="no_wrt_inside",
+                              chosen_attachment="WRT_log.zip")
+        for domain in ("BSOD", "WowLAN", "BSOD", "Yellow Bang"):
+            res = recategorize.change_category(rec["draft_id"], domain)
+            self.assertTrue(res["ok"], res.get("error"))
+
+        self.assertEqual(res["draft"]["draft_plain"], rec["draft_plain"])
+        self.assertEqual(res["draft"]["analysis"]["log_request_reason"], "no_wrt_inside")
+
+    def test_a_dump_that_could_not_be_opened_is_asked_for_again_after_going_back(self):
+        rec = self._bsod_draft(uploads=["MEMORY.zip"], log_request_reason="unreadable_archive",
+                               chosen_attachment="MEMORY.zip")
+        for domain in ("WowLAN", "BSOD"):
+            res = recategorize.change_category(rec["draft_id"], domain)
+            self.assertTrue(res["ok"], res.get("error"))
+            self.assertIn("RE-UPLOAD the log archive", res["draft"]["draft_plain"])
+
+    def test_a_possible_dump_among_the_uploads_is_not_asked_for(self):
+        for name in ("MEMORY.DMP", "SKU15.zip"):
+            with self.subTest(upload=name):
+                self._refused(self._wrt_draft(uploads=[name]), "BSOD", name)
+
+    def test_a_log_archive_the_bsod_run_did_not_open_is_not_asked_for(self):
+        self._refused(self._bsod_draft(uploads=["WRT_log.7z"]), "WowLAN", "WRT_log.7z")
+
+    def test_a_bsod_draft_from_before_the_uploads_were_kept(self):
+        old = {"bsod": {"dumps": []}}
+        self._refused(self._bsod_draft(case_reader={"attachment_name": "WRT_log.zip"}, **old),
+                      "WowLAN", "WRT_log.zip")
+        self._refused(self._bsod_draft(**old), "WowLAN", "does not say which files")
+
+        rec = self._bsod_draft(case_reader={"attachment_name": ""}, **old)
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+        self.assertIn(self.WRT, res["draft"]["draft_plain"])
+
+    def test_unknown_uploads_are_not_taken_for_none(self):
+        self._refused(self._draft(self._analysis(mode="request_logs")), "BSOD",
+                      "does not say which files")
+
+
 class TestTheCorrectionIsRecordedWhenTheReplyIsPosted(_StoreCase):
     """orchestrator._track_post is what every finished approval reports to
     (an IPS comment and an Outlook reply draft alike)."""

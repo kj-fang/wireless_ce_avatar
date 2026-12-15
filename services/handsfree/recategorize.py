@@ -107,11 +107,10 @@ def _log_request_for(analysis: CaseAnalysis, domain: str, analysed: str) -> tupl
         return "no_dump", ""
     if analysed != "no_dump":
         return analysed, ""
-    if "upload_names" in bsod:
-        names = bsod["upload_names"]
-    elif analysis.case_reader:                  # a draft from before the uploads were kept
-        names = [str(analysis.case_reader.get("attachment_name") or "")]
-    else:
+    # A draft from before the names were kept is refused: the case reader's
+    # pick is its best match, not a list of what is attached.
+    names = bsod.get("upload_names")
+    if names is None:
         return "", ("this draft does not say which files are attached to the case, so it is "
                     "not known whether a WRT log is among them" + by_hand)
     archives = [n for n in names if n.lower().endswith(_ARCHIVE_EXTS)]

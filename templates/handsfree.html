@@ -778,6 +778,9 @@
   const IS_SERVER_VIEW = {{ 'true' if role == 'server' else 'false' }};
   let currentDraftId = null;
   let currentDraftMode = null;
+  // Category corrections the text in the box already has. Save and Approve
+  // send it: the app refuses a text from before a later rewrite.
+  let currentDraftChanges = 0;
   let pollTimer = null;
 
   function esc(s) {
@@ -2207,6 +2210,7 @@
     startDraftView(d.draft_id);
     currentDraftId = d.draft_id;
     currentDraftMode = d.mode || null;
+    currentDraftChanges = (d.category_changes || []).length;
     currentDraftCase = d.case_nbr || '';
     currentDraftEmail = d.email || null;
     document.getElementById('approve-btn-text').textContent =
@@ -2335,6 +2339,18 @@
     const cat = categoryByName(domain);
     document.getElementById('draft-category').title = cat ? cat.description : '';
   }
+  // The answer to a rewrite was lost: the rewrite may be done, or not. Read
+  // the draft until the app answers; null when it left the queue.
+  async function draftAfterLostRewrite(draftId) {
+    for (;;) {
+      try {
+        const r = await fetch('/handsfree/queue/' + encodeURIComponent(draftId));
+        if (r.ok) return await r.json();
+        if (r.status === 404) return null;
+      } catch (e) { /* not reachable yet */ }
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
   async function changeDraftCategory() {
     if (!draftCategory || !currentDraftId) return;
     const domain = document.getElementById('draft-category').value;
@@ -2348,20 +2364,37 @@
                     + 'for that category. Your edits to it will be lost.')) return;
     const status = document.getElementById('draft-category-status');
     const draftId = currentDraftId;
+    const changesBefore = currentDraftChanges;
     rewritingDrafts.set(draftId, label);
     applyRewriteLock();
-    let j = {};
+    let j = {}, lost = '';
     try {
       const r = await fetch('/handsfree/queue/' + encodeURIComponent(draftId) + '/category', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({domain: domain, subcategory: sub, via: 'beacon_page'}),
       });
+      if (r.status >= 500) throw new Error('HTTP ' + r.status);
       j = await r.json();
     } catch (e) {
-      j = {ok: false, error: 'no answer from the app (' + e + ')'};
+      lost = String(e);
+    }
+    let after = null;
+    if (lost) {
+      if (currentDraftId === draftId) status.textContent = 'no answer from the app — checking the draft…';
+      after = await draftAfterLostRewrite(draftId);     // the text stays locked until then
     }
     rewritingDrafts.delete(draftId);
     if (currentDraftId !== draftId) return;             // the reviewer moved on to another draft
+    if (lost) {
+      await openDraft(draftId);
+      if (currentDraftId === draftId) {
+        document.getElementById('post-status').textContent = after && (after.category_changes || []).length > changesBefore
+          ? 'the reply was rewritten for ' + label + ' (the answer from the app was lost, so the draft was loaded again)'
+          : 'no answer from the app (' + lost + '): the category has not changed so far';
+      }
+      loadQueue();
+      return;
+    }
     applyRewriteLock();
     document.getElementById('approve-btn').disabled = false;
     if (!j.ok) {
@@ -2374,6 +2407,7 @@
     }
     const d = j.draft;
     box.value = d.draft_plain || '';
+    currentDraftChanges = (d.category_changes || []).length;
     renderDraftChips(d.analysis || {});
     document.getElementById('draft-analysis').textContent = JSON.stringify(d.analysis || {}, null, 2);
     if (d.live) showLiveHistory(d);
@@ -2422,7 +2456,8 @@
     if (!currentDraftId) return;
     const r = await fetch('/handsfree/queue/' + encodeURIComponent(currentDraftId), {
       method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({draft_plain: document.getElementById('draft-text').value}),
+      body: JSON.stringify({draft_plain: document.getElementById('draft-text').value,
+                            category_changes: currentDraftChanges}),
     });
     const j = await r.json();
     document.getElementById('post-status').textContent = j.ok ? 'draft saved' : ('save failed: ' + j.error);
@@ -2451,7 +2486,8 @@
       method: 'POST', headers: {'Content-Type': 'application/json'},
       // via: which page this post came from (usage tracking)
       body: JSON.stringify({draft_plain: document.getElementById('draft-text').value,
-                            visibility: visibility, via: 'beacon_page'}),
+                            visibility: visibility, via: 'beacon_page',
+                            category_changes: currentDraftChanges}),
     });
     const j = await r.json();
     const postedName = j.ok && ((j.result && j.result.author && j.result.author.name)

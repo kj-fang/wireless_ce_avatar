@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from flask import Flask
+
 from blueprints.handsfree.handsfree_routes import handsfree_bp
 from configs import global_configs
 from services import gather_service as gather
@@ -320,14 +322,11 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
         self._refused(self._bsod_draft(uploads=["WRT_log.7z"]), "WowLAN", "WRT_log.7z")
 
     def test_a_bsod_draft_from_before_the_uploads_were_kept(self):
-        old = {"bsod": {"dumps": []}}
-        self._refused(self._bsod_draft(case_reader={"attachment_name": "WRT_log.zip"}, **old),
-                      "WowLAN", "WRT_log.zip")
-        self._refused(self._bsod_draft(**old), "WowLAN", "does not say which files")
-
-        rec = self._bsod_draft(case_reader={"attachment_name": ""}, **old)
-        res = recategorize.change_category(rec["draft_id"], "WowLAN")
-        self.assertIn(self.WRT, res["draft"]["draft_plain"])
+        # no pick by the case reader does not mean that nothing is attached
+        for reader in ({}, {"attachment_name": ""}, {"attachment_name": "WRT_log.zip"}):
+            with self.subTest(case_reader=reader):
+                self._refused(self._bsod_draft(case_reader=reader, bsod={"dumps": []}),
+                              "WowLAN", "does not say which files")
 
     def test_the_run_keeps_the_name_of_every_upload(self):
         uploads = [[f"photo{n}.png", "url", ["", ""]] for n in range(40)] + [["MEMORY.DMP", "url"]]
@@ -671,6 +670,76 @@ class TestWhatIsRefused(_StoreCase):
             self.assertTrue(recategorize.change_category(rec["draft_id"], domain)["ok"])
 
         self.assertIsNone(self.store.claim_case("01090001", "Bob (bob@pc)"))
+
+
+class TestATextFromBeforeTheRewriteIsRefused(_StoreCase):
+    """A page that still shows the reply for the old category (opened on
+    another PC, or the answer to the rewrite was lost)."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.save_config({"dry_run": False, "post_backend": "auto"})
+        self.old = self._draft()
+        res = recategorize.change_category(self.old["draft_id"], "WowLAN", reviewer="Ann")
+        self.new = res["draft"]["draft_plain"]
+        app = Flask(__name__)
+        app.register_blueprint(handsfree_bp)
+        self.client = app.test_client()
+
+    def _approve(self, **kw):
+        from unit_tests.test_handsfree_funnel import _FakeIps
+        _FakeIps.outcome, _FakeIps.closed_cases = "ok", set()
+        with patch.object(orch, "IpsClient", _FakeIps), \
+                patch.object(orch, "_signed_in_identity", return_value={"name": "Bob"}):
+            return orch.approve_and_post(self.old["draft_id"], visibility="internal", **kw)
+
+    def _save(self, **body):
+        with patch(f"{ROUTES}._store", return_value=self.store):
+            return self.client.put(f"/handsfree/queue/{self.old['draft_id']}", json=body)
+
+    def test_it_is_not_posted(self):
+        res = self._approve(edited_plain=self.old["draft_plain"], seen_category_changes=0)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("rewritten for WowLAN by Ann", res["error"])
+        saved = self.store.get(self.old["draft_id"])
+        self.assertEqual((saved["status"], saved["draft_plain"]), ("pending_review", self.new))
+
+    def test_the_current_text_is_posted(self):
+        res = self._approve(edited_plain=self.new, seen_category_changes=1)
+
+        self.assertTrue(res["ok"], res.get("error"))
+
+    def test_it_is_not_saved(self):
+        answer = self._save(draft_plain=self.old["draft_plain"], category_changes=0)
+
+        self.assertEqual(answer.status_code, 409)
+        self.assertIn("open the draft again", answer.get_json()["error"])
+        self.assertEqual(self.store.get(self.old["draft_id"])["draft_plain"], self.new)
+
+    def test_the_current_text_is_saved(self):
+        answer = self._save(draft_plain=self.new + "\nP.S.", category_changes=1)
+
+        self.assertEqual(answer.status_code, 200)
+        self.assertIn("P.S.", self.store.get(self.old["draft_id"])["draft_plain"])
+
+    def test_a_caller_that_does_not_say_what_it_saw_works_as_before(self):
+        self.assertEqual(self._save(draft_plain="my text").status_code, 200)
+        self.assertTrue(self._approve(edited_plain="my text")["ok"])
+
+    def test_an_unknown_draft_is_not_found(self):
+        with patch(f"{ROUTES}._store", return_value=self.store):
+            answer = self.client.put("/handsfree/queue/nope", json={"draft_plain": "x", "category_changes": 0})
+        self.assertEqual(answer.status_code, 404)
+
+    def test_the_route_passes_on_what_the_page_saw(self):
+        with patch(f"{ROUTES}.orchestrator") as mock_orch:
+            mock_orch.approve_and_post.return_value = {"ok": True}
+            for sent, expected in ((2, {"seen_category_changes": 2}), (None, {}), ("2", {}), (True, {})):
+                self.client.post("/handsfree/queue/d-1/approve",
+                                 json={"draft_plain": "t", "category_changes": sent})
+                mock_orch.approve_and_post.assert_called_with(
+                    "d-1", edited_plain="t", visibility=None, **expected)
 
 
 class TestDraftUpdatesAreTransactions(_StoreCase):

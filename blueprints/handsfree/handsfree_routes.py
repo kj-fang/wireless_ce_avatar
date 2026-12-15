@@ -413,6 +413,14 @@ def get_draft(draft_id: str):
     return jsonify(rec)
 
 
+def _seen_category_changes(body: dict):
+    """`category_changes` of a save or an approval: how many category
+    corrections the draft had when the page loaded the text it sends. None
+    when the caller does not say."""
+    seen = body.get("category_changes")
+    return seen if isinstance(seen, int) and not isinstance(seen, bool) else None
+
+
 @handsfree_bp.route("/queue/<draft_id>", methods=["PUT", "POST"])
 def save_draft(draft_id: str):
     body = request.get_json(silent=True) or {}
@@ -422,8 +430,23 @@ def save_draft(draft_id: str):
     from services.handsfree.composer import compose_html, AI_MARKER
     if AI_MARKER not in plain:
         plain = AI_MARKER + "\n\n" + plain
-    rec = _store().update(draft_id, draft_plain=plain,
-                          draft_html=compose_html(plain))
+    store, seen = _store(), _seen_category_changes(body)
+    if seen is None:
+        rec = store.update(draft_id, draft_plain=plain, draft_html=compose_html(plain))
+    else:
+        rec = store.get(draft_id)
+        if rec is not None:
+            stale = orchestrator.stale_category_error(rec, seen)
+            if stale:
+                return jsonify({"ok": False, "error": stale}), 409
+            try:
+                written, rec = store.update_if_unchanged(
+                    draft_id, rec, draft_plain=plain, draft_html=compose_html(plain))
+            except TimeoutError:
+                written = False
+            if rec is not None and not written:
+                return jsonify({"ok": False, "error": "the draft is being changed on another PC "
+                                                      "right now — try again in a moment"}), 409
     if rec is None:
         return jsonify({"ok": False, "error": "not found"}), 404
     orchestrator._track_event("edit_saved", draft_id=draft_id,
@@ -534,6 +557,9 @@ def approve(draft_id: str):
     via = _approval_via(body)
     if via:
         extra["via"] = via
+    seen = _seen_category_changes(body)
+    if seen is not None:
+        extra["seen_category_changes"] = seen
     return jsonify(orchestrator.approve_and_post(
         draft_id, edited_plain=body.get("draft_plain"),
         visibility=body.get("visibility"), **extra))

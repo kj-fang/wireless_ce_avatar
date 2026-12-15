@@ -362,6 +362,7 @@
         try {
             const result = await request('queue/' + encodeURIComponent(draft.draft_id), 'PUT', {
                 draft_plain: element('draft-text').value,
+                category_changes: (draft.category_changes || []).length,
             });
             savedText = result.draft?.draft_plain ?? element('draft-text').value;
             element('draft-text').value = savedText;
@@ -515,6 +516,8 @@
                 await request('queue/' + encodeURIComponent(draftId) + '/approve', 'POST', {
                     draft_plain: element('draft-text').value, visibility, attempt: attemptId,
                     via: 'home_dashboard',          // which page this post came from (usage tracking)
+                    // refused when the reply was rewritten for another category meanwhile
+                    category_changes: (draft.category_changes || []).length,
                 }, timing.approveMs);
             } catch (error) {
                 if (error.answered) throw error;       // the server refused: nothing is running

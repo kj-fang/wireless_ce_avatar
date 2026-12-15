@@ -300,7 +300,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=None, help='Override the port for this run only (not persisted). Defaults to the machine-local persisted port (initially 48596).')
     parser.add_argument('--no-tray', action='store_true',
-                        help='Disable the system tray manager (enabled by default, for both the packaged exe and `python app.py`).')
+                        help='Disable the system tray manager (tray mode enabled by default, for both the packaged exe and `python app.py`).')
     # Internal only: the packaged exe re-launches itself with this flag to become the
     # tray process (see utils.instance_utils.ensure_tray_manager). Not for manual use.
     parser.add_argument('--tray-mode', action='store_true', help=argparse.SUPPRESS)

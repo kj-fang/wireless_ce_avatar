@@ -1129,6 +1129,9 @@ class TimePoint:
     sw_drip_pct: Optional[float]
     hw_drip_pct: Optional[float]
     blockers: list
+    # The machine was plugged in: only selected with include_ac (or asked for
+    # by the caller), and its battery drain cannot be measured.
+    on_ac: bool = False
     window_start: Optional[datetime] = None
     window_end: Optional[datetime] = None
     window_truncated: bool = False
@@ -1252,6 +1255,16 @@ def criteria_text(criteria: dict) -> str:
     return f"{which} < {float(criteria.get('drip_threshold_pct') or 0):.0f}%"
 
 
+def sessions_text(criteria: dict) -> str:
+    """What the selection takes: battery drains, and plugged-in sessions with include_ac."""
+    return "battery or AC sessions" if criteria.get("include_ac") else "battery drains"
+
+
+def _on_ac_tag(point: dict) -> str:
+    """' · on AC' after a plugged-in session's numbers, else ''."""
+    return " · on AC" if point.get("on_ac") else ""
+
+
 def _pct(v: Optional[float]) -> str:
     return f"{v:.1f}%" if v is not None else "N/A"
 
@@ -1286,6 +1299,7 @@ def select_time_points(summaries: list, max_points: int = MAX_TIME_POINTS,
             sw_drip_pct=s["sw_drip_pct"],
             hw_drip_pct=s["hw_drip_pct"],
             blockers=s["blockers"],
+            on_ac=bool(s.get("on_ac")),
         )
         set_session_window(p)
         points.append(p)
@@ -1316,6 +1330,7 @@ def _sleep_summary(point: TimePoint, raw_session: Optional[dict]) -> str:
         f"Session {point.session_id} ({point.type_label}) "
         f"{_fmt(point.start)} -> {_fmt(point.end)} ({point.duration})",
         f"SW DRIPS {_pct(point.sw_drip_pct)}, HW DRIPS {_pct(point.hw_drip_pct)}",
+        f"Power source: {'AC (plugged in)' if point.on_ac else 'battery'}",
         "RED top blockers:",
     ]
     for b in point.blockers:
@@ -1399,7 +1414,7 @@ POINT_ANSWER_CONTRACT = """Classify the session into exactly ONE scenario:
 
 Start root_cause_summary with exactly this line:
 Scenario: <A | B | Please contact Intel Wi-Fi team> | Sleep Study: <confirmed | partly | refuted> | Dominant wake cause: <NDIS / OS request | wake on packet | wake on key or user | timer | app traffic | other> -- <one concise sentence naming the specific trigger (OS command and its GUID / opcode, roam reason, packet type) and what kept the device in D0>
-Keep apart what WOKE the device (the D0 Entry: wake reason, the OS request that brought it up) and what HELD it in D0 (traffic, repeated OS commands, scans or roams that kept it from going back to Dx). The report's "activity by app" is the app's traffic while the device was active: it is about what held the device in D0, not what woke it, so an app that raised no wakes is not ruled out by that alone.
+Keep apart what WOKE the device (the D0 Entry: wake reason, the OS request that brought it up) and what HELD it in D0 (traffic, repeated OS commands, scans or roams that kept it from going back to Dx). The report's "activity by app" is the app's traffic while the device was active: it is about what held the device in D0, not what woke it, so an app that raised no wakes is not ruled out by that alone. Name an OS command as what held the device only for the D0 stays during which it came (see "D0 stays" in the driver log counts), with how many stays and seconds; for the other stays, say that the log shows no OS command holding the device.
 "Sleep Study" judges the report's suspected cause ({html_verdict}):
 - confirmed: the driver log shows that cause held the device in D0 and nothing else did;
 - partly: that cause may have held it, and the driver log shows other causes that did too (the usual case when traffic ran while OS commands also kept the device busy);
@@ -1867,6 +1882,7 @@ def _issue_description(point: TimePoint, threshold: float,
         "start": _fmt(point.start),
         "end": _fmt(point.end),
         "duration": point.duration,
+        "power_source": "on AC power (plugged in)" if point.on_ac else "on battery",
         "sw_drips": _pct(point.sw_drip_pct),
         "hw_drips": _pct(point.hw_drip_pct),
         "threshold": f"{threshold:.0f}%",
@@ -1889,10 +1905,16 @@ def _issue_description(point: TimePoint, threshold: float,
     }
     text = template or default_speclet("nw", "sleepstudy_point")
     asked = ""
+    if point.on_ac:
+        # Said apart from {power_source}: an edited prompt may still say "on battery".
+        asked = ("\n\nThe machine was plugged in (AC) during this session, not on battery: no battery "
+                 "drain can be measured, so judge it by DRIPS and by what kept the device out of low "
+                 "power. Some wake and network activity is allowed on AC that is not on battery: say "
+                 "so when the log shows the driver followed an AC policy.")
     if point.caller_question:
         # A caller's own focus (the command line's issue_description). It
         # steers the analysis; the evidence above and the contract still hold.
-        asked = f"\n\nThe caller also asks about this session: {point.caller_question.strip()}"
+        asked += f"\n\nThe caller also asks about this session: {point.caller_question.strip()}"
     if point.window_source == "caller":
         asked += (f"\nThe driver log was cut to the window the caller chose: "
                   f"{_fmt(point.window_start)} -> {_fmt(point.window_end)}.")
@@ -1987,7 +2009,7 @@ def render_point_finding(p: dict) -> str:
         f'    <span class="ss-point-number">{int(p["index"]):02d}</span>',
         '    <div class="ss-point-title">',
         f'      <h3>Session {esc(p["session_id"])}</h3>',
-        f'      <span class="ss-point-window">{esc(p.get("device_label") or "Device")} · SW DRIPS {esc(drip_label)}</span>',
+        f'      <span class="ss-point-window">{esc(p.get("device_label") or "Device")} · SW DRIPS {esc(drip_label)}{_on_ac_tag(p)}</span>',
         '    </div>',
         f'    <span class="ss-point-status {state_class}">{esc(state)}</span>',
         '  </header>',
@@ -2088,7 +2110,7 @@ def _report_text(result) -> tuple[str, str]:
 def _run_agent(point: TimePoint, agent, max_steps: int, on_step: Callable[[dict], None]) -> None:
     agent.current_log_path = point.excerpt_path
     agent.prime_with_context(
-        subject=f"Sleep Study session {point.session_id}: low DRIPS on battery",
+        subject=f"Sleep Study session {point.session_id}: low DRIPS on {'AC power' if point.on_ac else 'battery'}",
         description=point.issue_description,
         attachment_time=_fmt(point.issue_time),
     )
@@ -2138,25 +2160,28 @@ def _run_agent(point: TimePoint, agent, max_steps: int, on_step: Callable[[dict]
 _SELECT_CACHE: dict = {}
 
 
-def _select(html_path: str, drip_threshold: float, max_points: int, per_device: int):
+def _select(html_path: str, drip_threshold: float, max_points: int, per_device: int,
+            include_ac: bool = False):
     key = (os.path.abspath(html_path), os.path.getmtime(html_path),
-           drip_threshold, max_points, per_device)
+           drip_threshold, max_points, per_device, bool(include_ac))
     if key not in _SELECT_CACHE:
         if len(_SELECT_CACHE) >= 4:
             _SELECT_CACHE.clear()
-        _SELECT_CACHE[key] = _select_uncached(html_path, drip_threshold, max_points, per_device)
+        _SELECT_CACHE[key] = _select_uncached(html_path, drip_threshold, max_points, per_device,
+                                              bool(include_ac))
     # Callers fill in the points, so each gets its own copy.
     return copy.deepcopy(_SELECT_CACHE[key])
 
 
-def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per_device: int):
+def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per_device: int,
+                     include_ac: bool = False):
     payload = ssa.load_sleepstudy(html_path)
     battery = sleepstudy_context.system_identity(payload)["battery"]
     # Time points are the sessions a driver log can explain: a wireless RED
     # top blocker. Every other bad session is the "system" group below.
     collected = ssa.collect_sessions_from_payload(
         payload, source=html_path, devices=ANALYZABLE_DEVICES,
-        drip_threshold=drip_threshold, drip_metric=DRIP_METRIC,
+        drip_threshold=drip_threshold, drip_metric=DRIP_METRIC, include_ac=include_ac,
     )
     raw_by_id = {s.get("SessionId"): s for s in payload.get("ScenarioInstances") or []}
     points = select_time_points(collected["sessions"], max_points, per_device)
@@ -2166,7 +2191,56 @@ def _select_uncached(html_path: str, drip_threshold: float, max_points: int, per
         p.wake_evidence = _wake_evidence(raw_by_id.get(p.session_id), p.device)
         p.standby_context = sleepstudy_context.standby_context(raw_by_id.get(p.session_id), battery)
         p.utc_offset_minutes = session_utc_offset(raw_by_id.get(p.session_id), report_offset)
-    return collected, points, _system_sessions(payload, drip_threshold)
+    return collected, points, _system_sessions(payload, drip_threshold, include_ac)
+
+
+# Windows background work that can lead a system session (top blocker names).
+_OS_ACTIVITY = re.compile(r"^(BI|WU|BITS|WER)\b|Update Orchestrator|Windows Update|Universal Telemetry"
+                          r"|Windows Error Reporting", re.IGNORECASE)
+DUT_SETUP_URL = ("https://learn.microsoft.com/windows-hardware/test/assessments/"
+                 "device-under-test-setup-for-battery-life")
+
+
+def os_activity_advice(sessions: Optional[dict]) -> Optional[dict]:
+    """What to do about system sessions led by Windows background work (BI,
+    Windows Update, telemetry...), or None when there are none: let that work
+    finish, then test again. Fixed text, no LLM."""
+    groups = [g for g in (sessions or {}).get("groups") or [] if _OS_ACTIVITY.search(g["blocker"])]
+    if not groups:
+        return None
+    ids = [sid for g in groups for sid in g["sessions"]]
+    names = ", ".join(g["blocker"] for g in groups)
+    return {
+        "topic": "os_background_activity",
+        "blockers": [g["blocker"] for g in groups],
+        "sessions": ids,
+        "summary": (f"Windows background activity ({names}) is the top blocker of {len(ids)} session(s). "
+                    "It is common on AC with internet access. Let the pending work finish, then test again."),
+        "actions": [
+            "Run the idle tasks now, in Command Prompt as administrator: "
+            "start /wait rundll32.exe advapi32.dll,ProcessIdleTasks",
+            "Or run Microsoft's one-step script (maintenance + Windows updates + apps), in PowerShell as "
+            "administrator. It can restart the PC without asking.",
+            "Check that maintenance has finished (Control Panel > Security and Maintenance > Maintenance), "
+            "then repeat the standby test.",
+        ],
+        "note": ("Updates can change the OS build, drivers and apps, so the system may no longer match its "
+                 "original BKC image. Record the versions before and after."),
+        "reference": DUT_SETUP_URL,
+    }
+
+
+def os_activity_html(advice: dict) -> str:
+    esc = lambda value: html_escape(str(value), quote=True)
+    command = "start /wait rundll32.exe advapi32.dll,ProcessIdleTasks"
+    actions = [esc(a).replace(command, f"<code>{command}</code>").replace(
+        "one-step script", f'<a href="{esc(advice["reference"])}" target="_blank" rel="noopener">one-step script</a>')
+        for a in advice["actions"]]
+    # Not indented: Markdown would show an indented block as code.
+    return "\n".join(['<div class="ss-os-advice"><b>Suggested next steps</b>',
+                      f'<p>{esc(advice["summary"])}</p>',
+                      "<ol>" + "".join(f"<li>{a}</li>" for a in actions) + "</ol>",
+                      f'<p><b>Note:</b> {esc(advice["note"])}</p>', "</div>"])
 
 
 def session_utc_offset(raw: Optional[dict], report_offset=None) -> Optional[int]:
@@ -2187,22 +2261,29 @@ def session_utc_offset(raw: Optional[dict], report_offset=None) -> Optional[int]
         return None
 
 
-def _system_sessions(payload: dict, drip_threshold: float) -> dict:
+def _system_sessions(payload: dict, drip_threshold: float, include_ac: bool = False) -> dict:
     """
-    Bad sessions (on battery, Modern Standby, DRIPS below the bar by the same
-    rule as the time points) with no wireless RED top blocker. No driver log
-    of ours explains them, but they belong in the report: a platform where
-    most of the drain is not wireless is itself the conclusion.
+    Bad sessions (on battery, or also on AC with `include_ac`; Modern Standby,
+    DRIPS below the bar by the same rule as the time points) with no wireless
+    RED top blocker. No driver log of ours explains them, but they belong in
+    the report: a platform where most of the drain is not wireless is itself
+    the conclusion. "on_ac" counts the plugged-in ones among the bad sessions,
+    "ac_left_out" those not looked at because `include_ac` is off.
     """
-    bad, wireless, groups = 0, 0, {}
+    bad, wireless, on_ac, left_out, groups = 0, 0, 0, 0, {}
     for s in payload.get("ScenarioInstances") or []:
-        if s.get("OnAc", True) or s.get("Type") not in ssa.MS_SESSION_TYPES:
+        if s.get("Type") not in ssa.MS_SESSION_TYPES:
             continue
         sw, hw = ssa.compute_drip_percentages(s)
         below = [v for v in ((sw, hw) if DRIP_METRIC == ssa.DRIP_METRIC_EITHER else (sw,))
                  if v is not None and v < drip_threshold]
         if not below:
             continue
+        if s.get("OnAc", True):
+            if not include_ac:
+                left_out += 1
+                continue
+            on_ac += 1
         bad += 1
         reds = [t for t in s.get("TopBlockers") or [] if (t.get("ActivityLevel") or 0) == ssa.RED_ACTIVITY_LEVEL]
         if any(ssa.classify_device(t.get("Name", "")) in ANALYZABLE_DEVICES for t in reds):
@@ -2216,20 +2297,31 @@ def _system_sessions(payload: dict, drip_threshold: float) -> dict:
         if sw is not None and (g["worst_sw"] is None or sw < g["worst_sw"]):
             g["worst_sw"] = round(sw, 1)
     ordered = sorted(groups.values(), key=lambda g: -len(g["sessions"]))
-    return {"bad_total": bad, "wireless": wireless, "system": bad - wireless, "groups": ordered}
+    return {"bad_total": bad, "wireless": wireless, "system": bad - wireless, "groups": ordered,
+            "include_ac": bool(include_ac), "on_ac": on_ac, "ac_left_out": left_out}
+
+
+def bad_sessions_text(sessions: dict) -> str:
+    """'12 bad session(s) on battery', or with AC included '(9 on battery, 3 on AC)'."""
+    total, on_ac = sessions["bad_total"], sessions.get("on_ac") or 0
+    if not sessions.get("include_ac"):
+        return f"{total} bad session(s) on battery"
+    return f"{total} bad session(s) ({total - on_ac} on battery, {on_ac} on AC)"
 
 
 def time_points(html_path: str, *, drip_threshold: float = DRIP_THRESHOLD,
-                max_points: int = MAX_TIME_POINTS, per_device: int = PER_DEVICE_LIMIT) -> list[dict]:
+                max_points: int = MAX_TIME_POINTS, per_device: int = PER_DEVICE_LIMIT,
+                include_ac: bool = False) -> list[dict]:
     """The time points as plan() numbers them, with their Sleep Study evidence."""
-    return [p.to_dict() for p in _select(html_path, drip_threshold, max_points, per_device)[1]]
+    return [p.to_dict() for p in _select(html_path, drip_threshold, max_points, per_device, include_ac)[1]]
 
 
 def system_sessions(html_path: str, *, drip_threshold: float = DRIP_THRESHOLD,
-                    max_points: int = MAX_TIME_POINTS, per_device: int = PER_DEVICE_LIMIT) -> dict:
+                    max_points: int = MAX_TIME_POINTS, per_device: int = PER_DEVICE_LIMIT,
+                    include_ac: bool = False) -> dict:
     """The report's bad sessions split into wireless and system, with the
     system ones grouped by their top blocker."""
-    return _select(html_path, drip_threshold, max_points, per_device)[2]
+    return _select(html_path, drip_threshold, max_points, per_device, include_ac)[2]
 
 
 def _criteria(collected: dict, max_points: int, per_device: int) -> dict:
@@ -2251,16 +2343,19 @@ def plan(
     drip_threshold: float = DRIP_THRESHOLD,
     max_points: int = MAX_TIME_POINTS,
     per_device: int = PER_DEVICE_LIMIT,
+    include_ac: bool = False,
 ) -> dict:
     """
-    Pick the time points and suggest a driver log for each.
+    Pick the time points and suggest a driver log for each. `include_ac` also
+    takes the sessions that ran plugged in; every later call on this plan
+    (run_point, time_points...) needs the same value, since it numbers the points.
 
     Driver logs are looked for under `search_root` (default: the report's
     folder, where a WRT capture usually sits next to it). A point's
     suggestion is the log file covering its window, or "" when none does --
     the caller then asks the user for one. Raises on an unreadable report.
     """
-    collected, points, system = _select(html_path, drip_threshold, max_points, per_device)
+    collected, points, system = _select(html_path, drip_threshold, max_points, per_device, include_ac)
     search_root = search_root or os.path.dirname(os.path.abspath(html_path))
     log_index, warnings = discover_driver_logs(search_root)
     for p in points:
@@ -2604,9 +2699,10 @@ def run_point(
     on_agent: Optional[Callable[[object], None]] = None,
     point_template: Optional[str] = None,
     log_clock: Optional[int] = None,
+    include_ac: bool = False,
 ) -> Iterator[dict]:
     """
-    Analyse the time point `index` (as plan() numbered it) in `driver_log`
+    Analyse the time point `index` (as plan() numbered it, with the same `include_ac`) in `driver_log`
     ("" for none), and yield events. `driver_log` may be a Wi-Fi driver ETL
     (or its capture folder): an undecoded one is decoded first. `log_clock`
     (minutes east of UTC) says which clock a decoded log is in, when the
@@ -2622,7 +2718,7 @@ def run_point(
     caller can stop it (agent.cancel_event).
     """
     try:
-        _collected, points, _system = _select(html_path, drip_threshold, max_points, per_device)
+        _collected, points, _system = _select(html_path, drip_threshold, max_points, per_device, include_ac)
         p = next((x for x in points if x.index == int(index)), None)
         if p is None:
             yield {"type": "error", "content": f"The report has no time point #{index}."}
@@ -2816,7 +2912,8 @@ def caller_point(payload: dict, request: dict, index: int, flagged=None) -> Time
                        "active_time_pct": h["blocker"].get("ActiveTimePercent", 0)}
                       for h in ssa.red_top_blockers(raw)],
             selection="forced" if sid else "window",
-            report_flagged=(str(raw.get("SessionId")), device) in (flagged or ()))
+            report_flagged=(str(raw.get("SessionId")), device) in (flagged or ()),
+            on_ac=bool(raw.get("OnAc")))
         p.utc_offset_minutes = session_utc_offset(raw, report_offset)
         p.sleep_summary = _sleep_summary(p, raw)
         p.wake_evidence = _wake_evidence(raw, device)
@@ -2856,6 +2953,7 @@ def run_pipeline(
     session_ids=None,
     overrides: Optional[dict] = None,
     caller_points: Optional[list] = None,
+    include_ac: bool = False,
 ) -> Iterator[dict]:
     """
     Analyse every time point and yield events: "step" and "agent_step" as in
@@ -2866,6 +2964,8 @@ def run_pipeline(
     `driver_logs` is one path used for every point, or {point index: path}.
     A point with no path is reported as such and never reaches the LLM.
     `agent_factory=None` is a dry run: every step up to the agent runs.
+    `include_ac` also takes sessions that ran plugged in (AC), by the same
+    DRIPS and RED blocker rules.
 
     `session_ids` analyses those sessions only, chosen from every bad
     wireless session rather than the worst `max_points`. An item is a
@@ -2893,7 +2993,11 @@ def run_pipeline(
             max_points = per_device = 100000
         if html_path:
             yield {"type": "step", "content": f"Loading Sleep Study report: `{html_path}`"}
-            collected, points, _system = _select(html_path, drip_threshold, max_points, per_device)
+            collected, points, system = _select(html_path, drip_threshold, max_points, per_device, include_ac)
+            if system["ac_left_out"]:
+                yield {"type": "step", "content": (
+                    f"{system['ac_left_out']} low-DRIPS session(s) on AC (plugged in) are left out; "
+                    "include them with the AC option (--ac).")}
         else:
             # No report: only the caller's windows, on the clock of the times
             # it gave, without Sleep Study evidence.
@@ -2953,7 +3057,7 @@ def run_pipeline(
         yield {"type": "step", "content": (
             f"Analysing **{len(points)}** window(s) the caller gave." if not html_path else
             f"**{collected['total_sessions']}** sessions in the report; "
-            f"**{collected['qualifying_count']}** are battery drains with "
+            f"**{collected['qualifying_count']}** are {sessions_text(collected['criteria'])} with "
             f"{criteria_text(collected['criteria'])} and a RED top blocker. "
             + (f"Analysing **{len(points)}** session(s) the caller asked for." if session_ids is not None else
                f"Analysing the worst **{len(points)}** (max {max_points}, {per_device} per device).")
@@ -3026,7 +3130,7 @@ def render_markdown(result: dict) -> str:
          "**Report:** none (the caller's times alone, without Sleep Study evidence)  "),
         "**Driver log:** " + (", ".join(f"`{d}`" for d in result["driver_logs"]) or "none") + "  ",
         (f"**Sessions:** {result['qualifying_count']} of {result['total_sessions']} qualify "
-         f"(battery drain, {criteria_text(c)}, RED top blocker); "
+         f"({'battery or AC' if c.get('include_ac') else 'battery drain'}, {criteria_text(c)}, RED top blocker); "
          f"{len(result['points'])} analysed." if result["source"] else
          f"**Windows:** {len(result['points'])} analysed."),
     ]
@@ -3047,7 +3151,7 @@ def render_markdown(result: dict) -> str:
         out.append(
             f"| {p['index']} | {p['session_id']} ({p['type_label']}) | "
             f"{p['window_start']} → {p['window_end']} | "
-            f"{_pct(p['sw_drip_pct'])} / {_pct(p['hw_drip_pct'])} | "
+            f"{_pct(p['sw_drip_pct'])} / {_pct(p['hw_drip_pct'])}{_on_ac_tag(p)} | "
             f"{p['device_label']}: {top} | {lines} | {p['status']} |")
 
     for p in result["points"]:
@@ -3142,30 +3246,31 @@ def _stats_tables(stats: dict, total: int) -> list[str]:
 # it were a driver log.
 REPORT_CHAT_PROMPT = """You answer questions about one Windows Sleep Study report, for Modern Standby battery drain on Intel wireless (Wi-Fi / Bluetooth) devices.
 
-Only the Sleep Study report has been read so far; no driver log has been analysed in this conversation. The evidence below is everything the report says about its bad sessions (on battery, DRIPS below 80%): each session's times on the customer machine's clock (its UTC offset is given), its SW / HW DRIPS, its RED top blockers, the scenario the report points to, the OS jobs and wake reasons that woke the wireless device, the network activity by app, and the sessions blocked outside the wireless driver ("system").
+Only the Sleep Study report has been read so far; no driver log has been analysed in this conversation. The evidence below is everything the report says about its bad sessions (DRIPS below 80%; on battery, or on AC where a session says so): each session's times on the customer machine's clock (its UTC offset is given), its SW / HW DRIPS, its RED top blockers, the scenario the report points to, the OS jobs and wake reasons that woke the wireless device, the network activity by app, and the sessions blocked outside the wireless driver ("system").
 
 Answer from that evidence only, concisely, in the user's language. Quote the numbers it gives; do not invent any. When a question needs the driver log (why the driver stayed in D0, which OS command or packet woke it, firmware, roams, the driver's own wake reason), say what the report shows and that the driver log has not been checked yet: tick the session(s) on the plan card and press Analyse, then ask again. If earlier driver-log conclusions are listed, use them and say they come from the driver log."""
 
 
 def report_context(html_path: str, findings: Optional[dict] = None, *,
                    drip_threshold: float = DRIP_THRESHOLD, max_points: int = MAX_TIME_POINTS,
-                   per_device: int = PER_DEVICE_LIMIT) -> str:
+                   per_device: int = PER_DEVICE_LIMIT, include_ac: bool = False) -> str:
     """
     The Sleep Study report's evidence as text for REPORT_CHAT_PROMPT: the
     bad sessions, each time point's own evidence and the system sessions.
     `findings` (point index -> driver-log conclusion) adds what driver logs
     already concluded, for a conversation analysed before excerpts were kept.
     """
-    collected, points, system = _select(html_path, drip_threshold, max_points, per_device)
+    collected, points, system = _select(html_path, drip_threshold, max_points, per_device, include_ac)
     out = [f"Report: {os.path.basename(html_path)}",
-           f"Bad sessions on battery: {system['bad_total']} "
-           f"({system['wireless']} with a wireless RED top blocker, {system['system']} system)."]
+           f"{bad_sessions_text(system)}: "
+           f"{system['wireless']} with a wireless RED top blocker, {system['system']} system."]
     for p in points:
         tz = _fmt_offset(p.utc_offset_minutes) if p.utc_offset_minutes is not None else "customer clock"
         out += ["",
                 f"Time point {p.index}: session {p.session_id}, {DEVICE_LABELS.get(p.device, p.device)}, "
                 f"{_fmt(p.start)} -> {_fmt(p.end)} ({p.duration}; customer clock {tz})",
-                f"SW DRIPS {_pct(p.sw_drip_pct)}, HW DRIPS {_pct(p.hw_drip_pct)}",
+                f"SW DRIPS {_pct(p.sw_drip_pct)}, HW DRIPS {_pct(p.hw_drip_pct)}"
+                + (", on AC (plugged in)" if p.on_ac else ""),
                 "RED top blockers: " + "; ".join(
                     f"{b.get('name', '')} ({b.get('active_time_pct', 0)}% active)" for b in p.blockers or []),
                 f"Sleep Study points to: {html_verdict(p.wake_evidence or {})}"]
@@ -3174,6 +3279,9 @@ def report_context(html_path: str, findings: Optional[dict] = None, *,
         if findings and p.index in findings:
             out.append("Driver-log conclusion (already analysed): "
                        + _short_detail(findings[p.index], 900))
+    if system.get("ac_left_out"):
+        out += ["", f"{system['ac_left_out']} more low-DRIPS session(s) ran on AC (plugged in) and are not "
+                    "in this evidence."]
     if system.get("groups"):
         out += ["", "System sessions, by top blocker: " + "; ".join(
             f"{g['blocker']} ({len(g['sessions'])} session(s), lowest SW DRIPS {_pct(g['worst_sw'])})"
@@ -3378,7 +3486,8 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                          f"{n_checked}. Sleep Study raised no cause for them: do not call it confirmed or refuted.")
         for p in points:
             flagged = report_flagged(p)
-            line = (f"Session {p['session_id']} SW DRIPS {_pct(p['sw_drip_pct'])}; Sleep Study: "
+            line = (f"Session {p['session_id']} SW DRIPS {_pct(p['sw_drip_pct'])}"
+                    + (" on AC (plugged in)" if p.get("on_ac") else "") + "; Sleep Study: "
                     + (f"{p.get('html_verdict', '')}; " if flagged else "not flagged (asked for by the caller); "))
             if p["index"] in findings:
                 line += f"driver log: {_short_detail(findings[p['index']], 320)}"
@@ -3446,7 +3555,7 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                  else (len(factor_rank), "driver-level causes found"),
                  drain_stat]
         kicker = "MODERN STANDBY · DRIVER LOG CORRELATION"
-        subtitle = (f"{sessions['bad_total']} bad session(s) on battery · {len(points)} wireless analysed"
+        subtitle = (f"{bad_sessions_text(sessions)} · {len(points)} wireless analysed"
                     + (f" · {unflagged} caller-selected session{'s' if unflagged != 1 else ''}"
                        if unflagged else "")
                     + f" · {sessions['system']} system")
@@ -3617,7 +3726,7 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                 cause_cell = '<span class="ss-muted">not checked</span>'
                 agree_cell = ''
             out.append(f'      <tr><th>{esc(p["session_id"])} <small>{esc(p.get("device_label"))}</small></th>'
-                       f'<td>{esc(_pct(p.get("sw_drip_pct")))}</td><td>{cause_cell}</td><td>{agree_cell}</td></tr>')
+                       f'<td>{esc(_pct(p.get("sw_drip_pct")))}{_on_ac_tag(p)}</td><td>{cause_cell}</td><td>{agree_cell}</td></tr>')
         out += ['    </tbody></table>', '  </section>']
 
     if sessions["groups"]:
@@ -3626,6 +3735,9 @@ def summarize_run(source: str, points: list[dict], findings: dict,
         out += [f'    <div class="ss-system-row"><b>{esc(g["blocker"])}</b>'
                 f'<span>{len(g["sessions"])} session(s)</span>'
                 f'<span>lowest SW DRIPS {esc(_pct(g["worst_sw"]))}</span></div>' for g in sessions["groups"]]
+        advice = os_activity_advice(sessions)
+        if advice:
+            out.append(os_activity_html(advice))
         out.append('  </section>')
     out.append('</section>')
     return "\n".join(out)

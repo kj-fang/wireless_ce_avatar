@@ -33,6 +33,7 @@ import uuid
 import os
 import threading
 from datetime import datetime
+from typing import Optional
 
 from configs.chatbot_ui import NW_UI
 from configs.global_configs import app_config
@@ -263,10 +264,28 @@ def _get_or_create_agent() -> NwAnalysisAgentSystem:
     return _chatbot_instances[sid]
 
 
+def _begin_load() -> object:
+    """Make this request the session's latest load and return its token. An
+    earlier /set_log still extracting its archive then finds its own token
+    replaced, and must not switch the agent back to its report."""
+    token = object()
+    try:
+        _get_or_create_agent().nw_load = token
+    except RuntimeError:
+        pass        # no LLM agent: reported where the agent is needed
+    return token
+
+
 # ------------------------------------------------------------------
 # Pages
 # ------------------------------------------------------------------
 def index():
+    # The session's agent exists before the first load, so loads that overlap
+    # on a fresh page share it and its load token.
+    try:
+        _get_or_create_agent()
+    except RuntimeError:
+        pass        # no LLM agent: reported where the agent is needed
     issue_desc = ""
     try:
         ctx = _extract_issue_context()
@@ -289,14 +308,16 @@ def index():
 # ------------------------------------------------------------------
 def set_log():
     """
-    Request JSON: { "log_path": "<.html | .xml | .zip | folder>" }
+    Request JSON: { "log_path": "<.html | .xml | .zip | folder>", "include_ac": bool }
     The input is resolved to its Sleep Study report (a zip is extracted beside
     it). No report, or several: HTTP 400 with "code" (E_NO_SLEEPSTUDY_REPORT,
     E_MULTIPLE_SLEEPSTUDY_REPORTS + "candidates"). No driver log beside it is
     not an error: "missing_driver_log" is true and the report can be analysed
     alone. "report_path" is the report every later call takes as log_path.
+    HTTP 409 E_LOAD_SUPERSEDED: a newer load started meanwhile; nothing changed.
     """
     data = request.get_json(silent=True) or {}
+    load = _begin_load()
     try:
         found = sleepstudy_input.resolve(data.get("log_path", ""))
     except sleepstudy_input.InputError as exc:
@@ -305,10 +326,16 @@ def set_log():
 
     try:
         agent = _get_or_create_agent()
+        if agent.nw_load is not load:
+            return jsonify({"success": False, "code": "E_LOAD_SUPERSEDED",
+                            "error": "A newer report was loaded meanwhile."}), 409
         agent.current_log_path = log_path
         # The report, kept apart from current_log_path: a chat turn points
         # the log tools at the analysed driver-log excerpts for its duration.
         agent.nw_report_path = log_path
+        # The page's AC choice, for questions asked before any plan (no
+        # driver log yet); /sleepstudy_plan sets it again.
+        agent.nw_include_ac = bool(data.get("include_ac"))
         agent.reset_conversation()          # fresh conversation for a new file
         agent.prompt_overrides.clear()      # and its prompt edits start over
         ctx = _extract_issue_context()      # re-extract context in case session was updated after agent creation
@@ -585,6 +612,7 @@ def analyze_sleepstudy():
                 gather_service.record_feature_usage(
                     workflow_id=session.get("gather_workflow_id", ""),
                     feature_code="sleepstudy_analysis",
+                    conversation_id=conversation_id,
                     model=llm_model,
                     usage=spend,
                     issue=_extract_issue_context(),
@@ -613,11 +641,19 @@ def analyze_sleepstudy():
 def sleepstudy_plan():
     """
     Request JSON: { "log_path": "<.html | .xml | .zip | folder>",
-                    "driver_log": "<file or folder>" (optional) }
+                    "driver_log": "<file or folder>" (optional),
+                    "include_ac": <also take sessions on AC (plugged in)> (optional) }
     Driver logs are looked for in `driver_log` when given, else beside the
     report (in the zip / folder it came in). Errors as /set_log.
     """
     data = request.get_json(silent=True) or {}
+    # Fallback for report chat before a run is saved. Set on entry, not on
+    # completion: a superseded request may finish after a newer one.
+    include_ac = data.get("include_ac") is True
+    try:
+        _get_or_create_agent().nw_include_ac = include_ac
+    except RuntimeError:
+        pass        # no LLM agent: the plan itself needs none
     try:
         found = sleepstudy_input.resolve(data.get("log_path") or "")
     except sleepstudy_input.InputError as exc:
@@ -631,7 +667,8 @@ def sleepstudy_plan():
     if blocked:
         return jsonify(blocked), 428
     try:
-        plan = sleepstudy_pipeline.plan(sleep_path, search_root=driver_log or found["search_root"])
+        plan = sleepstudy_pipeline.plan(sleep_path, search_root=driver_log or found["search_root"],
+                                        include_ac=include_ac)
         missing = not driver_log and found["missing_driver_log"]
         return jsonify({"success": True, **plan, "report_path": sleep_path,
                         "missing_driver_log": missing})
@@ -692,7 +729,7 @@ def sleepstudy_run_start():
         return jsonify({"success": False, "error": "log_path is required"}), 400
 
     keep = ("index", "session_id", "device", "device_label", "window_start",
-            "window_end", "sw_drip_pct", "html_verdict", "short_device_wakes")
+            "window_end", "sw_drip_pct", "html_verdict", "short_device_wakes", "on_ac")
     points = [{k: p.get(k) for k in keep} for p in plan.get("points") or [] if isinstance(p, dict)]
     selected = [int(i) for i in data.get("selected") or [] if str(i).lstrip("-").isdigit()]
     conversation_id = _ensure_nw_conversation_id()
@@ -759,11 +796,13 @@ def sleepstudy_summary():
     llm_model, llm_call = _one_shot_llm(spend, max_tokens=2500)
     started = datetime.now()
     try:
-        points = sleepstudy_pipeline.time_points(sleep_path)
+        include_ac = _run_include_ac(conversation_id)
+        points = sleepstudy_pipeline.time_points(sleep_path, include_ac=include_ac)
         markdown = sleepstudy_pipeline.summarize_run(
             sleep_path, points, findings, llm_call,
             system_prompt=conversation_speclet(_get_or_create_agent(), "sleepstudy_summary"),
-            sessions=sleepstudy_pipeline.system_sessions(sleep_path), reports=reports)
+            sessions=sleepstudy_pipeline.system_sessions(sleep_path, include_ac=include_ac),
+            reports=reports)
     except Exception as exc:
         traceback.print_exc()
         return jsonify({"success": False, "error": f"{type(exc).__name__}: {exc}"}), 500
@@ -772,6 +811,7 @@ def sleepstudy_summary():
             gather_service.record_feature_usage(
                 workflow_id=session.get("gather_workflow_id", ""),
                 feature_code="sleepstudy_run_summary",
+                conversation_id=conversation_id,
                 model=llm_model, usage=spend, issue=_extract_issue_context(),
                 domain=GATHER_DOMAIN, trigger="click_ai", status="success",
                 latency_ms=int((datetime.now() - started).total_seconds() * 1000),
@@ -801,14 +841,40 @@ def sleepstudy_summary():
 # page can resume from that point. Everything that is not HTTP lives in
 # services/sleepstudy_pipeline.py, so an MCP server can drive the same steps.
 # ------------------------------------------------------------------
-def _pinned_point_template(conversation_id: str) -> str:
-    """The question this conversation's run started with (sleepstudy_run_start)."""
-    conv = history_service.get_conversation(conversation_id, domain=HISTORY_DOMAIN) or {}
+def _saved_plan(conversation_id: str) -> dict:
+    """The plan this conversation's run started with (sleepstudy_run_start), or {}."""
+    return _plan_of(history_service.get_conversation(conversation_id, domain=HISTORY_DOMAIN) or {})
+
+
+def _plan_of(conv: dict) -> dict:
+    """The plan in a saved conversation, or {}."""
     for turn in reversed(conv.get("turns") or []):
         result = turn.get("result") or {}
         if isinstance(result, dict) and result.get("type") == "sleepstudy_plan":
-            return str((result.get("data") or {}).get("point_template") or "")
-    return ""
+            return result.get("data") or {}
+    return {}
+
+
+def _pinned_point_template(conversation_id: str) -> str:
+    """The question this conversation's run started with."""
+    return str(_saved_plan(conversation_id).get("point_template") or "")
+
+
+def _run_include_ac(conversation_id: str, default: bool = False) -> bool:
+    """Whether this conversation's plan took sessions on AC too. Its time
+    points are numbered over that selection, so every later step (a point, the
+    summary, a question) reads it from the saved plan, not from the page."""
+    conv = history_service.get_conversation(conversation_id, domain=HISTORY_DOMAIN) or {}
+    return _include_ac_of(conv, default)
+
+
+def _include_ac_of(conv: dict, default: bool = False) -> bool:
+    """The same from a saved conversation: its plan's, else (questions asked
+    before any run) the one its question turns recorded."""
+    plan = _plan_of(conv)
+    if plan:
+        return bool((plan.get("criteria") or {}).get("include_ac"))
+    return bool(conv.get("include_ac", default))
 
 
 def analyze_sleepstudy_point():
@@ -863,6 +929,7 @@ def analyze_sleepstudy_point():
     # The question for each point, as this conversation's prompt editor left
     # it: an edit here, else a kept copy, else the built-in text. Read before
     # the stream opens; the speclet cache was primed at boot.
+    include_ac = _run_include_ac(conversation_id)
     point_template = _pinned_point_template(conversation_id) \
         or conversation_speclet(_get_or_create_agent(), "sleepstudy_point")
     # The point agent reads this conversation's Wi-Fi skills (NW loads the
@@ -894,7 +961,7 @@ def analyze_sleepstudy_point():
             for event in sleepstudy_pipeline.run_point(
                     sleep_path, index, driver_log, out_dir=out_dir, on_agent=remember_agent,
                     point_template=point_template, agent_factory=point_agent_factory,
-                    log_clock=log_clock):
+                    log_clock=log_clock, include_ac=include_ac):
                 kind = event["type"]
                 if kind == "start":
                     point_meta = event["data"]
@@ -968,6 +1035,7 @@ def analyze_sleepstudy_point():
                 gather_service.record_feature_usage(
                     workflow_id=session.get("gather_workflow_id", ""),
                     feature_code="sleepstudy_driver_analysis",
+                    conversation_id=conversation_id,
                     model=llm_model,
                     usage=usage,
                     issue=_extract_issue_context(),
@@ -1196,14 +1264,24 @@ def chat():
         except Exception:
             pass
 
-        def _record_turn_cost(status: str = "completed", error_code: str = "") -> None:
-            """Settle this turn's tokens + USD. Never raises."""
+        def _record_turn_cost(status: str = "completed", error_code: str = "",
+                              model: Optional[str] = None,
+                              usage: Optional[dict] = None,
+                              workflow_id: Optional[str] = None) -> None:
+            """Settle this turn's tokens + USD. Never raises.
+
+            The agent's own counters by default; a turn answered by a one-shot
+            call outside the agent passes that call's model and usage. A caller
+            running outside the request (a streaming generator) passes the
+            workflow id it captured, since `session` is gone by then.
+            """
             try:
                 gather_service.record_usage(
                     conversation_id=conversation_id,
-                    workflow_id=session.get("gather_workflow_id", ""),
-                    model=getattr(agent, "model", "") or "",
-                    usage=getattr(agent, "last_turn_usage", None),
+                    workflow_id=(workflow_id if workflow_id is not None
+                                 else session.get("gather_workflow_id", "")),
+                    model=(model if model is not None else getattr(agent, "model", "")) or "",
+                    usage=usage if usage is not None else getattr(agent, "last_turn_usage", None),
                     issue=_issue_ctx_for_snapshot,
                     domain=GATHER_DOMAIN,
                     turn_id=turn_id,
@@ -1228,6 +1306,7 @@ def chat():
             findings = {int(p["index"]): str(p.get("agent_summary") or "")
                         for p in analysed if p.get("agent_summary")}
             workflow_id = session.get("gather_workflow_id", "")
+            include_ac = _run_include_ac(conversation_id, bool(getattr(agent, "nw_include_ac", False)))
 
             def report_stream():
                 notice = ("📄 Answering from the Sleep Study report: no driver log has been analysed "
@@ -1238,11 +1317,12 @@ def chat():
                 yield f"data: {json.dumps({'type': 'step', 'step': step}, ensure_ascii=False)}\n\n"
                 spend = _new_spend()
                 llm_model, llm_call = _one_shot_llm(spend, max_tokens=1500)
-                status, started = "success", datetime.now()
+                status = "success"
                 try:
                     if llm_call is None:
                         raise RuntimeError("No LLM client is configured.")
-                    context = sleepstudy_pipeline.report_context(report_path, findings)
+                    context = sleepstudy_pipeline.report_context(
+                        report_path, findings, include_ac=include_ac)
                     answer = llm_call(
                         sleepstudy_pipeline.REPORT_CHAT_PROMPT,
                         f"Sleep Study evidence:\n{context}\n\n{_earlier_exchanges(agent)}"
@@ -1256,21 +1336,22 @@ def chat():
                         conversation_id=conversation_id, session_id=history_session_id,
                         turn_id=turn_id, user_message=user_message, agent_result=result,
                         issue=_issue_ctx_for_snapshot, log_path=history_log_path,
-                        domain=HISTORY_DOMAIN, steps=[step])
+                        domain=HISTORY_DOMAIN, steps=[step],
+                        extra={"include_ac": include_ac})
                     yield (f"data: {json.dumps({'type': 'done', 'result': {**result, 'conversation_id': conversation_id}}, ensure_ascii=False)}\n\n")
                 except Exception as exc:
                     status = "failed"
                     traceback.print_exc()
                     yield f"data: {json.dumps({'type': 'error', 'content': f'{type(exc).__name__}: {exc}'}, ensure_ascii=False)}\n\n"
                 finally:
-                    try:
-                        gather_service.record_feature_usage(
-                            workflow_id=workflow_id, feature_code="sleepstudy_report_chat",
-                            model=llm_model, usage=spend, issue=_issue_ctx_for_snapshot,
-                            domain=GATHER_DOMAIN, trigger="chat", status=status,
-                            latency_ms=int((datetime.now() - started).total_seconds() * 1000))
-                    except Exception:
-                        pass
+                    # This answer is a chat turn, so it is settled as one: the
+                    # turn gets its tokens and a terminal status, and the
+                    # workflow (if any) its chatbot_turn invocation. Booking it
+                    # as a separate feature left the turn open with no cost,
+                    # and dropped the spend entirely when no workflow was open.
+                    _record_turn_cost(
+                        status="completed" if status == "success" else "failed",
+                        model=llm_model, usage=spend, workflow_id=workflow_id)
 
             return Response(report_stream(), mimetype="text/event-stream",
                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -1458,20 +1539,29 @@ def history_load():
     conversation_id = (data.get("conversation_id") or "").strip()
     if not conversation_id:
         return jsonify({"success": False, "error": "conversation_id is required"}), 400
+    load = _begin_load()
     conv = history_service.get_conversation(
         conversation_id, domain=HISTORY_DOMAIN, with_steps=True)
     if conv is None:
         return jsonify({"success": False, "error": "Conversation not found"}), 404
 
+    # Before the check below: a path on a network share can take a while.
+    sleep_path = (conv.get("log_path") or "").strip()
+    log_exists = bool(sleep_path) and os.path.exists(sleep_path)
+
     try:
+        agent = _get_or_create_agent()
+        if agent.nw_load is not load:
+            return jsonify({"success": False, "code": "E_LOAD_SUPERSEDED",
+                            "error": "Another report or conversation was opened meanwhile."}), 409
         session["nw_conversation_id"] = conversation_id
         turns = conv.get("turns") or []
-        sleep_path = (conv.get("log_path") or "").strip()
-        log_exists = bool(sleep_path) and os.path.exists(sleep_path)
 
-        agent = _get_or_create_agent()
         agent.reset_conversation()
         agent.prompt_overrides.clear()
+        # This conversation's, not the report's that was open before it.
+        include_ac = _include_ac_of(conv)
+        agent.nw_include_ac = include_ac
         skills = []
         if log_exists:
             agent.current_log_path = sleep_path
@@ -1502,6 +1592,7 @@ def history_load():
             "log_path": sleep_path,
             "log_exists": log_exists,
             "driver_logs": conv.get("driver_logs") or {},
+            "include_ac": include_ac,
             "skills": skills,
         })
     except Exception as e:
@@ -1581,6 +1672,7 @@ nw_analysis_bp = create_chatbot_blueprint(ChatbotBlueprintConfig(
     # Gather records are keyed by nw_conversation_id, so a reset must start a
     # new one instead of appending this turn to the previous conversation.
     on_reset=lambda: (
+        _begin_load(),
         _ensure_nw_conversation_id(rotate=True),
         check_ips_service.start_new_session(),
     ),

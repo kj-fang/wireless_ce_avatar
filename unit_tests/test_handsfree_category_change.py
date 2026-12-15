@@ -20,7 +20,8 @@ from services.handsfree import checklist, orchestrator as orch, recategorize
 from services.handsfree.checklist import build_fills, llm_fill
 from services.handsfree.composer import AI_MARKER, CHECKLIST_TAG, compose
 from services.handsfree.queue import HandsfreeStore
-from services.handsfree.runner import CaseAnalysis
+from services.handsfree.runner import (ATTACHMENTS_LISTED, CaseAnalysis, _describe_attachments,
+                                       _upload_names)
 from unit_tests.base_test import BaseTestCase
 
 ROUTES = "blueprints.handsfree.handsfree_routes"
@@ -237,13 +238,13 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
 
     def _bsod_draft(self, uploads=(), **more):
         fields = dict(mode="request_logs", issue_domain="BSOD", log_request_reason="no_dump",
-                      bsod={"dumps": [], "uploads": [{"name": n} for n in uploads]})
+                      bsod={"dumps": [], "upload_names": list(uploads)})
         fields.update(more)
         return self._draft(self._analysis(**fields))
 
     def _wrt_draft(self, uploads=(), **more):
         return self._draft(self._analysis(
-            mode="request_logs", pick_decision={"archives": [{"name": n} for n in uploads]}, **more))
+            mode="request_logs", pick_decision={"upload_names": list(uploads)}, **more))
 
     def _refused(self, rec, domain, *words):
         before = self.store.get(rec["draft_id"])
@@ -327,6 +328,26 @@ class TestTheLogRequestFollowsTheCategory(_StoreCase):
         rec = self._bsod_draft(case_reader={"attachment_name": ""}, **old)
         res = recategorize.change_category(rec["draft_id"], "WowLAN")
         self.assertIn(self.WRT, res["draft"]["draft_plain"])
+
+    def test_the_run_keeps_the_name_of_every_upload(self):
+        uploads = [[f"photo{n}.png", "url", ["", ""]] for n in range(40)] + [["MEMORY.DMP", "url"]]
+        names = _upload_names(uploads)
+
+        self.assertEqual((len(names), names[-1]), (41, "MEMORY.DMP"))
+        self.assertEqual(len(_describe_attachments(uploads)), ATTACHMENTS_LISTED)
+        self._refused(self._wrt_draft(uploads=names), "BSOD", "MEMORY.DMP")
+        self._refused(self._bsod_draft(uploads=names[:40] + ["WRT_log.zip"]), "WowLAN", "WRT_log.zip")
+
+    def test_an_older_draft_whose_upload_list_may_be_cut(self):
+        def draft(count):
+            listed = [{"name": f"photo{n}.png"} for n in range(count)]
+            return self._draft(self._analysis(mode="request_logs", pick_decision={"archives": listed}))
+
+        self._refused(draft(ATTACHMENTS_LISTED), "BSOD", "not all of them")
+
+        rec = draft(ATTACHMENTS_LISTED - 1)
+        res = recategorize.change_category(rec["draft_id"], "BSOD")
+        self.assertIn(self.DUMP, res["draft"]["draft_plain"])
 
     def test_unknown_uploads_are_not_taken_for_none(self):
         self._refused(self._draft(self._analysis(mode="request_logs")), "BSOD",

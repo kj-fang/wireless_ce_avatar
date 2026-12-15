@@ -556,7 +556,17 @@ def _noop(_stage: str, _detail: str = "") -> None:
     pass
 
 
-def _describe_attachments(attachment_list, limit: int = 25) -> list:
+ATTACHMENTS_LISTED = 25        # uploads the live panel lists
+
+
+def _upload_names(attachment_list) -> list:
+    """The name of every upload of the case, however many there are: a
+    category correction (recategorize) decides from them whether a file is
+    missing, so the list must never be cut."""
+    return [str(it[0]) for it in (attachment_list or []) if it]
+
+
+def _describe_attachments(attachment_list, limit: int = ATTACHMENTS_LISTED) -> list:
     """The case's uploads as the live panel lists them (name, upload stamp,
     subtitle, archive?)."""
     out = []
@@ -1414,6 +1424,7 @@ class HandsfreeRunner:
             chosen_name = (analysis.case_reader or {}).get("attachment_name") or ""
             pd = analysis.pick_decision = {
                 "archives": _describe_attachments(case_ctx.attachment_list),
+                "upload_names": _upload_names(case_ctx.attachment_list),
                 "reader_pick": chosen_name,
                 "reader_reason": str((analysis.case_reader or {}).get("attachment_reason") or "")[:300],
                 "match": "", "fallback_used": False, "chosen": "", "chosen_rule": "",
@@ -2156,9 +2167,7 @@ class HandsfreeRunner:
                     and str(a or "").strip().lower() not in ("", "na", "n/a", "none")):
                 codes = str(a).strip()
         analysis.bsod = {"dumps": names, "bugcheck_codes": codes, "dumps_path": "",
-                         # all uploads: a reviewer who corrects the category
-                         # (recategorize) needs to know what is attached
-                         "uploads": _describe_attachments(case_ctx.attachment_list),
+                         "upload_names": _upload_names(case_ctx.attachment_list),
                          "email": "", "submitted": False, "status": "", "detail": "",
                          "skipped": "", "previous": [], "failed": [],
                          "results": [], "result_html": "", "result_waited_s": 0}

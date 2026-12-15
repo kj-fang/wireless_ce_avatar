@@ -25,7 +25,7 @@ from .bsod import _ARCHIVE_EXTS, _DUMP_NAME_RE, find_dump_attachments
 from .checklist import (FALLBACK_DOMAIN, _SUBCAT_ASK, build_fills, domain_subcategories,
                         load_checklist)
 from .composer import compose
-from .runner import CaseAnalysis, _required_log_items
+from .runner import ATTACHMENTS_LISTED, CaseAnalysis, _required_log_items
 
 # The drafts that carry the category checklist (the first-response family).
 CATEGORY_MODES = ("first_response", "request_logs", "request_info")
@@ -84,11 +84,15 @@ def _log_request_for(analysis: CaseAnalysis, domain: str, analysed: str) -> tupl
     if domain == BSOD_DOMAIN:
         if analysed == "no_dump" or bsod:       # the run already handled it as a BSOD
             return analysed, ""
-        uploads = (analysis.pick_decision or {}).get("archives")
-        if uploads is None:
-            return "", ("this draft does not say which files are attached to the case, so it is "
-                        "not known whether a crash dump is among them" + by_hand)
-        names = [str(u.get("name") or "") for u in uploads]
+        pick = analysis.pick_decision or {}
+        names, listed = pick.get("upload_names"), pick.get("archives")
+        # A draft from before all names were kept: the panel's list is
+        # complete as long as it is not full.
+        if names is None and listed is not None and len(listed) < ATTACHMENTS_LISTED:
+            names = [str(u.get("name") or "") for u in listed]
+        if names is None:
+            return "", ("this draft does not say which files are attached to the case (or not all of "
+                        "them), so it is not known whether a crash dump is among them" + by_hand)
         chosen = analysis.chosen_attachment
         # An archive the run opened and found logs in is a log capture, even
         # when its name does not say so.
@@ -103,8 +107,8 @@ def _log_request_for(analysis: CaseAnalysis, domain: str, analysed: str) -> tupl
         return "no_dump", ""
     if analysed != "no_dump":
         return analysed, ""
-    if "uploads" in bsod:
-        names = [str(u.get("name") or "") for u in bsod["uploads"]]
+    if "upload_names" in bsod:
+        names = bsod["upload_names"]
     elif analysis.case_reader:                  # a draft from before the uploads were kept
         names = [str(analysis.case_reader.get("attachment_name") or "")]
     else:

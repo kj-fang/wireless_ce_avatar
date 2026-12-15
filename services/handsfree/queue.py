@@ -812,24 +812,58 @@ class HandsfreeStore:
             return None
 
     def update(self, draft_id: str, **fields) -> Optional[dict]:
-        with _LOCK:
+        p = self._draft_path(draft_id)
+        if p is None:
+            return None
+        with _LOCK, contextlib.ExitStack() as held:
+            # Read + merge + replace as one transaction across the machines,
+            # so that it cannot fall inside an update_if_unchanged.
+            try:
+                held.enter_context(shared_file_lock(p))
+            except TimeoutError as e:
+                # Written all the same: this may be the record of a comment
+                # that is already in IPS, and losing that is worse than the
+                # race the lock prevents.
+                print(f"[handsfree.queue] {e}; updating {draft_id} without its lock")
             rec = self.get(draft_id)
             if rec is None:
                 return None
-            status = fields.get("status")
-            if status is not None and status not in VALID_STATUSES:
-                raise ValueError(f"invalid status: {status}")
-            if "draft_plain" in fields and "suggested_plain" not in rec:
-                # A draft queued before suggestions were kept: the text it
-                # holds right before its first change is the best original
-                # there is (it may already carry edits - hence the source).
-                rec["suggested_plain"] = rec.get("draft_plain") or ""
-                rec["suggested_source"] = "first_edit"
-            rec.update(fields)
-            rec["updated_at"] = _now_iso()
-            p = self.queue_dir / f"{draft_id}.json"
-            _atomic_write(p, json.dumps(rec, indent=2, ensure_ascii=False, default=str))
-            return rec
+            return self._write_draft(p, rec, fields)
+
+    def update_if_unchanged(self, draft_id: str, seen: dict,
+                            **fields) -> tuple[bool, Optional[dict]]:
+        """Update a draft only when it is still exactly `seen`, the record an
+        earlier get() returned: (True, the saved record), or (False, the
+        record as it is now; None when it left the queue) with nothing
+        written. The whole record is compared: updated_at only has seconds,
+        so a change within the same second would go unnoticed. The comparison
+        and the write are one transaction that no update() of any machine can
+        fall into. Raises TimeoutError when the draft stays locked."""
+        p = self._draft_path(draft_id)
+        if p is None:
+            return False, None
+        with _LOCK, shared_file_lock(p):
+            rec = self.get(draft_id)
+            if rec is None or rec != seen:
+                return False, rec
+            return True, self._write_draft(p, rec, fields)
+
+    def _write_draft(self, p: Path, rec: dict, fields: dict) -> dict:
+        """Write rec + fields to p. The caller holds _LOCK and the draft's shared
+        file lock and has read `rec` inside them."""
+        status = fields.get("status")
+        if status is not None and status not in VALID_STATUSES:
+            raise ValueError(f"invalid status: {status}")
+        if "draft_plain" in fields and "suggested_plain" not in rec:
+            # A draft queued before suggestions were kept: the text it
+            # holds right before its first change is the best original
+            # there is (it may already carry edits - hence the source).
+            rec["suggested_plain"] = rec.get("draft_plain") or ""
+            rec["suggested_source"] = "first_edit"
+        rec.update(fields)
+        rec["updated_at"] = _now_iso()
+        _atomic_write(p, json.dumps(rec, indent=2, ensure_ascii=False, default=str))
+        return rec
 
     # Ledger fields that record a POST to IPS: a reset never forgets them (a
     # first response that already went out must not be sent again).

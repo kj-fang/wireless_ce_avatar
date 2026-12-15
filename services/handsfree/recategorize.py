@@ -139,23 +139,15 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
     # The AI pass above took seconds. Write only when the draft is still the
     # one that was read: a colleague may have posted, rejected or edited it
     # meanwhile, and a posted draft must keep the text that went out. The
-    # case's posting claim keeps an approval from starting in between.
+    # case's posting claim keeps an approval from starting in between;
+    # update_if_unchanged keeps every other change (Save edits, Reject).
     case_nbr = str(rec.get("case_nbr") or "")
     holder = store.claim_case(case_nbr, orchestrator._reviewer_id())
     if holder:
         return _refuse(f"{holder} is posting to case {case_nbr} right now — "
                        "refresh and try again in a moment", 409)
     try:
-        now = store.get(draft_id)
-        if now is None:
-            return _refuse("the draft left the queue while it was being rewritten", 404)
-        if now.get("status") not in OPEN_STATUSES:
-            return _refuse(f"the draft was {now.get('status')} while it was being rewritten — "
-                           "nothing was changed", 409, draft=now)
-        if now.get("updated_at") != rec.get("updated_at"):
-            return _refuse("the draft was changed by someone else while it was being rewritten — "
-                           "open it again and repeat the change", 409, draft=now)
-        stored = dict(now.get("analysis") or {})
+        stored = dict(rec.get("analysis") or {})
         stored.update({
             "issue_domain": domain,
             "issue_subcategory": after["subcategory"],
@@ -171,16 +163,25 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
             "suggested_plain": draft["plain"], "suggested_source": "category_change",
             "analysis": stored,
             "category_change": change,
-            "category_changes": list(now.get("category_changes") or []) + [change],
+            "category_changes": list(rec.get("category_changes") or []) + [change],
         }
-        live = _live_with_change(now.get("live"), case_nbr, stored)
+        live = _live_with_change(rec.get("live"), case_nbr, stored)
         if live is not None:
             update["live"] = live
-        saved = store.update(draft_id, **update)
+        written, saved = store.update_if_unchanged(draft_id, rec, **update)
+    except TimeoutError:
+        return _refuse("the draft is being saved on another PC right now — nothing was changed, "
+                       "try again in a moment", 409)
     finally:
         store.release_case(case_nbr)
     if saved is None:
         return _refuse("the draft left the queue while it was being rewritten", 404)
+    if not written:
+        if saved.get("status") not in OPEN_STATUSES:
+            return _refuse(f"the draft was {saved.get('status')} while it was being rewritten — "
+                           "nothing was changed", 409, draft=saved)
+        return _refuse("the draft was changed by someone else while it was being rewritten — "
+                       "open it again and repeat the change", 409, draft=saved)
     # Nothing is reported for usage tracking here: a correction counts once
     # its reply is posted (orchestrator._track_post reads category_changes),
     # not while the reviewer is still trying categories.

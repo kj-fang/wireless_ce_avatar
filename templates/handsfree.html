@@ -750,7 +750,7 @@
              stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M4.5 12.5l5 5 10-11" /></svg>
         <span id="approve-btn-text">Approve &amp; post to IPS</span></button>
-      <button class="ghost" onclick="saveDraft()">Save edits</button>
+      <button class="ghost" id="save-draft-btn" onclick="saveDraft()">Save edits</button>
       <button class="danger" onclick="rejectDraft()">Reject</button>
       <button class="ghost" id="draft-avatar-btn" onclick="openInAvatar(currentDraftCase, currentDraftId, this)"
               title="Opens this case in Avatar to continue by hand">Open in Avatar analysis</button>
@@ -2244,6 +2244,7 @@
       JSON.stringify(d.analysis || {}, null, 2);
     document.getElementById('approve-btn').disabled =
       (d.status === 'posted' || d.status === 'rejected');
+    applyRewriteLock();
     document.getElementById('post-status').textContent = '';
     document.getElementById('draft-panel').scrollIntoView({behavior: 'smooth'});
   }
@@ -2254,6 +2255,23 @@
   const CATEGORY_MODES = ['first_response', 'request_logs', 'request_info'];
   let issueCategories = null;          // [{name, description, ask, subcategories}] once loaded
   let draftCategory = null;            // {draftId, domain, subcategory, suggested} of the open draft
+  const rewritingDrafts = new Map();   // draft id -> the category its reply is being rewritten for
+
+  // While the open draft is being rewritten its text cannot be edited, saved
+  // or posted: the new reply replaces it, and whatever was typed meanwhile
+  // would be lost. Kept per draft, so it also holds for a draft that is left
+  // and opened again before its rewrite is done.
+  function applyRewriteLock() {
+    const busy = rewritingDrafts.has(currentDraftId);
+    document.getElementById('draft-text').readOnly = busy;
+    ['draft-category', 'draft-subcategory', 'save-draft-btn'].forEach(id => { document.getElementById(id).disabled = busy; });
+    if (!busy) return;
+    ['draft-category-btn', 'approve-btn'].forEach(id => { document.getElementById(id).disabled = true; });
+    const status = document.getElementById('draft-category-status');
+    status.className = 'status-line running';
+    status.textContent = 'rewriting the reply for ' + rewritingDrafts.get(currentDraftId)
+      + '… the text cannot be edited until it is done';
+  }
 
   async function loadIssueCategories() {
     if (issueCategories) return issueCategories;
@@ -2293,9 +2311,6 @@
       `<option value="${esc(c.name)}" title="${esc(c.description)}">${esc(c.name)}</option>`).join('');
     sel.value = draftCategory.domain;
     fillSubcategorySelect(draftCategory.domain, draftCategory.subcategory);
-    // A rewrite still running for the previous draft had switched these off.
-    sel.disabled = false;
-    document.getElementById('draft-subcategory').disabled = false;
     const rc = (a.domain_decision || {}).reviewer_change;
     const status = document.getElementById('draft-category-status');
     status.className = 'status-line';
@@ -2303,6 +2318,7 @@
                               + ((rc.from || {}).domain || '?') : '';
     row.style.display = '';
     applyCategoryUi();
+    applyRewriteLock();
   }
   function onDraftCategoryPick() {
     if (!draftCategory) return;
@@ -2330,13 +2346,10 @@
     if (box.value.trim() !== draftCategory.suggested.trim()
         && !confirm('Rewrite this reply for "' + label + '"?\n\nThe text in the box is replaced by a new reply '
                     + 'for that category. Your edits to it will be lost.')) return;
-    const btn = document.getElementById('draft-category-btn');
     const status = document.getElementById('draft-category-status');
     const draftId = currentDraftId;
-    btn.disabled = true;
-    ['draft-category', 'draft-subcategory', 'approve-btn'].forEach(id => { document.getElementById(id).disabled = true; });
-    status.className = 'status-line running';
-    status.textContent = 'rewriting the reply for ' + label + '…';
+    rewritingDrafts.set(draftId, label);
+    applyRewriteLock();
     let j = {};
     try {
       const r = await fetch('/handsfree/queue/' + encodeURIComponent(draftId) + '/category', {
@@ -2347,13 +2360,16 @@
     } catch (e) {
       j = {ok: false, error: 'no answer from the app (' + e + ')'};
     }
+    rewritingDrafts.delete(draftId);
     if (currentDraftId !== draftId) return;             // the reviewer moved on to another draft
-    ['draft-category', 'draft-subcategory', 'approve-btn'].forEach(id => { document.getElementById(id).disabled = false; });
+    applyRewriteLock();
+    document.getElementById('approve-btn').disabled = false;
     if (!j.ok) {
       status.className = 'status-line error';
       status.textContent = 'not changed: ' + (j.error || 'unknown error');
-      if (j.draft) openDraft(draftId);                  // it was posted / edited meanwhile: show it as it is
-      else applyCategoryUi();
+      if (!j.draft) { applyCategoryUi(); return; }
+      await openDraft(draftId);                         // it was posted / edited meanwhile: show it as it is
+      if (currentDraftId === draftId) document.getElementById('post-status').textContent = 'category not changed: ' + (j.error || 'unknown error');
       return;
     }
     const d = j.draft;

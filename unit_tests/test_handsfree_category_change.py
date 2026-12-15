@@ -444,9 +444,9 @@ class TestWhatIsRefused(_StoreCase):
         edited = rec["draft_plain"] + "\nP.S. please call me.\n"
 
         def colleague_saves():
-            import time
-            time.sleep(1.1)                  # updated_at has one-second resolution
-            self.store.update(rec["draft_id"], draft_plain=edited)
+            # within the same second: updated_at does not show the change
+            with patch("services.handsfree.queue._now_iso", return_value=rec["updated_at"]):
+                self.store.update(rec["draft_id"], draft_plain=edited)
         self.ai.on_call = colleague_saves
 
         res = recategorize.change_category(rec["draft_id"], "WowLAN")
@@ -454,6 +454,36 @@ class TestWhatIsRefused(_StoreCase):
         self.assertEqual((res["ok"], res["http_status"]), (False, 409))
         self.assertIn("changed by someone else", res["error"])
         self.assertEqual(self.store.get(rec["draft_id"])["draft_plain"], edited)
+
+    def test_an_edit_saved_at_the_last_moment_is_not_overwritten(self):
+        # Save edits does not take the case claim: here it lands after the
+        # rewrite took the claim, right before it writes.
+        rec = self._draft()
+        edited = rec["draft_plain"] + "\nP.S. please call me.\n"
+        real_claim = self.store.claim_case
+
+        def claim_then_edit(*args):
+            holder = real_claim(*args)
+            self.store.update(rec["draft_id"], draft_plain=edited)
+            return holder
+        with patch.object(self.store, "claim_case", side_effect=claim_then_edit):
+            res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertEqual((res["ok"], res["http_status"]), (False, 409))
+        self.assertEqual(self.store.get(rec["draft_id"])["draft_plain"], edited)
+
+    def test_a_draft_locked_by_another_pc_is_not_rewritten(self):
+        rec = self._draft()
+        lock = self.store.queue_dir / f"{rec['draft_id']}.json.lock"
+        lock.touch()
+
+        with patch("services.handsfree.queue.SHARED_LOCK_WAIT_S", 0.2):
+            res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertEqual((res["ok"], res["http_status"]), (False, 409))
+        self.assertIn("nothing was changed", res["error"])
+        self._unchanged(rec)
+        self.assertIsNone(self.store.claim_case("01090001", "Bob (bob@pc)"))
 
     def test_while_a_colleague_is_posting_to_the_case(self):
         rec = self._draft()
@@ -472,6 +502,53 @@ class TestWhatIsRefused(_StoreCase):
             self.assertTrue(recategorize.change_category(rec["draft_id"], domain)["ok"])
 
         self.assertIsNone(self.store.claim_case("01090001", "Bob (bob@pc)"))
+
+
+class TestDraftUpdatesAreTransactions(_StoreCase):
+    def test_an_update_waits_for_the_one_in_progress(self):
+        # PCs share only the files: the lock file alone orders their updates.
+        import threading
+        from services.handsfree import queue as q
+        rec = self._draft()
+        path = self.store.queue_dir / f"{rec['draft_id']}.json"
+        done = threading.Event()
+
+        def other_pc():
+            self.store.update(rec["draft_id"], draft_plain="edited")
+            done.set()
+        with q.shared_file_lock(path):
+            t = threading.Thread(target=other_pc)
+            t.start()
+            self.assertFalse(done.wait(0.5))
+            self.assertEqual(self.store.get(rec["draft_id"])["draft_plain"], rec["draft_plain"])
+        t.join(10)
+
+        self.assertEqual(self.store.get(rec["draft_id"])["draft_plain"], "edited")
+        self.assertEqual(list(self.store.queue_dir.glob("*.lock")), [])
+
+    def test_the_record_of_a_post_is_written_even_when_the_lock_stays_held(self):
+        rec = self._draft()
+        (self.store.queue_dir / f"{rec['draft_id']}.json.lock").touch()
+
+        with patch("services.handsfree.queue.SHARED_LOCK_WAIT_S", 0.2):
+            saved = self.store.update(rec["draft_id"], status="posted")
+
+        self.assertEqual(saved["status"], "posted")
+        self.assertEqual(self.store.get(rec["draft_id"])["status"], "posted")
+
+    def test_a_changed_draft_is_returned_and_left_alone(self):
+        rec = self._draft()
+        self.store.update(rec["draft_id"], draft_plain="edited")
+
+        written, now = self.store.update_if_unchanged(rec["draft_id"], rec, draft_plain="mine")
+
+        self.assertEqual((written, now["draft_plain"]), (False, "edited"))
+        self.assertEqual(self.store.get(rec["draft_id"])["draft_plain"], "edited")
+
+    def test_an_unknown_draft_is_not_created(self):
+        self.assertIsNone(self.store.update("nope", draft_plain="x"))
+        self.assertEqual(self.store.update_if_unchanged("nope", {}, draft_plain="x"), (False, None))
+        self.assertEqual(list(self.store.queue_dir.iterdir()), [])
 
 
 class TestChecklistPieces(unittest.TestCase):

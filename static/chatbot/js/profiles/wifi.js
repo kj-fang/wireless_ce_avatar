@@ -76,6 +76,24 @@
         } catch (e) { return null; }
     }
 
+    // Customer wall clock -> log clock (GMT+8), the reverse of the card below.
+    // Null when the customer timezone is unknown.
+    function _customerToLogMs(wall) {
+        const fixed = _parseTzOffsetMin(window.__customerTzLabel);
+        let utc = fixed === null ? null : wall - fixed * 60000;
+        const iana = (window.__customerIana || '').trim();
+        if (iana) {
+            let guess = wall;
+            for (let i = 0; i < 2; i++) {               // twice: DST depends on the instant
+                const p = _partsInZone(new Date(guess), iana);
+                if (!p) { guess = null; break; }
+                guess = wall - (Date.UTC(p.y, p.mo - 1, p.d, p.hh, p.mi, p.ss) - guess);
+            }
+            if (guess !== null) utc = guess;
+        }
+        return utc === null ? null : utc + 8 * 3600000;
+    }
+
     // Update the 👤 Customer time card. The editable fields hold the ETL
     // decode-host (GMT+8) value; this converts that LIVE to the customer wall
     // clock so the card tracks manual edits (no server round-trip). When an

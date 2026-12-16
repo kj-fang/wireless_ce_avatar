@@ -2166,7 +2166,9 @@ class HandsfreeRunner:
             from datetime import timedelta
             from utils.issue_time_utils import log_time_blocks
             grace = timedelta(minutes=self.TIME_GRACE_MIN)
-            blocks = log_time_blocks(log_path, first, last)
+            # A BT log is in the customer's clock and often quiet: range only.
+            blocks = ([(first, last)] if str(log_path).lower().endswith(".hci.txt")
+                      else log_time_blocks(log_path, first, last))
             for cust, cand, anchor in cands:
                 if any(a - grace <= cand <= b + grace for a, b in blocks):
                     return {"customer": cust, "log": cand, "anchor": anchor, "inside": True}

@@ -19,6 +19,8 @@
     // ---- profile hooks (all no-ops / identity by default) ----------------
 
     IssueTimeStrategyBase.prototype._normalizeRowTime = function (t) { return t; };
+    IssueTimeStrategyBase.prototype._placeInLog = function (t, hasDate) { return t; };
+    IssueTimeStrategyBase.prototype._placedNote = function (times) { return ''; };
     IssueTimeStrategyBase.prototype._onExtraRowsChanged = function () {};
     IssueTimeStrategyBase.prototype._afterApplyCapturedTimes = function () {};
     IssueTimeStrategyBase.prototype._afterPrefillAutoTimes = function () {};
@@ -369,14 +371,21 @@
         // reference source: the sidebar primary picker if filled, else
         // the log's auto-detected timestamp captured at /set_log time.
         const refDate = _getReferenceDateForCapture();
+        // "Dec 31 22:20" in a log that ends in January is last year's.
+        const logEnd = _parseCanonicalToRow(window.__logLastTime);
+        const yearFor = (t) => {
+            if (t.month == null || !logEnd || logEnd.year == null) return refDate.year;
+            const later = t.month * 100 + t.day > logEnd.month * 100 + logEnd.day;
+            return later ? logEnd.year - 1 : logEnd.year;
+        };
         const enrichedTimes = (detectedTimes || []).map((t) => {
             if (!refDate) return t;
-            return {
+            return this._placeInLog({
                 ...t,
                 month: t.month != null ? t.month : refDate.month,
                 day:   t.day   != null ? t.day   : refDate.day,
-                year:  t.year  != null ? t.year  : refDate.year,
-            };
+                year:  t.year  != null ? t.year  : yearFor(t),
+            }, t.day != null);
         });
 
         if (summary) {
@@ -384,7 +393,7 @@
                 ? ` &middot; MM/DD/YYYY pre-filled from the loaded log.`
                 : '';
             const pickHint = this._captureSummaryExtraHint(n);
-            summary.innerHTML = `Found ${n} time(s) in your text. Edit any field, add more with “+ Add another time”, or remove any you don’t want.${dateHint}${pickHint}`;
+            summary.innerHTML = `Found ${n} time(s) in your text. Edit any field, add more with “+ Add another time”, or remove any you don’t want.${dateHint}${pickHint}${this._placedNote(enrichedTimes)}`;
         }
 
         if (n === 0) {

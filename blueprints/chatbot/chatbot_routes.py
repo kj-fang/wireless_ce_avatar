@@ -306,6 +306,8 @@ def _log_time_format_note(log_path: str) -> dict:
             "name": fmt.name,
             "note": fmt.describe(first_ts, last_ts),
             "supports_windowing": fmt.supports_windowing,
+            # The UTC offset the log is read on, for a pasted line that names another.
+            "offset": fmt.offset_label,
             # Match the engine's BT policy: BT HCI has dates but still uses
             # the time-of-day window until dated BT slicing is enabled.
             "log_has_date": (fmt.name in LogScopeMixin._DATED_WINDOW_FORMATS
@@ -2100,6 +2102,10 @@ class AgentRoutes:
                 # is known — the frontend then falls back to the label's
                 # standard offset.
                 "customer_iana": to_iana_timezone(customer_tz_for_ui) if customer_tz_for_ui else "",
+                # Where the log has lines, so a time typed in the chat box can be
+                # recognised as the customer's clock and converted.
+                "log_time_blocks": [[format_issue_time(a), format_issue_time(b)]
+                                    for a, b in log_time_blocks(log_path, first_ts, last_ts)],
             })
 
         # Final safety net, for every profile: never put an auto-filled time
@@ -2109,7 +2115,7 @@ class AgentRoutes:
         (attachment_time, issue_time_str, issue_times,
          range_blocked, range_warning) = _guard_times_inside_log_range(
             first_ts, last_ts, attachment_time, issue_time_str, issue_times,
-            carried_present, log_path)
+            carried_present, log_path if self.profile.customer_timezone else "")
         payload.update({
             "attachment_time": attachment_time,
             "issue_time": issue_time_str,

@@ -287,8 +287,11 @@ def validate_issue_time_in_log_range(
             if customer_tz:
                 from utils.timezone_utils import local_to_taiwan
                 candidate = local_to_taiwan(candidate, customer_tz) or candidate
-            if first_ts <= candidate <= last_ts and _has_lines(candidate):
+            if first_ts <= candidate <= last_ts:
                 candidates.append(candidate)
+        with_lines = [c for c in candidates if _has_lines(c)]
+        if with_lines or not log_in_customer_clock:
+            candidates = with_lines
         if not candidates:
             return None, first_ts, last_ts, (
                 "The carried issue clock does not occur inside the selected log range."
@@ -302,7 +305,9 @@ def validate_issue_time_in_log_range(
         return None, first_ts, last_ts, (
             "The carried issue time is outside the selected log range." + unverified
         )
-    if blocks and not _has_lines(parsed):
+    # Only a decoded Wi-Fi log: there, silence can mean a wrong clock. A Linux or
+    # BT log needs no conversion and is often quiet for hours.
+    if blocks and not log_in_customer_clock and not _has_lines(parsed):
         return None, first_ts, last_ts, (
             "The selected log has no lines at the carried issue time." + unverified
         )

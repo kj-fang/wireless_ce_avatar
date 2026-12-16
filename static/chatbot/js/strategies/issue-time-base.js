@@ -19,6 +19,7 @@
     // ---- profile hooks (all no-ops / identity by default) ----------------
 
     IssueTimeStrategyBase.prototype._normalizeRowTime = function (t) { return t; };
+    IssueTimeStrategyBase.prototype._logUtcOffset = function () { return (window.__logTimeFormat || {}).offset || ''; };
     IssueTimeStrategyBase.prototype._placeInLog = function (t, hasDate) { return t; };
     IssueTimeStrategyBase.prototype._placedNote = function (times) { return ''; };
     IssueTimeStrategyBase.prototype._onExtraRowsChanged = function () {};

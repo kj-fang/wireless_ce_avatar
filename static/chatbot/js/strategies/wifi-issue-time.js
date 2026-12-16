@@ -6,15 +6,22 @@
         return _stripDateIfNoDateLog(t);
     };
 
+    // Nothing for a Linux log, or for a log opened from History since.
+    function _wifiLogBlocks() {
+        const known = window.__logTimeBlocks || {};
+        const path = (document.getElementById('log-path-input') || {}).value;
+        return (known.path === path && known.blocks) || [];
+    }
+
+    // A decoded Wi-Fi log names no offset: it is on the decode host's clock.
+    WifiIssueTimeStrategy.prototype._logUtcOffset = function () {
+        return _wifiLogBlocks().length ? '+08:00' : IssueTimeStrategyBase.prototype._logUtcOffset.call(this);
+    };
+
     // A typed time is kept when the log has lines there. Otherwise it is read as
     // the customer's clock, and converted when the log has lines at that time.
     WifiIssueTimeStrategy.prototype._placeInLog = function (t, hasDate) {
-        const known = window.__logTimeBlocks || {};
-        const path = (document.getElementById('log-path-input') || {}).value;
-        // Nothing for a Linux log, or for a log opened from History since.
-        if (known.path !== path) return t;
-        const blocks = (known.blocks || [])
-            .map((b) => b.map((s) => _rowToMs(_parseCanonicalToRow(s))));
+        const blocks = _wifiLogBlocks().map((b) => b.map((s) => _rowToMs(_parseCanonicalToRow(s))));
         if (!blocks.length) return t;
         const GRACE_MS = 10 * 60000;
         const covered = (ms) => blocks.some(([a, b]) => ms >= a - GRACE_MS && ms <= b + GRACE_MS);
@@ -22,7 +29,7 @@
         if (covered(typed)) return t;
         // A clock without a date got the log's date, a day off the customer's
         // when the capture crosses midnight.
-        for (const days of hasDate ? [0] : [0, -1, 1]) {
+        for (const days of t.inLogClock ? [] : hasDate ? [0] : [0, -1, 1]) {
             const ms = _customerToLogMs(typed + days * 86400000);
             if (ms !== null && covered(ms)) return { ...t, ..._msToRow(ms, t.ms), placed: 'converted' };
         }

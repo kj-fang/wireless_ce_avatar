@@ -630,8 +630,8 @@
             if (m[5] && H >= 1 && H <= 12) H = (H % 12) + (/p/i.test(m[5]) ? 12 : 0);
             // Skip the offset of an ISO time ("...T01:24:56-07:00"), or it would be
             // read as a second time.
-            const iso = /T$/.test(text.slice(0, m.index))
-                && text.slice(re.lastIndex).match(/^(?:Z|[+-]\d{2}:?\d{2}(?![:\d]))/);
+            const iso = text.slice(re.lastIndex).match(/T$/.test(text.slice(0, m.index))
+                ? /^(?:Z|[+-]\d{2}:?\d{2}(?![:\d]))/ : /^\+\d{2}:?\d{2}(?![:\d])/);
             if (iso) re.lastIndex += iso[0].length;
             // Its own date, or the date of the time it is listed after
             // ("11/13/2026 20:50:10 and 20:52:00").
@@ -645,10 +645,11 @@
             seen.add(key);
             let t = { ...(date || {}), hh: H, mm: M, ss: S, ms };
             // A log can start on one offset and end on another; it is read on the last.
-            const logOffset = window.__logTimeFormat && window.__logTimeFormat.offset;
+            const logOffset = this.strategy._logUtcOffset();
             if (iso && date && logOffset) {
                 const min = (o) => (o === 'Z' ? 0 : (o[0] === '-' ? -1 : 1) * (+o.slice(1, 3) * 60 + +o.slice(-2)));
                 t = _msToRow(_rowToMs(t) + (min(logOffset) - min(iso[0])) * 60000, ms);
+                t.inLogClock = true;
             }
             out.push({ ...t, raw: m[0], index: m.index });
         }

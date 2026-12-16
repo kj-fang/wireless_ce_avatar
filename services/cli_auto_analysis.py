@@ -1,10 +1,9 @@
 """Headless, single-shot analysis driver for the `-s 001`/`002` (WiFi/BT) CLI flow.
 
-See data/ADR-0002-cli-chatbot-headless-analysis-flow.md for the design this
-implements: pick the right capture -> decode it if needed -> build the final
-chatbot URL, in one pass, with no user clicks in between (unlike the manual
-upload/SendTo flow, which stops on the download_result page for the user to
-choose a file and click "Analyze").
+Picks the right capture, decodes it if needed, and builds the final chatbot URL
+in one pass, with no user clicks in between (unlike the manual upload/SendTo
+flow, which stops on the download_result page for the user to choose a file
+and click "Analyze").
 
 Deliberately independent of services/handsfree/: this reuses the same
 neutral building blocks Handsfree's own automated runner reuses

@@ -1675,10 +1675,9 @@ def _run_sendto_in_background(socketio, client_sid, source_path: str):
 
         cli_service = session.get('cli_service')
         if cli_service:
-            # CLI-driven -s 001/002 flow (see services/cli_auto_analysis.py,
-            # data/ADR-0002-cli-chatbot-headless-analysis-flow.md): skip the
-            # file-type detection / download_result hand-off below entirely —
-            # pick, decode, and build the final chatbot URL directly.
+            # CLI-driven -s 001/002 flow (see services/cli_auto_analysis.py):
+            # skip the file-type detection / download_result hand-off below
+            # entirely — pick, decode, and build the final chatbot URL directly.
             from services.cli_auto_analysis import run_cli_analysis
             emit_progress(10, f"{'BT' if cli_service == 'bt' else 'Wi-Fi'} analysis requested via CLI…")
             time.sleep(0.5)

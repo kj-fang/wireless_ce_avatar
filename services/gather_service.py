@@ -2400,8 +2400,11 @@ def record_handsfree_post(
 # A kind that happens once per draft is written to one file (a repeat is the
 # same event); the others get a file per occurrence.
 HANDSFREE_EVENT_KINDS = ("processed", "viewed", "edit_saved", "rejected",
-                         "handoff", "log_folder", "removed")
-_HANDSFREE_ONCE_KINDS = ("processed", "rejected", "removed")
+                         "handoff", "log_folder", "removed",
+                         # a first response was POSTED after the reviewer had
+                         # corrected its issue category (from/to in the details)
+                         "category_changed")
+_HANDSFREE_ONCE_KINDS = ("processed", "rejected", "removed", "category_changed")
 
 # Where a reviewer saw a draft. A view has no "auto_post": nobody looked.
 HANDSFREE_VIEW_VIAS = ("beacon_page", "home_dashboard", "api")

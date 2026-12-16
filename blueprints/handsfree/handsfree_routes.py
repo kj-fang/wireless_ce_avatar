@@ -413,6 +413,14 @@ def get_draft(draft_id: str):
     return jsonify(rec)
 
 
+def _seen_category_changes(body: dict):
+    """`category_changes` of a save or an approval: how many category
+    corrections the draft had when the page loaded the text it sends. None
+    when the caller does not say."""
+    seen = body.get("category_changes")
+    return seen if isinstance(seen, int) and not isinstance(seen, bool) else None
+
+
 @handsfree_bp.route("/queue/<draft_id>", methods=["PUT", "POST"])
 def save_draft(draft_id: str):
     body = request.get_json(silent=True) or {}
@@ -422,14 +430,55 @@ def save_draft(draft_id: str):
     from services.handsfree.composer import compose_html, AI_MARKER
     if AI_MARKER not in plain:
         plain = AI_MARKER + "\n\n" + plain
-    rec = _store().update(draft_id, draft_plain=plain,
-                          draft_html=compose_html(plain))
+    store, seen = _store(), _seen_category_changes(body)
+    if seen is None:
+        rec = store.update(draft_id, draft_plain=plain, draft_html=compose_html(plain))
+    else:
+        rec = store.get(draft_id)
+        if rec is not None:
+            stale = orchestrator.stale_category_error(rec, seen)
+            if stale:
+                return jsonify({"ok": False, "error": stale}), 409
+            try:
+                written, rec = store.update_if_unchanged(
+                    draft_id, rec, draft_plain=plain, draft_html=compose_html(plain))
+            except TimeoutError:
+                written = False
+            if rec is not None and not written:
+                return jsonify({"ok": False, "error": "the draft is being changed on another PC "
+                                                      "right now — try again in a moment"}), 409
     if rec is None:
         return jsonify({"ok": False, "error": "not found"}), 404
     orchestrator._track_event("edit_saved", draft_id=draft_id,
                               case_nbr=str(rec.get("case_nbr") or ""),
                               via=_approval_via(body) or "api", chars=len(plain))
     return jsonify({"ok": True, "draft": rec})
+
+
+@handsfree_bp.route("/categories")
+def issue_categories():
+    """The issue categories (debug-checklist domains) and their
+    sub-categories: what the draft panel offers when the reviewer corrects
+    the category of a first response. Read from the checklist shipped with
+    the app - no share access."""
+    from services.handsfree import recategorize
+    return jsonify({"categories": recategorize.categories()})
+
+
+@handsfree_bp.route("/queue/<draft_id>/category", methods=["POST"])
+def change_category(draft_id: str):
+    """The reviewer corrects the issue category of an open first-response
+    draft; its reply is written again for that category (on this PC, client
+    or server alike - nothing is analysed again). Body: domain, subcategory
+    ("" = decide from the case text), via."""
+    from services.handsfree import recategorize
+    body = request.get_json(silent=True) or {}
+    res = recategorize.change_category(
+        draft_id, str(body.get("domain") or ""), str(body.get("subcategory") or ""),
+        reviewer=_signed_in_name() or _windows_user(),
+        via=_approval_via(body) or "api")
+    status = int(res.pop("http_status", 200))
+    return jsonify(res), status
 
 
 def _track_listed(items: list) -> None:
@@ -508,6 +557,9 @@ def approve(draft_id: str):
     via = _approval_via(body)
     if via:
         extra["via"] = via
+    seen = _seen_category_changes(body)
+    if seen is not None:
+        extra["seen_category_changes"] = seen
     return jsonify(orchestrator.approve_and_post(
         draft_id, edited_plain=body.get("draft_plain"),
         visibility=body.get("visibility"), **extra))
@@ -783,7 +835,7 @@ def config():
     allowed = {"owner_name", "post_backend", "max_cases_per_run",
                "dry_run", "rest_field_map", "ui_locators", "trial_mode",
                "email_reply_all", "email_display_draft", "auto_post_first_response",
-               "latest_driver_manual"}
+               "latest_driver_manual", "reader_sees_images"}
     updates = {k: v for k, v in body.items() if k in allowed}
     shared = store.load_config()
     unverified = scheduler.registration_unverified(shared)

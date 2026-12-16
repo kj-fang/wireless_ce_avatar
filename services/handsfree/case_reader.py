@@ -12,12 +12,19 @@ comments). Produces:
 
 Output feeds the runner: chosen attachment → pick_zip; issue_times →
 pick_etl + agent prompts.
+
+Screenshots: a picture in a comment reaches this reader as a text row
+("[Images embedded in the comment of ...] 1) ..."), written by a separate
+vision call (comment_images). With the setting "reader_sees_images" the
+reader is also given the pictures themselves, each placed right under the
+row that describes it, so it reads them with the whole case in view.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import uuid
 from typing import Any, Optional
 
 # Caps so a comment-heavy case can't blow the prompt.
@@ -233,19 +240,101 @@ def _normalize_comments(comments: Any) -> list[dict]:
     return dated + undated
 
 
-def _format_comments(rows: list[dict]) -> str:
+def _marks_by_row(rows: list[dict], marks: Optional[dict]) -> dict:
+    """-> {index in `rows`: marker}. A marker belongs to the row with its text
+    AND its timestamp: two rows can carry the same text (two mails of one day
+    from one sender whose pictures got no description) and each keeps its own
+    pictures. A marker whose timestamp matches no row goes to the first row
+    with that text that is still without one, so none is lost."""
+    left = {text: list(queue) for text, queue in (marks or {}).items()}
+    found: dict = {}
+    for i, r in enumerate(rows):
+        queue = left.get(r["text"]) or []
+        for j, (ts, mark) in enumerate(queue):
+            if ts == r["ts"]:
+                found[i] = mark
+                del queue[j]
+                break
+    for i, r in enumerate(rows):
+        queue = left.get(r["text"])
+        if queue and i not in found:
+            found[i] = queue.pop(0)[1]
+    return found
+
+
+def _format_comments(rows: list[dict], marks: Optional[dict] = None) -> str:
+    """`marks`: {row text: [(row timestamp, marker)]} from _picture_marks -
+    the marker goes on a line of its own under its row (the place the row's
+    pictures are put, see _with_pictures). Markers are matched against every
+    row, and only then are the most recent N kept: a row that fell out takes
+    its marker with it, so its pictures cannot land under a newer row with
+    the same text."""
     if not rows:
         return "(no comments)"
-    rows = rows[-_MAX_COMMENTS:]      # keep the most recent N
+    by_row = _marks_by_row(rows, marks)
+    cut = max(0, len(rows) - _MAX_COMMENTS)
+    rows = rows[cut:]                 # keep the most recent N
     out = []
     for i, r in enumerate(rows, 1):
         text = r["text"]
+        mark = by_row.get(cut + i - 1, "")  # one row per marker
         if len(text) > _MAX_COMMENT_CHARS:
             text = text[:_MAX_COMMENT_CHARS] + " …[truncated]"
         who = f" [{r['author']}]" if r["author"] else ""
         ts = f" ({r['ts']})" if r["ts"] else ""
-        out.append(f"#{i}{ts}{who}: {text}")
+        out.append(f"#{i}{ts}{who}: {text}" + (f"\n{mark}" if mark else ""))
     return "\n".join(out)
+
+
+def _picture_marks(images: Any) -> tuple[dict, dict]:
+    """-> ({row text: [(row timestamp, marker)]}, {marker: [(media type,
+    bytes)]}) for the pictures kept by comment_images (`keep_images`): one
+    marker per kept row, also when two rows have the same text. The marker
+    carries a random token, so no comment text can pass for one."""
+    token = uuid.uuid4().hex
+    marks: dict = {}
+    by_mark: dict = {}
+    for k, item in enumerate(images or []):
+        if not isinstance(item, dict):
+            continue
+        pictures = [p for p in (item.get("images") or []) if p and len(p) == 2 and p[1]]
+        key = str(item.get("row_text") or "").strip()
+        if pictures and key:
+            mark = f"<<pictures:{token}:{k}>>"
+            marks.setdefault(key, []).append((str(item.get("date") or ""), mark))
+            by_mark[mark] = pictures
+    return marks, by_mark
+
+
+def _with_pictures(prompt: str, by_mark: dict, model: str, use: Optional[dict] = None):
+    """The reader's message content: the prompt as it is (a string) when no
+    marker is in it, else a list of blocks with every marker replaced by one
+    sentence and the pictures of that row. `use` gets {"sent", "rows"}."""
+    if not by_mark:
+        return prompt
+    parts = re.split("(" + "|".join(re.escape(m) for m in by_mark) + ")", prompt)
+    if len(parts) == 1:
+        return prompt
+    from .comment_images import image_blocks
+    content: list[dict] = []
+    text, sent, rows = "", 0, 0
+    for part in parts:
+        pictures = by_mark.get(part)
+        if pictures is None:
+            text += part
+            continue
+        n = len(pictures)
+        text += (f"(The {n} picture{'' if n == 1 else 's'} this row describes "
+                 f"follow{'s' if n == 1 else ''}. Read {'it' if n == 1 else 'them'} yourself: "
+                 "where the row's text and a picture differ, the picture is right.)")
+        content.append({"type": "text", "text": text})
+        content.extend(image_blocks(pictures, model))
+        text, sent, rows = "", sent + n, rows + 1
+    if text.strip():
+        content.append({"type": "text", "text": text})
+    if use is not None:
+        use.update({"sent": sent, "rows": rows})
+    return content
 
 
 _CUSTOMER_AUTHOR_PREFIXES = ("partner", "customer")
@@ -386,10 +475,16 @@ def read_case_history(llm, *, subject: str, description: str,
                       env_detail: Any = None,
                       trigger_update: str = "",
                       request_classification: Optional[dict] = None,
-                      failure: Optional[dict] = None) -> Optional[dict]:
+                      failure: Optional[dict] = None,
+                      images: Optional[list] = None,
+                      image_use: Optional[dict] = None) -> Optional[dict]:
     """One LLM call. Returns the parsed reader dict, or None on any failure;
     the reason then goes into `failure["error"]` when the caller passes a
-    dict, so the run can say why it stopped."""
+    dict, so the run can say why it stopped.
+
+    `images`: the pictures comment_images kept (`keep_images`); each goes
+    into the call under the comment row that describes it. `image_use`, when
+    a dict, is told how many went in: {"sent": pictures, "rows": rows}."""
     from services.ace.roles import _extract_json
 
     from .checklist import load_checklist, resolve_domain
@@ -410,18 +505,22 @@ def read_case_history(llm, *, subject: str, description: str,
     classification = (dict(request_classification)
                       if request_classification is not None
                       else classify_customer_request(llm, classification_source))
+    marks, by_mark = _picture_marks(images)
     prompt = READER_PROMPT.format(
         subject=(subject or "").strip()[:500],
         env_block=_format_env_detail(env_detail),
         description=normalized_description,
-        comments_block=_format_comments(_normalize_comments(comments)),
+        comments_block=_format_comments(_normalize_comments(comments), marks),
         attachments_block=_format_attachments(attachment_list),
         domains_block=domains_block,
         subcats_block=subcats_block,
     )
+    if image_use is not None:
+        image_use.update({"sent": 0, "rows": 0})
     try:
         raw = llm.chat(
-            messages=[{"role": "user", "content": prompt}],
+            messages=[{"role": "user", "content": _with_pictures(
+                prompt, by_mark, getattr(llm, "model", ""), image_use)}],
             system_content=("You are a meticulous Wi-Fi support engineer. "
                             "Output strict JSON only."),
         )

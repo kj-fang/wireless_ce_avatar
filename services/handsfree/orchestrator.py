@@ -204,8 +204,12 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
                                     "fr_draft_id": ""})
     started = time.time()
     runner = HandsfreeRunner(progress_cb=_progress, snapshot_cb=_snapshot)
+    # Setting "reader_sees_images": passed only when on, so with it off the
+    # call is the one every runner (and stand-in for it) has always taken.
+    reader_images = ({"reader_sees_images": True}
+                     if store.load_config().get("reader_sees_images") else {})
     analysis = runner.analyze_case(
-        case_nbr, case_ctx=case_ctx, trigger_update=trigger_update)
+        case_nbr, case_ctx=case_ctx, trigger_update=trigger_update, **reader_images)
     _update_case_details(case_nbr, {"source": source})
     if not owner_name and source == "ips":
         # A single-case run knows no owner from a scan: ask IPS, so the draft
@@ -1291,15 +1295,46 @@ def _track_post(store: HandsfreeStore, draft_id: str, *, ok: bool,
             echo_stripped=echo_stripped,
             edit_baseline_plain=edit_baseline,
         )
+        if ok:
+            _track_category_correction(draft_id, rec)
     except Exception as e:
         print(f"[handsfree] post of {draft_id} not recorded for usage tracking: "
               f"{type(e).__name__}: {e}")
 
 
+def _track_category_correction(draft_id: str, rec: dict) -> None:
+    """Usage record of a reviewer's category correction (recategorize.py),
+    written when the corrected reply is POSTED - a category the reviewer only
+    tried, or a draft that was never posted, leaves no record. One record
+    per draft: from the category the analysis picked to the one the posted
+    reply was written for, however many changes lay in between. Nothing when
+    the reviewer ended on the category the analysis had picked."""
+    changes = [c for c in (rec.get("category_changes") or []) if isinstance(c, dict)]
+    if not changes:
+        return
+    first, last = changes[0].get("from") or {}, changes[-1].get("to") or {}
+    if (first.get("domain"), first.get("subcategory") or "") == \
+            (last.get("domain"), last.get("subcategory") or ""):
+        return
+    analysis = rec.get("analysis") or {}
+    _track_event(
+        "category_changed", draft_id=draft_id, case_nbr=str(rec.get("case_nbr") or ""),
+        via=getattr(_approval, "via", "") or "api",
+        mode=str(rec.get("mode") or ""),
+        reviewer_name=str(changes[-1].get("by") or ""),
+        from_domain=str(first.get("domain") or ""),
+        from_subcategory=str(first.get("subcategory") or ""),
+        to_domain=str(last.get("domain") or ""),
+        to_subcategory=str(last.get("subcategory") or ""),
+        changes=len(changes),
+        ai_fill=str((analysis.get("checklist_decision") or {}).get("ai_fill") or ""))
+
+
 def approve_and_post(draft_id: str, edited_plain: Optional[str] = None,
                      visibility: Optional[str] = None,
                      attempt_id: Optional[str] = None,
-                     via: Optional[str] = None) -> dict:
+                     via: Optional[str] = None,
+                     seen_category_changes: Optional[int] = None) -> dict:
     """Human clicked Approve. Post the (possibly edited) draft to IPS.
     Returns the updated draft record + result.
 
@@ -1326,7 +1361,10 @@ def approve_and_post(draft_id: str, edited_plain: Optional[str] = None,
 
     via says where the approval came from, for usage tracking only (one of
     POST_VIAS: the Beacon page, the Avatar home dashboard, the server's
-    automatic first response; anything else counts as "api")."""
+    automatic first response; anything else counts as "api").
+
+    seen_category_changes: how many category corrections the draft had when
+    the page loaded the text it sends (see stale_category_error)."""
     attempt = _clean_attempt_id(attempt_id)
     with _post_lock:
         via_clean = str(via or "").strip().lower()
@@ -1338,7 +1376,8 @@ def approve_and_post(draft_id: str, edited_plain: Optional[str] = None,
             _mark_attempt(draft_id, attempt, "running")
         result: Optional[dict] = None
         try:
-            result = _approve_under_post_lock(draft_id, edited_plain, visibility)
+            result = _approve_under_post_lock(draft_id, edited_plain, visibility,
+                                              seen_category_changes)
             return result
         finally:
             if attempt:
@@ -1347,6 +1386,22 @@ def approve_and_post(draft_id: str, edited_plain: Optional[str] = None,
             _approval.echo_stripped = False
             _approval.visibility = ""
             _approval.reviewer = None
+
+
+def stale_category_error(rec: dict, seen: Optional[int]) -> str:
+    """Why a page's text may not replace the draft's: its reply was rewritten
+    for another category after the page loaded it (on another PC, or the page
+    never got the answer). "" when the text is current, or when the caller
+    did not say what it had seen. Storing the old text would leave it under
+    the new category."""
+    changes = rec.get("category_changes") or []
+    if seen is None or len(changes) == seen:
+        return ""
+    last = changes[-1] if changes else {}
+    to = (last.get("to") or {}).get("domain") or "another category"
+    by = f" by {last['by']}" if last.get("by") else ""
+    return (f"this reply was rewritten for {to}{by} after the page loaded it — "
+            "open the draft again to see the current text")
 
 
 def _clean_attempt_id(attempt_id) -> str:
@@ -1375,7 +1430,8 @@ def _mark_attempt(draft_id: str, attempt: str, state: str, result: Optional[dict
 
 
 def _approve_under_post_lock(draft_id: str, edited_plain: Optional[str],
-                             visibility: Optional[str]) -> dict:
+                             visibility: Optional[str],
+                             seen_category_changes: Optional[int] = None) -> dict:
     """approve_and_post once _post_lock is held."""
     store = _store()
     rec = store.get(draft_id)
@@ -1388,25 +1444,29 @@ def _approve_under_post_lock(draft_id: str, edited_plain: Optional[str],
                          f"'{VISIBILITY_INTERNAL}' (Private to Intel) or "
                          f"'{VISIBILITY_EXTERNAL}' (visible to the customer)"}
     case_nbr = rec["case_nbr"]
-    # A mail-triggered draft becomes an Outlook reply draft on this PC:
-    # no IPS sign-in and no cross-machine case claim are involved.
-    if rec.get("email"):
-        return _approve_and_post_locked(draft_id, edited_plain, None, visibility)
-    # The comment goes out under the IPS session of this PC, so it must
-    # be the reviewer's own sign-in — resolved now, not from page state.
-    try:
-        reviewer = _signed_in_identity()
-    except Exception as e:
-        return {"ok": False,
-                "error": "not signed in to IPS on this PC, so the comment could "
-                         f"not be posted in your name ({type(e).__name__}: {e}) — "
-                         "use 'Sign in to IPS' on the page and approve again"}
+    # A mail-triggered draft becomes an Outlook reply draft on this PC: no IPS
+    # sign-in is involved. The comment of any other draft goes out under the
+    # IPS session of this PC, so it must be the reviewer's own sign-in —
+    # resolved now, not from page state.
+    reviewer: Optional[dict] = None
+    if not rec.get("email"):
+        try:
+            reviewer = _signed_in_identity()
+        except Exception as e:
+            return {"ok": False,
+                    "error": "not signed in to IPS on this PC, so the comment could "
+                             f"not be posted in your name ({type(e).__name__}: {e}) — "
+                             "use 'Sign in to IPS' on the page and approve again"}
+    # Both kinds take the case claim: it also keeps a category rewrite on
+    # another PC (recategorize) from replacing the draft's text while the old
+    # text is being posted or saved in Outlook.
     holder = store.claim_case(case_nbr, _reviewer_id(reviewer))
     if holder:
         return {"ok": False, "error": f"{holder} is posting to case {case_nbr} "
                                       "right now — refresh and try again in a moment"}
     try:
-        return _approve_and_post_locked(draft_id, edited_plain, reviewer, visibility)
+        return _approve_and_post_locked(draft_id, edited_plain, reviewer, visibility,
+                                        seen_category_changes)
     finally:
         store.release_case(case_nbr)
 
@@ -1433,7 +1493,8 @@ def _reviewer_id(identity: Optional[dict] = None) -> str:
 
 def _approve_and_post_locked(draft_id: str, edited_plain: Optional[str],
                              reviewer: Optional[dict] = None,
-                             visibility: str = DEFAULT_VISIBILITY) -> dict:
+                             visibility: str = DEFAULT_VISIBILITY,
+                             seen_category_changes: Optional[int] = None) -> dict:
     store = _store()
     _approval.visibility = visibility       # for the usage record of a failed post
     _approval.reviewer = reviewer           # a failed post has no posted_by to read it from
@@ -1453,6 +1514,10 @@ def _approve_and_post_locked(draft_id: str, edited_plain: Optional[str],
         return {"ok": False, "error": "draft already posted", "draft": rec}
     if rec.get("status") == "skipped":
         return {"ok": False, "error": "skipped case — there is no draft to post"}
+    # Under the case claim no rewrite can start between this check and the post.
+    stale = stale_category_error(rec, seen_category_changes)
+    if stale:
+        return {"ok": False, "error": stale, "draft": rec}
     if cfg.get("dry_run"):
         if cfg.get("local_settings_error"):
             return {"ok": False, "error": f"dry_run: {cfg['local_settings_error']}"}

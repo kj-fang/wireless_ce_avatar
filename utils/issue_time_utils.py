@@ -37,6 +37,15 @@ _FULL_FORMATS = (
     "%Y-%m-%d-%H-%M-%S",
     "%Y-%m-%d-%H-%M",
     "%d-%m-%Y_%H-%M-%S",
+    # A date with a 12-hour clock, as Windows tools and screenshots of them
+    # show it ("12/2/2026 4:53:17 PM"). These only match when AM/PM is written,
+    # so no 24-hour spelling above changes meaning; an hour above 12 with
+    # AM/PM ("16:53 PM") stays unparsed.
+    "%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p",
+    "%m/%d/%Y %I:%M:%S%p", "%m/%d/%Y %I:%M%p",
+    "%m/%d/%Y, %I:%M:%S %p", "%m/%d/%Y, %I:%M %p",
+    "%Y-%m-%d %I:%M:%S %p", "%Y-%m-%d %I:%M %p",
+    "%Y/%m/%d %I:%M:%S %p", "%Y/%m/%d %I:%M %p",
 )
 # 24-hour first so "04:45" / "04:45:00" keep their existing meaning; the 12-hour
 # `%p` variants only match when an explicit AM/PM is present (e.g. "04:45 PM").

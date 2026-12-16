@@ -10,7 +10,7 @@ import webbrowser
 # -i/-s take their own value as the next token; order and position don't matter.
 _TWO_TOKEN_FLAGS = {"-i": "interface", "--interface": "interface",
                     "-s": "service", "--service": "service"}
-# -s/--service values, compared case-insensitively (see data/CLI_arguments_changes.md).
+# -s/--service values, compared case-insensitively.
 _WIFI_SERVICE_ALIASES = {"001", "wifi"}
 _BT_SERVICE_ALIASES = {"002", "bt"}
 _SLEEPSTUDY_SERVICE_ALIASES = {"003", "sleepstudy"}
@@ -26,6 +26,12 @@ def _normalize_service(value):
     if value in _SLEEPSTUDY_SERVICE_ALIASES:
         return "sleepstudy"
     return None
+
+
+def _normalize_interface(value):
+    """Map a raw -i/--interface value to 'web' or 'headless'; anything else
+    (including no value) is 'web', the existing default behavior."""
+    return "headless" if (value or "").strip().lower() == "headless" else "web"
 
 
 def _parse_leading_flags(argv):
@@ -51,8 +57,7 @@ def _parse_leading_flags(argv):
 # Command-line tools for other teams start before anything below prints to
 # stdout or starts the web app: their stdout is a result (one JSON line) or,
 # for `sleepstudy-bridge mcp`, the MCP protocol channel. Recognized either as
-# the bare subcommand, or with the unified -i/-s prefix in any order/position
-# (see data/CLI_arguments_changes.md, data/ADR-0001-sleepstudy-cli-entrypoint-dispatch.md):
+# the bare subcommand, or with the unified -i/-s prefix in any order/position:
 #   IntelAvatar.exe sleepstudy-analyze ...               analyse (services/sleepstudy_cli.py)
 #   IntelAvatar.exe sleepstudy-collect ...               collect the Wi-Fi driver log only
 #   IntelAvatar.exe sleepstudy-mcs ...       MCS Analyzer run folder or plan (services/sleepstudy_bridge.py)
@@ -199,14 +204,21 @@ def _bring_chrome_to_front(server_pid):
         print(f'⚠️ [SendTo] _bring_chrome_to_front failed: {e}')
 
 
-def _reuse_existing_avatar(instance_url, server_pid, startup_path):
+def _reuse_existing_avatar(instance_url, server_pid, startup_path, headless=False):
     """Reactivate Avatar without discarding its current page on a plain launch.
 
     A launch with no file arguments means "show the running app". Navigating
     that browser to `/` unexpectedly tears a user out of a chatbot. Send To
     launches carry a concrete path and should still navigate to its analysis.
+
+    headless: the target instance's own interface choice (persisted in
+    running_avatar.json by its own register_instance() call) -- a headless
+    instance has no real window to bring forward, and trying to anyway was
+    what surfaced an otherwise-never-shown Chrome helper window as a dead
+    taskbar icon when a second invocation reused it.
     """
-    _bring_chrome_to_front(server_pid)
+    if not headless:
+        _bring_chrome_to_front(server_pid)
     if not startup_path or startup_path == '/':
         print('ℹ️ No startup file was supplied; preserving Avatar browser page.')
         return
@@ -365,7 +377,9 @@ if __name__ == "__main__":
     # Parse command-line arguments
     parser = argparse.ArgumentParser()
     parser.add_argument('-i', '--interface', default='Web',
-                        help="Launch interface (default: 'Web', opens the Chrome driver browser).")
+                        help="Launch interface (case-insensitive): 'Web' (default, opens a visible "
+                             "Chrome driver browser), or 'Headless' (same browser/JS pipeline, "
+                             "window hidden).")
     parser.add_argument('-s', '--service', default='001',
                         help="Service to run (case-insensitive): '001'/'WiFi' (default), '002'/'BT', "
                              "or '003'/'Sleepstudy'. '003'/'Sleepstudy' is normally handled by the "
@@ -405,8 +419,12 @@ if __name__ == "__main__":
         handsfree_role = 'client'
     # The server machine lives on the Beacon page: open it unless told otherwise.
     home_path = '/handsfree/' if (args.handsfree or handsfree_role == 'server') else '/'
+    # -i/--interface: 'headless' hides the Chrome window only -- the same
+    # Selenium-controlled browser and JS still run (see open_browser() in
+    # driver_manage_service.py); anything else keeps the existing visible 'web' behavior.
+    _cli_interface = _normalize_interface(args.interface)
     # -f/--file (the -s 001/Chatbot CLI form) takes priority over input_paths
-    # (the bare path Windows SendTo always appends; see ADR-0001 follow-up discussion).
+    # (the bare path Windows SendTo always appends).
     candidate_paths = ([args.file] if args.file else []) + args.input_paths
     # Only -f runs (not plain SendTo) ever carry -s/-q/-t/-d through to open_local_analysis.
     _cli_service = _normalize_service(args.service) if args.file else None
@@ -455,7 +473,20 @@ if __name__ == "__main__":
                         pass
                 sys.exit(1)
         print(f"✅ Avatar is already running at {existing.get('url')} — reusing its browser.")
-        _reuse_existing_avatar(existing['url'], existing['pid'], startup_path)
+        # Packaged builds generate a new random sendto_token every process start
+        # (configs/global_configs.py), so a fresh CLI invocation's own token never
+        # matches an already-running instance's. Use THAT instance's own token
+        # (persisted by its own register_instance() call) instead of this fresh
+        # process's freshly-generated one, so /open_local_analysis's unchanged
+        # token check passes. An explicit --sendto-token (the real SendTo
+        # shortcut flow) still wins when given.
+        reuse_token = args.sendto_token or existing.get('sendto_token')
+        reuse_startup_path = _build_startup_path(candidate_paths, sendto_token=reuse_token,
+                                                 default=home_path,
+                                                 cli_service=_cli_service, cli_question=args.question,
+                                                 cli_issue_time=args.issue_time, cli_dest=_cli_dest)
+        _reuse_existing_avatar(existing['url'], existing['pid'], reuse_startup_path,
+                              headless=bool(existing.get('headless')))
         sys.exit(0)
     # Acquire a startup lock so only one process proceeds past this point.
     # Any other instance that starts while we are in the window between
@@ -464,7 +495,13 @@ if __name__ == "__main__":
         print("\u2139\ufe0f Another IntelAvatar instance is starting up \u2014 exiting this instance.")
         existing = check_already_running()
         if existing:
-            _reuse_existing_avatar(existing['url'], existing['pid'], startup_path)
+            reuse_token = args.sendto_token or existing.get('sendto_token')
+            reuse_startup_path = _build_startup_path(candidate_paths, sendto_token=reuse_token,
+                                                     default=home_path,
+                                                     cli_service=_cli_service, cli_question=args.question,
+                                                     cli_issue_time=args.issue_time, cli_dest=_cli_dest)
+            _reuse_existing_avatar(existing['url'], existing['pid'], reuse_startup_path,
+                                  headless=bool(existing.get('headless')))
         sys.exit(0)    
     if handsfree_role == 'server':
         # Task Scheduler starts the server at boot, possibly before Wi-Fi/VPN:
@@ -517,7 +554,17 @@ if __name__ == "__main__":
         if listener_pid and is_intelavatar_process(listener_pid):
             print(f"✅ IntelAvatar is already running on port {preferred_port} (PID={listener_pid}).")
             existing_url = f'http://127.0.0.1:{preferred_port}'
-            _reuse_existing_avatar(existing_url, listener_pid, startup_path)
+            # Same running-instance lookup as the two earlier reuse branches,
+            # for the same reason: this process's own token/interface choice
+            # must not be used to reuse a DIFFERENT, already-running instance.
+            existing_here = check_already_running() or {}
+            reuse_token = args.sendto_token or existing_here.get('sendto_token')
+            reuse_startup_path = _build_startup_path(candidate_paths, sendto_token=reuse_token,
+                                                     default=home_path,
+                                                     cli_service=_cli_service, cli_question=args.question,
+                                                     cli_issue_time=args.issue_time, cli_dest=_cli_dest)
+            _reuse_existing_avatar(existing_url, listener_pid, reuse_startup_path,
+                                  headless=bool(existing_here.get('headless')))
             sys.exit(0)
         else:
             # Either another process owns the port, or we couldn't determine the owner.
@@ -536,7 +583,8 @@ if __name__ == "__main__":
             persist_default_port(port)
     
     # Register this instance so single-instance enforcement works regardless of tray usage
-    register_instance(port)
+    register_instance(port, sendto_token=app_config.sendto_token,
+                      headless=(_cli_interface == 'headless'))
     release_app_start_lock()  # Lock no longer needed — json is written
 
     print(f"🚀 IntelAvatar v{__version__} starting...")
@@ -557,5 +605,6 @@ if __name__ == "__main__":
                                        cli_issue_time=args.issue_time, cli_dest=_cli_dest)
     # =========================================================================
     
-    app_config.driver_manager.run_driver(socketio, app, port=port, startup_path=startup_path)
+    app_config.driver_manager.run_driver(socketio, app, port=port, startup_path=startup_path,
+                                         headless=(_cli_interface == 'headless'))
     

@@ -524,6 +524,18 @@ def compose_plain(analysis: CaseAnalysis) -> str:
         parts.append(ECHO_SECTION_END)
         return "\n".join(parts).strip() + "\n"
 
+    if analysis.mode == "feature_check":
+        # The marked section is what approve strips from a customer-visible
+        # post: the log lines and the cases behind a rule stay inside Intel.
+        from .feature_check import customer_lines, internal_lines
+        parts += customer_lines(analysis)
+        parts += ["", ECHO_SECTION_START,
+                  "Software feature check, details for the reviewer only. Names other "
+                  "customers' cases: do NOT copy this section into a reply the customer can see.",
+                  "", _inside_echo_section("\n".join(internal_lines(analysis))).strip(),
+                  ECHO_SECTION_END]
+        return "\n".join(parts).strip() + "\n"
+
     if analysis.mode in ("request_logs", "request_info", "first_response"):
         # Customer-facing first-response family: tagged so the approve-time
         # duplicate scan distinguishes them from analysis comments.

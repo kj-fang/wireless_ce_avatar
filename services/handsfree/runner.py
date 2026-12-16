@@ -36,6 +36,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Callable, Optional
 
 from . import bsod as _bsod
+from . import feature_check as _feature_check
 from .driver_release import (branch_of, compare_branch, effective_latest_driver,
                              format_version, parse_driver_version, parse_version,
                              read_capture_driver_version)
@@ -460,7 +461,7 @@ class CaseAnalysis:
     ok: bool = False
     mode: str = ""                   # full | triage_only | unsupported | error |
                                      # request_logs | request_info | first_response |
-                                     # waiting_customer | question
+                                     # waiting_customer | question | feature_check
     subject: str = ""
     description: str = ""
     clean_description: str = ""
@@ -541,6 +542,9 @@ class CaseAnalysis:
     # to request from the customer next / next debug steps); answered in the
     # background while the log pipeline runs. {status, question, answer, error, ...}
     echo_advice: dict = field(default_factory=dict)
+    # Software feature check (feature_check.py): {status, reason, capture,
+    # captures, skipped_archives, tool_version, result}; {} = another kind of case.
+    feature_check: dict = field(default_factory=dict)
     error: str = ""
 
     @property
@@ -1003,6 +1007,16 @@ class HandsfreeRunner:
             analysis.error = "case fetch failed — no subject/description"
             return analysis
         analysis.upload_names = _upload_names(case_ctx.attachment_list)
+        # A case titled "software feature check / review" asks for a settings
+        # check: no subcategory, issue time or AI reader is involved.
+        if analysis.source == "ips" and _feature_check.is_feature_check(analysis.subject):
+            check_dir = _feature_check.tool_dir()
+            if check_dir is not None:
+                _feature_check.run(self, analysis, case_ctx, check_dir,
+                                   trigger_update=trigger_update)
+                return analysis
+            self.progress("fetch_case", "the title asks for a software feature check, but the "
+                                        "check tool is not on this PC - normal analysis")
         bsod_hint = _bsod.quick_hint(analysis.subject, analysis.subcategory,
                                      analysis.description)
         # BSOD cases go to the BSOD branch whatever their subcategory says.

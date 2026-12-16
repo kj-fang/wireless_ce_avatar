@@ -2080,6 +2080,21 @@
                   title: 'A request / first-response draft. It is still posted Private to Intel unless '
                        + 'you pick "External to customer" under the text before approving.'});
     }
+    if (analysis.mode === 'feature_check') {
+      const status = (analysis.feature_check || {}).status;
+      const [text, cls] = {
+        checked: ['settings read — result for the customer', 'good'],
+        partial: ['only TAS could be checked — result for the customer', 'warn'],
+        no_archive: ['no log attached — asks the customer for one', 'warn'],
+        unreadable: ['log could not be opened — asks the customer for a new one', 'warn'],
+        no_wifi_log: ['no Wi-Fi log in the archive — asks the customer for one', 'warn'],
+        no_driver_load: ['log has no driver start — asks the customer for a new one', 'warn'],
+        no_new_log: ['new comment, no new log — note for you only', 'warn'],
+      }[status] || ['check failed — note for you only', 'bad'];
+      chips.push({label: 'feature check', text, cls,
+                  title: 'Posted Private to Intel unless you pick "External to customer". The section for '
+                       + 'the reviewer is removed from a post the customer can see.'});
+    }
     if (analysis.next_action) {
       chips.push({label: 'next action',
                   text: (ACTION_OWNER_TEXT[analysis.action_owner] || 'owner unclear') + ' — ' + analysis.next_action,
@@ -2547,6 +2562,12 @@
     ['bsod_dumps', 'Find the crash dumps'], ['bsod_download', 'Copy dumps to the BSOD share'],
     ['bsod_submit', 'Submit to PotatoFarm'], ['bsod_result', 'PotatoFarm verdict'],
   ];
+  const LIVE_CHECK = [
+    ['fetch_case', 'Fetch the IPS case'], ['load_check_tool', 'Load the check tool'],
+    ['download', 'Download the archive'], ['decompose', 'Extract the archive'],
+    ['pick_etl', 'Find the capture with a driver load'], ['decode_etl', 'Decode the ETL log'],
+    ['feature_check', 'Check the BIOS settings'],
+  ];
   const LIVE_MODE_TEXT = {
     full: ['AI analysis report drafted', 'good'],
     triage_only: ['Triage only — no usable log', 'warn'],
@@ -2556,6 +2577,7 @@
     waiting_customer: ['Waiting on the customer', ''],
     bsod_submitted: ['BSOD dump sent to PotatoFarm', 'good'],
     bsod_pending: ['BSOD — already submitted to PotatoFarm', ''],
+    feature_check: ['Software feature check — draft created for review', 'good'],
     unsupported: ['Skipped — unsupported subcategory', ''],
     error: ['Error', 'bad'],
   };
@@ -2656,7 +2678,7 @@
   }
 
   function liveSteps(d, ev, finished) {
-    const path = LIVE_COMMON.concat(d.bsod_case ? LIVE_BSOD : (d.wifi_or_bt === 'bt' ? LIVE_BT : LIVE_WIFI));
+    const path = d.mode === 'feature_check' ? LIVE_CHECK : LIVE_COMMON.concat(d.bsod_case ? LIVE_BSOD : (d.wifi_or_bt === 'bt' ? LIVE_BT : LIVE_WIFI));
     const exact = {};
     (d.stages || []).forEach(x => { exact[x.name] = x; });
     const steps = path.map(([key, label0]) => {

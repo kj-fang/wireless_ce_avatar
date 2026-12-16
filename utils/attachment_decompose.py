@@ -123,8 +123,9 @@ def _fix_autolog_name(path):
     return path.replace("AutoLoggParser", "AutoLogParser")
 
 
-def _is_unpacked(file_path, extract_to):
-    """True when every file in the archive is already under extract_to.
+def _unpacked_state(file_path, extract_to):
+    """(True when every file in the archive is already under extract_to,
+    [paths of its files that the BT parser has split]).
 
     Nested archives share one folder with the archive they came in, so a
     non-empty folder does not show that this one was unpacked. The BT parser
@@ -145,14 +146,15 @@ def _is_unpacked(file_path, extract_to):
                 names = archive.getnames()
     except Exception as e:
         print(f"Cannot list {file_path}, unpacking it again: {e}")
-        return False
+        return False, []
     # extract_archive does not create empty folders, so folder entries are left out.
     paths = [_member_path(extract_to, n) for n in names if not n.endswith('/')]
-    return all(
-        any(os.path.exists(c) or os.path.exists(c + '.split')
-            for c in (p, _fix_autolog_name(p)))
-        for p in paths if p
-    )
+    names = [(p, _fix_autolog_name(p)) for p in paths if p]
+    done = all(any(os.path.exists(c) or os.path.exists(c + '.split') for c in pair)
+               for pair in names)
+    split = [c for pair in names for c in set(pair)
+             if os.path.exists(c + '.split') and not os.path.exists(c)]
+    return done, split
 
 
 def extract_archive(archive, extract_to, progress_cb=None, cancel_event=None):
@@ -284,9 +286,22 @@ def unzip_file(file_path, extract_to, already_downloaded, progress_cb=None, canc
     cancel_event: optional threading.Event forwarded to extract_archive for
                   per-file cancellation of .zip/.rar-fallback extraction.
     """
-    if already_downloaded and _is_unpacked(file_path, extract_to):
-        return extract_to
-    
+    split = []
+    if already_downloaded:
+        done, split = _unpacked_state(file_path, extract_to)
+        if done:
+            return extract_to
+    try:
+        return _unpack(file_path, extract_to, progress_cb, cancel_event)
+    finally:
+        # Unpacking the missing files also brought these back; the BT parser
+        # would split them again.
+        for path in split:
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def _unpack(file_path, extract_to, progress_cb, cancel_event):
     lower_path = file_path.lower()
     unrar_tool = os.path.abspath(
         os.path.join(os.path.dirname(__file__), '..', 'services', 'UnRAR', 'UnRAR.exe')

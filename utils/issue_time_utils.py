@@ -143,12 +143,8 @@ def _log_blocks(log_path: str, _mtime_ns: int, _size: int) -> tuple:
     if not fmt.has_absolute_time:
         return ()
     seconds = set()
-    prev = ""
     with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            if line[:19] == prev:      # same second as the line before
-                continue
-            prev = line[:19]
             dt = fmt.parse(line)
             if dt:
                 seconds.add(dt.replace(microsecond=0))

@@ -180,7 +180,8 @@ def date_clock_times(times: list, source_text: str) -> list:
         dt, clock_only = parse_issue_time_string(t)
         if dt is not None and clock_only:
             dt = datetime.combine(stamp.date(), dt.time())
-            if dt > stamp + timedelta(minutes=10):     # captured after midnight
+            # 23:50 with a capture at 00:10 is the evening before.
+            if stamp < dt and stamp - (dt - timedelta(days=1)) <= timedelta(hours=12):
                 dt -= timedelta(days=1)
             t = format_issue_time(dt)
         out.append(t)

@@ -1971,6 +1971,10 @@ class HandsfreeRunner:
             # with a silent gap that seems to include it.
             shift = self._log_to_customer_shift(analysis.log_path, first, last, customer_tz)
             first, last = near or (first, last)
+            if shift and shift[2] == ANCHOR_TZ:      # DST can differ between stretches
+                shift = self._log_to_customer_shift(analysis.log_path, first, last, customer_tz)
+            elif shift:
+                shift = (first - shift[3], last - shift[3]) + shift[2:]
             analysis.time_mismatch = {
                 "issue_times": checked,
                 "log_first": format_issue_time(first, with_ms=False),
@@ -1983,10 +1987,10 @@ class HandsfreeRunner:
             # The log's range in the customer's clock, so the public request
             # never shows the customer Taiwan times.
             if shift:
-                _cust_first, _cust_last, anchor, offset = shift
+                cust_first, cust_last, anchor, offset = shift
                 analysis.time_mismatch.update({
-                    "log_first_customer": format_issue_time(first - offset, with_ms=False),
-                    "log_last_customer": format_issue_time(last - offset, with_ms=False),
+                    "log_first_customer": format_issue_time(cust_first, with_ms=False),
+                    "log_last_customer": format_issue_time(cust_last, with_ms=False),
                     "anchor": anchor,
                     "offset": _fmt_offset(offset),
                 })

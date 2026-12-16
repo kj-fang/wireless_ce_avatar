@@ -377,6 +377,56 @@ class ConversationMixin:
                 lines.append(f"  [{idx}] {role}")
         return "\n".join(lines) if lines else "  (empty)"
 
+    def _scan_raw_log(self, _emit) -> None:
+        """Raw log preprocessing (scope-narrowing), and its result for the model."""
+        try:
+            log_mb = os.path.getsize(self.current_log_path) / (1024 * 1024)
+            size_hint = f" ({log_mb:,.0f} MB)"
+        except (OSError, TypeError, ValueError):
+            size_hint = ""
+        _emit({"role": "agent", "content": f"📂 Reading raw log{size_hint}…"})
+        load_err = self._ensure_raw_log_cache()
+        if load_err:
+            _emit({"role": "error", "content": f"❌ Raw log load failed: {load_err}"})
+        else:
+            _emit({"role": "agent", "content":
+                   f"🔎 Loaded {len(self._raw_log_cache):,} lines; scanning for driver markers and issue-time window…"})
+            self._preprocess_raw_log_context(progress_callback=_emit)
+            pre_msg_parts = [
+                f"- **Segment1 — Driver init block:** {len(self._driver_init_lines)} lines "
+                f"(driver load occurrences: {self._driver_init_count})",
+                f"- **Segment2 — Event window:** {len(self._issue_time_window_lines)} lines",
+            ]
+            if self._scoped_log_lines:
+                filter_scope = (
+                    f"{len(self._scoped_log_lines)} lines (scoped: Segment1 + issue-time window)"
+                    if self.issue_time
+                    else f"{len(self._raw_log_cache)} lines (full raw log — no issue time)"
+                )
+                pre_msg_parts.append(f"- **Skill filter input:** {filter_scope}")
+            _emit({
+                "role": "agent",
+                "content": "🔍 **Pre-Analysis Scan Complete**\n" + "\n".join(pre_msg_parts),
+            })
+
+            if self._scoped_log_lines:
+                seg2_scope = (
+                    f"±{self._effective_issue_window()} min of issue time {self.issue_time.strftime('%m/%d/%Y %H:%M:%S')}"
+                    if self.issue_time
+                    else "Segment1 end → EOF"
+                )
+                self.conversation_history.append({
+                    "role": "user",
+                    "content": (
+                        "[PRE-SCAN INFO]\n"
+                        f"Skill filtering scope has been narrowed to {len(self._scoped_log_lines)} lines "
+                        f"(full raw log: {len(self._raw_log_cache)} lines).\n"
+                        f"Segment1 (driver init): {len(self._driver_init_lines)} lines | "
+                        f"driver load occurrences: {self._driver_init_count}\n"
+                        f"Segment2 ({seg2_scope}): {len(self._issue_time_window_lines)} lines"
+                    ),
+                })
+
     def _chat_with_tools(self, user_message: str, max_steps: int = 6,
                          temperature: float = 0.1, step_callback=None) -> dict:
         """
@@ -414,8 +464,10 @@ class ConversationMixin:
 
         # A follow-up already has the opening analysis's evidence in history,
         # so it gets a smaller reasoning budget (policy, because BT is the one
-        # profile that never capped this).
-        if not _first_user_turn and self.capabilities.follow_up_max_steps:
+        # profile that never capped this). Another issue time has no evidence
+        # there yet, so it keeps the full budget.
+        new_window = not _first_user_turn and self._issue_window_changed()
+        if not _first_user_turn and not new_window and self.capabilities.follow_up_max_steps:
             max_steps = min(max_steps, self.capabilities.follow_up_max_steps)
 
         if _first_user_turn:
@@ -512,54 +564,7 @@ class ConversationMixin:
                     )
                 _emit({"role": "agent", "content": content})
 
-            # --- Raw log preprocessing (scope-narrowing) ---
-            try:
-                log_mb = os.path.getsize(self.current_log_path) / (1024 * 1024)
-                size_hint = f" ({log_mb:,.0f} MB)"
-            except (OSError, TypeError, ValueError):
-                size_hint = ""
-            _emit({"role": "agent", "content": f"📂 Reading raw log{size_hint}…"})
-            load_err = self._ensure_raw_log_cache()
-            if load_err:
-                _emit({"role": "error", "content": f"❌ Raw log load failed: {load_err}"})
-            else:
-                _emit({"role": "agent", "content":
-                       f"🔎 Loaded {len(self._raw_log_cache):,} lines; scanning for driver markers and issue-time window…"})
-                self._preprocess_raw_log_context(progress_callback=_emit)
-                pre_msg_parts = [
-                    f"- **Segment1 — Driver init block:** {len(self._driver_init_lines)} lines "
-                    f"(driver load occurrences: {self._driver_init_count})",
-                    f"- **Segment2 — Event window:** {len(self._issue_time_window_lines)} lines",
-                ]
-                if self._scoped_log_lines:
-                    filter_scope = (
-                        f"{len(self._scoped_log_lines)} lines (scoped: Segment1 + issue-time window)"
-                        if self.issue_time
-                        else f"{len(self._raw_log_cache)} lines (full raw log — no issue time)"
-                    )
-                    pre_msg_parts.append(f"- **Skill filter input:** {filter_scope}")
-                _emit({
-                    "role": "agent",
-                    "content": "🔍 **Pre-Analysis Scan Complete**\n" + "\n".join(pre_msg_parts),
-                })
-
-                if self._scoped_log_lines:
-                    seg2_scope = (
-                        f"±5 min of issue time {self.issue_time.strftime('%m/%d/%Y %H:%M:%S')}"
-                        if self.issue_time
-                        else "Segment1 end → EOF"
-                    )
-                    self.conversation_history.append({
-                        "role": "user",
-                        "content": (
-                            "[PRE-SCAN INFO]\n"
-                            f"Skill filtering scope has been narrowed to {len(self._scoped_log_lines)} lines "
-                            f"(full raw log: {len(self._raw_log_cache)} lines).\n"
-                            f"Segment1 (driver init): {len(self._driver_init_lines)} lines | "
-                            f"driver load occurrences: {self._driver_init_count}\n"
-                            f"Segment2 ({seg2_scope}): {len(self._issue_time_window_lines)} lines"
-                        ),
-                    })
+            self._scan_raw_log(_emit)
         else:
             # Follow-up turn — history already has prior analysis context.
             # Assembled-log caches are still warm so all tools work as normal.
@@ -585,6 +590,11 @@ class ConversationMixin:
                     ),
                 })
             self.conversation_history.append({"role": "user", "content": user_message})
+            if new_window:
+                # Several issue times arrive as one turn each: scan again, or
+                # the tools answer from the first time's lines.
+                self._drop_scope_caches()
+                self._scan_raw_log(_emit)
 
         # Per-call tracking
         skill_call_counts: dict = {}

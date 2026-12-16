@@ -105,7 +105,7 @@ def dedup_by_capture_signature(file_paths):
         
 
 def _member_path(extract_to, name):
-    """Where an archive member is extracted to, or None if its path is unsafe."""
+    """Path of an archive member under extract_to, or None if it is unsafe."""
     filename = name.strip().replace('/', os.sep)
     # Prevent zip-slip / absolute-path extraction
     if os.path.isabs(filename) or filename.startswith('..' + os.sep) or ('..' + os.sep) in filename:
@@ -115,8 +115,12 @@ def _member_path(extract_to, name):
     dst_abs = os.path.normcase(os.path.abspath(dst_path))
     if not (dst_abs == extract_root or dst_abs.startswith(extract_root + os.sep)):
         return None
-    # Fix a legacy typo in some autologger builds
-    return to_long_path(dst_path).replace("AutoLoggParser", "AutoLogParser")
+    return to_long_path(dst_path)
+
+
+def _fix_autolog_name(path):
+    """Fix a legacy typo in some autologger builds."""
+    return path.replace("AutoLoggParser", "AutoLogParser")
 
 
 def _is_unpacked(file_path, extract_to):
@@ -125,6 +129,8 @@ def _is_unpacked(file_path, extract_to):
     Nested archives share one folder with the archive they came in, so a
     non-empty folder does not show that this one was unpacked. The BT parser
     renames an .etl it has split to .etl.split; that counts as present.
+    Only extract_archive applies _fix_autolog_name (py7zr and the 7-Zip CLI keep
+    the original name), so either name counts.
     """
     lower_path = file_path.lower()
     try:
@@ -142,7 +148,11 @@ def _is_unpacked(file_path, extract_to):
         return False
     # extract_archive does not create empty folders, so folder entries are left out.
     paths = [_member_path(extract_to, n) for n in names if not n.endswith('/')]
-    return all(os.path.exists(p) or os.path.exists(p + '.split') for p in paths if p)
+    return all(
+        any(os.path.exists(c) or os.path.exists(c + '.split')
+            for c in (p, _fix_autolog_name(p)))
+        for p in paths if p
+    )
 
 
 def extract_archive(archive, extract_to, progress_cb=None, cancel_event=None):
@@ -175,6 +185,7 @@ def extract_archive(archive, extract_to, progress_cb=None, cancel_event=None):
         if dst_path is None:
             print(f"Skipping suspicious archive member path: {member.filename!r}")
             continue
+        dst_path = _fix_autolog_name(dst_path)
 
         dst_dir = os.path.dirname(dst_path)
         try:

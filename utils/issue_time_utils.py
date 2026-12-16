@@ -41,7 +41,7 @@ _FULL_FORMATS = (
 # 24-hour first so "04:45" / "04:45:00" keep their existing meaning; the 12-hour
 # `%p` variants only match when an explicit AM/PM is present (e.g. "04:45 PM").
 _TIME_ONLY_FORMATS = (
-    "%H:%M:%S", "%H:%M",
+    "%H:%M:%S.%f", "%H:%M:%S", "%H:%M",
     "%I:%M:%S %p", "%I:%M %p", "%I:%M:%S%p", "%I:%M%p",
 )
 
@@ -54,7 +54,7 @@ def parse_issue_time_string(s: str) -> Tuple[Optional[datetime], bool]:
     """Parse a strict issue-time string.
 
     Returns (datetime, is_time_only). When `is_time_only` is True the string
-    only carried HH:MM[:SS] and the date portion of the returned datetime is
+    only carried HH:MM[:SS[.mmm]] and the date portion of the returned datetime is
     `datetime.min.date()` — callers should align it with a real log date.
     Returns (None, False) when nothing parses.
     """

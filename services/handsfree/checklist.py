@@ -180,6 +180,10 @@ def _blank_fills(domain: str, subcat: str = "") -> dict:
 _PLACEHOLDER_ANSWERS = {"na", "n/a", "none"}
 
 
+# Why a BSOD with a crash dump is not asked for the reproduction time.
+DUMP_TIME_WAIVER = "not required — the crash dump carries the crash time"
+
+
 def deterministic_fills(analysis, fills: dict) -> None:
     """Mark items the PIPELINE itself can vouch for. Mutates `fills`."""
     def mark(section: str, pattern: str, value: str):
@@ -205,8 +209,11 @@ def deterministic_fills(analysis, fills: dict) -> None:
              "Y (included): " + ", ".join(dumps[:4]))
         # The crash dump carries the crash time: never ask a BSOD reporter
         # for a reproduction time when the dump is there (Charles, 2026-10-14).
-        mark("general_info", r"reproduction time|issue reproduction time",
-             "not required — the crash dump carries the crash time")
+        # Only while the case is taken for a BSOD: a reviewer's correction to
+        # another category needs the time again.
+        if getattr(analysis, "bsod_case", False):
+            mark("general_info", r"reproduction time|issue reproduction time",
+                 DUMP_TIME_WAIVER)
     # issue_times may be the runner's last-resort fallback to the attachment
     # upload time — that is not a customer-stated reproduction time. Domain
     # "exact time" questions (e.g. WowLAN wake-trigger time) are a different
@@ -278,9 +285,12 @@ REGRESSION_ASK = ("the last driver version on which the issue did NOT reproduce 
 def llm_fill(llm, fills: dict, case_material: str, *,
              lock_wrt_items: bool = False, lock_dump_items: bool = False,
              lock_driver_item: bool = False,
-             lock_regression_item: bool = False) -> None:
+             lock_regression_item: bool = False) -> str:
     """One LLM pass over the still-unfilled items. Mutates `fills`; any
     failure leaves items unfilled (the customer is simply asked again).
+    Returns how the pass went: "done", "nothing_to_fill", "no_ai" (no AI
+    client was given) or "failed" - the page tells a reviewer who asked for
+    a rewrite when open items were not checked against the case text.
     lock_wrt_items: the pipeline established that no usable WRT/WPP log was
     provided (request_logs) — the text pass must not tick those items from
     an attachment label, or the reply would contradict itself.
@@ -303,8 +313,10 @@ def llm_fill(llm, fills: dict, case_material: str, *,
                 e["source"] = "locked"         # the reply itself asks for it
                 continue
             todo.append((sec, e))
-    if not todo or llm is None:
-        return
+    if not todo:
+        return "nothing_to_fill"
+    if llm is None:
+        return "no_ai"
     items_block = "\n".join(f"{i + 1}. {e['item']}" for i, (_, e) in enumerate(todo))
     prompt = _FILL_PROMPT.format(items_block=items_block,
                                  case_block=case_material[:6000])
@@ -332,10 +344,32 @@ def llm_fill(llm, fills: dict, case_material: str, *,
                     todo[idx][1]["source"] = "case text"   # read from what the customer wrote
     except Exception as e:
         print(f"[handsfree.checklist] llm fill skipped: {e}")
+        return "failed"
+    return "done"
 
 
-def build_fills(analysis, llm=None) -> dict:
-    """Deterministic pipeline facts first, then one LLM pass for the rest."""
+def _carry_general_info(fills: dict, earlier: Optional[dict]) -> None:
+    """Take over the General Info answers of an earlier fill of the SAME
+    case. Those questions do not depend on the category, so a reply rewritten
+    for another category keeps what was already established instead of
+    asking the AI again (and possibly answering differently). The one that
+    does depend on it, the BSOD's DUMP_TIME_WAIVER, is not taken over."""
+    known = {str(e.get("item")): e for e in ((earlier or {}).get("general_info") or [])
+             if isinstance(e, dict) and e.get("provided") and e.get("value")
+             and e.get("value") != DUMP_TIME_WAIVER}
+    for e in fills.get("general_info", []):
+        old = known.get(str(e.get("item")))
+        if old:
+            e["provided"] = True
+            e["value"] = old["value"]
+            if old.get("source"):
+                e["source"] = old["source"]
+
+
+def build_fills(analysis, llm=None, general_from: Optional[dict] = None) -> dict:
+    """Deterministic pipeline facts first, then one LLM pass for the rest.
+    general_from: an earlier fill of this case whose General Info answers are
+    kept (recategorize: the reviewer changed the category)."""
     domain = getattr(analysis, "issue_domain", "") or FALLBACK_DOMAIN
     subcat, subcat_rule = resolve_subcategory_explained(
         domain, getattr(analysis, "issue_subcategory", ""),
@@ -347,6 +381,7 @@ def build_fills(analysis, llm=None) -> dict:
     except Exception:
         pass
     fills = _blank_fills(domain, subcat)
+    _carry_general_info(fills, general_from)
     deterministic_fills(analysis, fills)
     # The filled values post PUBLICLY, so the fill pass may only read what
     # the customer wrote: subject, description, the Environment Details form
@@ -360,16 +395,18 @@ def build_fills(analysis, llm=None) -> dict:
                   (getattr(analysis, "env_detail", None) or {}).items() if a)[:1000],
         ("=== CUSTOMER COMMENTS (oldest first) ===\n" + history) if history else "",
     ]))
-    llm_fill(llm, fills, material,
-             lock_wrt_items=getattr(analysis, "mode", "") == "request_logs",
-             lock_dump_items=getattr(analysis, "log_request_reason", "") == "no_dump",
-             lock_driver_item=getattr(analysis, "driver_check", "") in ("outdated", "unknown"),
-             # no passing version stated -> the text pass may not tick it
-             lock_regression_item=not str(getattr(analysis, "last_good_version", "")
-                                          or "").strip())
+    ai_fill = llm_fill(
+        llm, fills, material,
+        lock_wrt_items=getattr(analysis, "mode", "") == "request_logs",
+        lock_dump_items=getattr(analysis, "log_request_reason", "") == "no_dump",
+        lock_driver_item=getattr(analysis, "driver_check", "") in ("outdated", "unknown"),
+        # no passing version stated -> the text pass may not tick it
+        lock_regression_item=not str(getattr(analysis, "last_good_version", "")
+                                     or "").strip())
     try:
         analysis.checklist_decision = checklist_decision(analysis, fills, domain,
                                                          subcat, subcat_rule)
+        analysis.checklist_decision["ai_fill"] = ai_fill
     except Exception as e:
         print(f"[handsfree.checklist] decision record skipped: {e}")
     return fills

@@ -460,6 +460,9 @@
         <label class="server-only" title="A case's first reply that asks the customer for missing items (request logs / request info / first response) posts PUBLICLY without review, under the IPS account of the machine running the analysis. Dry run still blocks it.">
           <input type="checkbox" id="cfg-auto-post-fr"> auto-post first response (missing items)
         </label>
+        <label class="server-only" title="Screenshots embedded in IPS comments (or attached to a mail). Unchecked: the AI that reads the case history sees the text descriptions of them only. Checked: it is also given the pictures themselves, each under its comment, so it reads them with the whole case in view (at most 8 per case, the newest comments first). The text descriptions are still made for the checklist and this page. Costs more input tokens on every analysis of a case with screenshots.">
+          <input type="checkbox" id="cfg-reader-images"> AI reader sees comment screenshots
+        </label>
         <label title="How an approved draft is written into IPS from this PC: rest = the IPS REST API, ui = the IPS web page driven in Chrome (Private-to-Intel only), auto = REST first, the web page if REST cannot post.">Post backend:
           <select id="cfg-backend">
             <option value="rest">rest</option>
@@ -715,6 +718,15 @@
       <span class="status-line" id="draft-status"></span>
     </div>
     <div id="draft-chips"></div>
+    <div class="controls" id="draft-category-row" style="display:none;">
+      <span style="color: var(--muted);"
+            title="The issue category the reply below was written for. Wrong? Pick the right one and the reply is written again for it.">Issue category:</span>
+      <select id="draft-category" onchange="onDraftCategoryPick()" aria-label="Issue category"></select>
+      <select id="draft-subcategory" onchange="applyCategoryUi()" aria-label="Sub-category" style="display:none;"></select>
+      <button class="ghost" id="draft-category-btn" onclick="changeDraftCategory()" disabled
+              title="Writes the reply again for the category you picked: its required logs, required information and verification steps, pre-filled from what the customer already provided">Rewrite reply for this category</button>
+      <span class="status-line" id="draft-category-status"></span>
+    </div>
     <div id="draft-sent"></div>
     <textarea id="draft-text" rows="18"></textarea>
     <div class="controls" id="draft-visibility-row" style="margin-top:8px;">
@@ -738,7 +750,7 @@
              stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M4.5 12.5l5 5 10-11" /></svg>
         <span id="approve-btn-text">Approve &amp; post to IPS</span></button>
-      <button class="ghost" onclick="saveDraft()">Save edits</button>
+      <button class="ghost" id="save-draft-btn" onclick="saveDraft()">Save edits</button>
       <button class="danger" onclick="rejectDraft()">Reject</button>
       <button class="ghost" id="draft-avatar-btn" onclick="openInAvatar(currentDraftCase, currentDraftId, this)"
               title="Opens this case in Avatar to continue by hand">Open in Avatar analysis</button>
@@ -766,6 +778,9 @@
   const IS_SERVER_VIEW = {{ 'true' if role == 'server' else 'false' }};
   let currentDraftId = null;
   let currentDraftMode = null;
+  // Category corrections the text in the box already has. Save and Approve
+  // send it: the app refuses a text from before a later rewrite.
+  let currentDraftChanges = 0;
   let pollTimer = null;
 
   function esc(s) {
@@ -804,6 +819,7 @@
     document.getElementById('cfg-max-cases').value = cfg.max_cases_per_run ?? 3;
     document.getElementById('cfg-dry-run').checked = !!cfg.dry_run;
     document.getElementById('cfg-auto-post-fr').checked = !!cfg.auto_post_first_response;
+    document.getElementById('cfg-reader-images').checked = !!cfg.reader_sees_images;
     document.getElementById('cfg-backend').value = cfg.post_backend || 'auto';
     document.getElementById('cfg-trial').checked = !!cfg.trial_mode;
     const ldEl = document.getElementById('cfg-latest-driver');
@@ -1047,6 +1063,7 @@
       ...(scanRefusedHere ? {} : {max_cases_per_run: Math.min(15, Math.max(1, isNaN(maxRaw) ? 3 : maxRaw))}),
       dry_run: document.getElementById('cfg-dry-run').checked,
       auto_post_first_response: document.getElementById('cfg-auto-post-fr').checked,
+      reader_sees_images: document.getElementById('cfg-reader-images').checked,
       post_backend: document.getElementById('cfg-backend').value,
       trial_mode: document.getElementById('cfg-trial').checked,
       latest_driver_manual: document.getElementById('cfg-latest-driver').value.trim(),
@@ -2070,18 +2087,26 @@
                   title: 'Summarized from the IPS comment thread in time order'});
     }
     const imgs = analysis.comment_images || [];
-    if (imgs.length) {
+    const seen = (analysis.reader_images || {}).sent || 0;
+    if (imgs.length || seen) {
       const n = imgs.reduce((a, i) => a + (i.descriptions || []).length, 0);
-      chips.push({label: 'images', text: n + ' screenshot' + (n > 1 ? 's' : '') + ' read',
+      chips.push({label: 'images',
+                  text: (n ? n + ' screenshot' + (n > 1 ? 's' : '') + ' read' : 'screenshots')
+                        + (seen ? ' · ' + seen + ' seen by the AI reader' : ''),
                   cls: 'good',
-                  title: imgs.map(i => (i.date || '').slice(0, 10) + ' ' + (i.author || '') + ': '
+                  title: (seen ? 'The AI that reads the case history was given ' + seen + ' of the pictures themselves.\n' : '')
+                         + imgs.map(i => (i.date || '').slice(0, 10) + ' ' + (i.author || '') + ': '
                                    + (i.descriptions || []).join(' | ')).join('\n')});
     }
     if (analysis.issue_domain) {
       const sub = (analysis.issue_subcategory && analysis.issue_subcategory !== analysis.issue_domain)
         ? ' · ' + analysis.issue_subcategory : '';
-      chips.push({label: 'domain', text: analysis.issue_domain + sub,
-                  title: 'Debug-checklist domain identified from the case'});
+      const rc = (analysis.domain_decision || {}).reviewer_change;
+      chips.push({label: 'domain', text: analysis.issue_domain + sub + (rc ? ' (corrected)' : ''),
+                  cls: rc ? 'good' : '',
+                  title: rc ? 'Corrected' + (rc.by ? ' by ' + rc.by : '') + ' — the analysis had picked '
+                              + ((rc.from || {}).domain || '?')
+                            : 'Debug-checklist domain identified from the case'});
     }
     const mi = analysis.missing_info || [];
     if (mi.length) {
@@ -2185,6 +2210,7 @@
     startDraftView(d.draft_id);
     currentDraftId = d.draft_id;
     currentDraftMode = d.mode || null;
+    currentDraftChanges = (d.category_changes || []).length;
     currentDraftCase = d.case_nbr || '';
     currentDraftEmail = d.email || null;
     document.getElementById('approve-btn-text').textContent =
@@ -2215,14 +2241,187 @@
     ].filter(Boolean).join(' · ');
     document.getElementById('draft-text').value = d.draft_plain || '';
     renderDraftChips(d.analysis || {});
+    setupDraftCategory(d);
     renderDraftSent(d.analysis || {});
     if (d.live) showLiveHistory(d);
     document.getElementById('draft-analysis').textContent =
       JSON.stringify(d.analysis || {}, null, 2);
     document.getElementById('approve-btn').disabled =
       (d.status === 'posted' || d.status === 'rejected');
+    applyRewriteLock();
     document.getElementById('post-status').textContent = '';
     document.getElementById('draft-panel').scrollIntoView({behavior: 'smooth'});
+  }
+
+  // ---- issue category: the reviewer corrects it, the reply is rewritten ----
+  // Only the replies written from the category (first response / request for
+  // logs or information) offer it, and only while they are still open.
+  const CATEGORY_MODES = ['first_response', 'request_logs', 'request_info'];
+  let issueCategories = null;          // [{name, description, ask, subcategories}] once loaded
+  let draftCategory = null;            // {draftId, domain, subcategory, suggested} of the open draft
+  const rewritingDrafts = new Map();   // draft id -> the category its reply is being rewritten for
+
+  // While the open draft is being rewritten its text cannot be edited, saved
+  // or posted: the new reply replaces it, and whatever was typed meanwhile
+  // would be lost. Kept per draft, so it also holds for a draft that is left
+  // and opened again before its rewrite is done.
+  function applyRewriteLock() {
+    const busy = rewritingDrafts.has(currentDraftId);
+    document.getElementById('draft-text').readOnly = busy;
+    ['draft-category', 'draft-subcategory', 'save-draft-btn'].forEach(id => { document.getElementById(id).disabled = busy; });
+    if (!busy) return;
+    ['draft-category-btn', 'approve-btn'].forEach(id => { document.getElementById(id).disabled = true; });
+    const status = document.getElementById('draft-category-status');
+    status.className = 'status-line running';
+    status.textContent = 'rewriting the reply for ' + rewritingDrafts.get(currentDraftId)
+      + '… the text cannot be edited until it is done';
+  }
+
+  async function loadIssueCategories() {
+    if (issueCategories) return issueCategories;
+    const r = await fetch('/handsfree/categories');
+    const j = await r.json();
+    issueCategories = j.categories || [];
+    return issueCategories;
+  }
+  function categoryByName(name) {
+    return (issueCategories || []).find(c => c.name === name) || null;
+  }
+  function fillSubcategorySelect(domain, selected) {
+    const sel = document.getElementById('draft-subcategory');
+    const cat = categoryByName(domain);
+    const subs = cat ? cat.subcategories : [];
+    sel.style.display = subs.length ? '' : 'none';
+    sel.innerHTML = subs.length
+      ? `<option value="">${esc(cat.ask ? 'Not known — ask the customer which one' : 'Decide from the case text')}</option>`
+        + subs.map(x => `<option value="${esc(x.name)}" title="${esc(x.description)}">${esc(x.name)}</option>`).join('')
+      : '';
+    sel.value = subs.some(x => x.name === selected) ? selected : '';
+  }
+  async function setupDraftCategory(d) {
+    const row = document.getElementById('draft-category-row');
+    const a = d.analysis || {};
+    const open = d.status === 'pending_review' || d.status === 'post_failed';
+    draftCategory = null;
+    if (!CATEGORY_MODES.includes(d.mode) || !open) { row.style.display = 'none'; return; }
+    try { await loadIssueCategories(); }
+    catch (e) { row.style.display = 'none'; return; }
+    if (currentDraftId !== d.draft_id) return;          // another draft was opened meanwhile
+    draftCategory = {draftId: d.draft_id, domain: a.issue_domain || 'Others',
+                     subcategory: a.issue_subcategory || '',
+                     suggested: d.suggested_plain || d.draft_plain || ''};
+    const sel = document.getElementById('draft-category');
+    sel.innerHTML = issueCategories.map(c =>
+      `<option value="${esc(c.name)}" title="${esc(c.description)}">${esc(c.name)}</option>`).join('');
+    sel.value = draftCategory.domain;
+    fillSubcategorySelect(draftCategory.domain, draftCategory.subcategory);
+    const rc = (a.domain_decision || {}).reviewer_change;
+    const status = document.getElementById('draft-category-status');
+    status.className = 'status-line';
+    status.textContent = rc ? 'corrected' + (rc.by ? ' by ' + rc.by : '') + ' — the analysis had picked '
+                              + ((rc.from || {}).domain || '?') : '';
+    row.style.display = '';
+    applyCategoryUi();
+    applyRewriteLock();
+  }
+  function onDraftCategoryPick() {
+    if (!draftCategory) return;
+    const domain = document.getElementById('draft-category').value;
+    fillSubcategorySelect(domain, domain === draftCategory.domain ? draftCategory.subcategory : '');
+    applyCategoryUi();
+  }
+  function applyCategoryUi() {
+    if (!draftCategory) return;
+    const domain = document.getElementById('draft-category').value;
+    const sub = document.getElementById('draft-subcategory').value;
+    const same = domain === draftCategory.domain && sub === draftCategory.subcategory;
+    document.getElementById('draft-category-btn').disabled = same;
+    const cat = categoryByName(domain);
+    document.getElementById('draft-category').title = cat ? cat.description : '';
+  }
+  // The answer to a rewrite was lost: the rewrite may be done, or not. Read
+  // the draft until the app answers; null when it left the queue.
+  async function draftAfterLostRewrite(draftId) {
+    for (;;) {
+      try {
+        const r = await fetch('/handsfree/queue/' + encodeURIComponent(draftId));
+        if (r.ok) return await r.json();
+        if (r.status === 404) return null;
+      } catch (e) { /* not reachable yet */ }
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
+  async function changeDraftCategory() {
+    if (!draftCategory || !currentDraftId) return;
+    const domain = document.getElementById('draft-category').value;
+    const sub = document.getElementById('draft-subcategory').value;
+    const box = document.getElementById('draft-text');
+    const label = domain + (sub && sub !== domain ? ' · ' + sub : '');
+    // The reply in the box is replaced. Say so only when it carries the
+    // reviewer's own edits - otherwise picking the old category brings it back.
+    if (box.value.trim() !== draftCategory.suggested.trim()
+        && !confirm('Rewrite this reply for "' + label + '"?\n\nThe text in the box is replaced by a new reply '
+                    + 'for that category. Your edits to it will be lost.')) return;
+    const status = document.getElementById('draft-category-status');
+    const draftId = currentDraftId;
+    const changesBefore = currentDraftChanges;
+    rewritingDrafts.set(draftId, label);
+    applyRewriteLock();
+    let j = {}, lost = '';
+    try {
+      const r = await fetch('/handsfree/queue/' + encodeURIComponent(draftId) + '/category', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({domain: domain, subcategory: sub, via: 'beacon_page'}),
+      });
+      if (r.status >= 500) throw new Error('HTTP ' + r.status);
+      j = await r.json();
+    } catch (e) {
+      lost = String(e);
+    }
+    let after = null;
+    if (lost) {
+      if (currentDraftId === draftId) status.textContent = 'no answer from the app — checking the draft…';
+      after = await draftAfterLostRewrite(draftId);     // the text stays locked until then
+    }
+    rewritingDrafts.delete(draftId);
+    if (currentDraftId !== draftId) return;             // the reviewer moved on to another draft
+    if (lost) {
+      await openDraft(draftId);
+      if (currentDraftId === draftId) {
+        document.getElementById('post-status').textContent = after && (after.category_changes || []).length > changesBefore
+          ? 'the reply was rewritten for ' + label + ' (the answer from the app was lost, so the draft was loaded again)'
+          : 'no answer from the app (' + lost + '): the category has not changed so far';
+      }
+      loadQueue();
+      return;
+    }
+    applyRewriteLock();
+    document.getElementById('approve-btn').disabled = false;
+    if (!j.ok) {
+      status.className = 'status-line error';
+      status.textContent = 'not changed: ' + (j.error || 'unknown error');
+      if (!j.draft) { applyCategoryUi(); return; }
+      await openDraft(draftId);                         // it was posted / edited meanwhile: show it as it is
+      if (currentDraftId === draftId) document.getElementById('post-status').textContent = 'category not changed: ' + (j.error || 'unknown error');
+      return;
+    }
+    const d = j.draft;
+    box.value = d.draft_plain || '';
+    currentDraftChanges = (d.category_changes || []).length;
+    renderDraftChips(d.analysis || {});
+    document.getElementById('draft-analysis').textContent = JSON.stringify(d.analysis || {}, null, 2);
+    if (d.live) showLiveHistory(d);
+    await setupDraftCategory(d);
+    const was = (j.from || {}).domain || '?';
+    const notes = [];
+    if (!j.text_changed) notes.push('the text is the same: this reply carries no category checklist (the case already got one)');
+    if (j.ai_fill === 'failed' || j.ai_fill === 'no_ai') notes.push('the AI could not check the new items against the case text, so items the customer already answered may be listed as open');
+    status.className = 'status-line ' + (notes.length ? 'running' : 'done');
+    status.textContent = 'reply rewritten for ' + ((j.to || {}).domain || label)
+      + ((j.to || {}).subcategory && j.to.subcategory !== j.to.domain ? ' · ' + j.to.subcategory : '')
+      + ' (was ' + was + ')' + (notes.length ? ' — ' + notes.join('; ') : '');
+    document.getElementById('post-status').textContent = '';
+    loadQueue();
   }
 
   // ---- who sees the post: the reviewer's pick on the draft panel --------
@@ -2257,7 +2456,8 @@
     if (!currentDraftId) return;
     const r = await fetch('/handsfree/queue/' + encodeURIComponent(currentDraftId), {
       method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({draft_plain: document.getElementById('draft-text').value}),
+      body: JSON.stringify({draft_plain: document.getElementById('draft-text').value,
+                            category_changes: currentDraftChanges}),
     });
     const j = await r.json();
     document.getElementById('post-status').textContent = j.ok ? 'draft saved' : ('save failed: ' + j.error);
@@ -2286,7 +2486,8 @@
       method: 'POST', headers: {'Content-Type': 'application/json'},
       // via: which page this post came from (usage tracking)
       body: JSON.stringify({draft_plain: document.getElementById('draft-text').value,
-                            visibility: visibility, via: 'beacon_page'}),
+                            visibility: visibility, via: 'beacon_page',
+                            category_changes: currentDraftChanges}),
     });
     const j = await r.json();
     const postedName = j.ok && ((j.result && j.result.author && j.result.author.name)
@@ -2401,7 +2602,10 @@
       case 'read_images': {
         const imgs = d.comment_images || [];
         const n = imgs.reduce((a, i) => a + (i.descriptions || []).length, 0);
-        if (n) return n + ' image' + (n === 1 ? '' : 's') + ' described across ' + imgs.length + ' comment' + (imgs.length === 1 ? '' : 's');
+        const seen = (d.reader_images || {}).sent || 0;
+        const seenText = seen ? seen + ' given to the AI reader as pictures' : '';
+        if (n) return n + ' image' + (n === 1 ? '' : 's') + ' described across ' + imgs.length + ' comment' + (imgs.length === 1 ? '' : 's') + (seenText ? ' · ' + seenText : '');
+        if (seenText) return seenText;
         return ev.status === 'done' ? 'no images in the comments' : (ev.detail && ev.detail !== 'started' ? ev.detail : '');
       }
       case 'category': {
@@ -2679,7 +2883,7 @@
     const sub = cd.subcategory || dd.subcategory_raw;
     if (sub || cd.subcategory_rule === 'ask') {
       const rule = cd.subcategory_rule || '';
-      const how = rule === 'explicit' ? 'named in the case' : rule.startsWith('keyword:') ? 'keyword “' + rule.slice(8) + '” in the case text'
+      const how = rule === 'reviewer' ? 'picked by the reviewer' : rule === 'explicit' ? 'named in the case' : rule.startsWith('keyword:') ? 'keyword “' + rule.slice(8) + '” in the case text'
                 : rule === 'named_like_domain' ? 'default for the domain' : rule === 'ask' ? 'not identified — the reply asks which one' : rule === 'first' ? 'first sub-category' : '';
       html += `<div class="lp-time-sub">sub-category: <b style="color:#fff;">${esc(sub || '?')}</b>${how ? ' — ' + esc(how) : ''}</div>`;
     }
@@ -2709,12 +2913,24 @@
   }
 
   // Under "Read comment screenshots": what the vision model read from each
-  // image embedded in the IPS comments (this text is all the later steps see).
+  // image embedded in the IPS comments. This text is all the later steps see,
+  // except the AI reader when the setting "AI reader sees comment
+  // screenshots" is on: d.reader_images then says how many pictures it got.
+  function readerImagesNote(d) {
+    const ri = d.reader_images || {};
+    if (ri.sent) return `the AI reader was also given ${ri.sent} of the pictures themselves`;
+    if (ri.text_only_retry) return 'the AI reader did not answer with the pictures and read the descriptions only';
+    return '';
+  }
+
   function liveImagesHtml(d, status) {
     const imgs = d.comment_images || [];
-    if (status === 'pending' || status === 'skipped' || !imgs.length) return '';
+    const note = readerImagesNote(d);
+    if (status === 'pending' || status === 'skipped' || !(imgs.length || note)) return '';
     const n = imgs.reduce((a, i) => a + (i.descriptions || []).length, 0);
-    let html = `<div class="lp-live"><div class="lp-cap">${n} image${n === 1 ? '' : 's'} read from ${imgs.length} comment${imgs.length === 1 ? '' : 's'} — the descriptions below are what the later steps see</div>`;
+    let html = `<div class="lp-live"><div class="lp-cap">` +
+      (imgs.length ? `${n} image${n === 1 ? '' : 's'} read from ${imgs.length} comment${imgs.length === 1 ? '' : 's'} — the descriptions below are what the later steps see` : 'No text description of the images could be made') +
+      (note ? ` · ${esc(note)}` : '') + `</div>`;
     imgs.forEach(i => {
       html += `<div class="lp-time-sub" style="margin-top: 6px;">comment of <span class="mono" style="color:#fff;">${esc(i.date || '?')}</span> by ${esc(i.author || 'unknown')}` +
         (i.count && i.count > (i.descriptions || []).length ? ` · ${i.count - i.descriptions.length} of ${i.count} image(s) not read` : '') + `</div>`;

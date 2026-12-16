@@ -547,7 +547,7 @@ def _clear_carried_issue_time() -> None:
 
 
 def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
-                              issue_time_str, issue_times):
+                              issue_time_str, issue_times, carried=False):
     """Shift every surfaced time into the LOG frame, and note the customer one.
 
     The picker drives PreScan / Segment-2 against the raw .log content, which
@@ -556,7 +556,8 @@ def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
     CST") lands in customer frame and needs shifting back.
     ``determine_issue_time_frames`` picks which interpretation applies per
     string and returns both frames, so we can also surface a customer-tz
-    annotation for the UI.
+    annotation for the UI. ``carried`` values were converted to the log frame by
+    ``_validate_carried_issue_time``; they only get the annotation.
 
     Returns ``(attachment_time, issue_time_str, issue_times, customer_tz,
     customer_annotations)``.
@@ -588,6 +589,8 @@ def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
                 customer_tz_for_ui = frames["customer_tz"]
             log_dt = frames.get("log_frame") or parsed
             cust_dt = frames.get("customer_frame")
+            if carried and log_dt != parsed:
+                log_dt, cust_dt = parsed, taiwan_to_local(parsed, frames.get("customer_tz"))
             log_str = format_issue_time(log_dt) if log_dt != parsed else s
             if cust_dt and frames.get("customer_tz"):
                 customer_annotations[log_str] = format_issue_time(cust_dt)
@@ -2077,7 +2080,8 @@ class AgentRoutes:
         if self.profile.customer_timezone:
             (attachment_time, issue_time_str, issue_times,
              customer_tz_for_ui, customer_annotations) = _align_times_to_log_frame(
-                log_path, first_ts, last_ts, attachment_time, issue_time_str, issue_times)
+                log_path, first_ts, last_ts, attachment_time, issue_time_str, issue_times,
+                carried=carried_present)
             payload.update({
                 "attachment_time": attachment_time,
                 "issue_time": issue_time_str,

@@ -143,6 +143,7 @@ from utils.issue_time_ai import (
 )
 from utils.issue_time_utils import (
     format_issue_time,
+    log_time_blocks,
     parse_issue_time_string,
     read_log_time_range,
     validate_issue_time_in_log_range,
@@ -602,7 +603,8 @@ def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
 
 
 def _guard_times_inside_log_range(first_ts, last_ts, attachment_time,
-                                  issue_time_str, issue_times, carried_present):
+                                  issue_time_str, issue_times, carried_present,
+                                  log_path=""):
     """Final safety net for every auto-filled source, not only the hand-off.
 
     An LLM can choose the wrong date when a log spans midnight; never place
@@ -620,13 +622,15 @@ def _guard_times_inside_log_range(first_ts, last_ts, attachment_time,
     # hand-off carries exactly such a time; its own coverage check allows
     # the same 10 min), while a wrong-date LLM guess is hours or days off.
     grace = timedelta(minutes=10)
+    blocks = log_time_blocks(log_path, first_ts, last_ts) if log_path else [(first_ts, last_ts)]
 
     def _is_inside_log_range(s: str) -> bool:
         parsed, is_time_only = parse_issue_time_string(s)
         return bool(parsed and not is_time_only
-                    and first_ts - grace <= parsed <= last_ts + grace)
+                    and any(a - grace <= parsed <= b + grace for a, b in blocks))
 
     had_auto_candidate = bool(issue_times or attachment_time or issue_time_str)
+    reported = [*issue_times, attachment_time, issue_time_str]
     issue_times = [s for s in issue_times if _is_inside_log_range(s)]
     attachment_time = attachment_time if _is_inside_log_range(attachment_time) else ""
     if issue_times:
@@ -637,6 +641,12 @@ def _guard_times_inside_log_range(first_ts, last_ts, attachment_time,
         # Deterministic log-latest fallback is already safe.
         pass
     elif carried_present or had_auto_candidate:
+        dates = [parse_issue_time_string(s) for s in reported]
+        if any(dt and not clock and first_ts <= dt <= last_ts for dt, clock in dates):
+            return attachment_time, "", issue_times, True, (
+                "The auto-detected issue time was not used because the selected "
+                "log has no lines at that time. Please confirm the issue time."
+            )
         return attachment_time, "", issue_times, True, (
             "The auto-detected issue time was not used because it is outside "
             f"the selected log range ({format_issue_time(first_ts)} to "
@@ -2095,7 +2105,7 @@ class AgentRoutes:
         (attachment_time, issue_time_str, issue_times,
          range_blocked, range_warning) = _guard_times_inside_log_range(
             first_ts, last_ts, attachment_time, issue_time_str, issue_times,
-            carried_present)
+            carried_present, log_path)
         payload.update({
             "attachment_time": attachment_time,
             "issue_time": issue_time_str,

@@ -1836,7 +1836,8 @@ class HandsfreeRunner:
         an issue reported at 10:17 just because the date was not stated.
         Sets analysis.time_mismatch and emits a WARNING progress line."""
         from datetime import timedelta
-        from utils.issue_time_utils import format_issue_time, read_log_time_range
+        from utils.issue_time_utils import (format_issue_time, log_time_blocks,
+                                            read_log_time_range)
 
         if not analysis.issue_times or not analysis.log_path:
             return
@@ -1844,10 +1845,13 @@ class HandsfreeRunner:
         if not first or not last:
             return
 
+        self._prefer_covered_times(analysis, first, last)
+        blocks = log_time_blocks(analysis.log_path, first, last)
         grace = timedelta(minutes=grace_minutes)
         checked: list[str] = []
         mapped: list[str] = []       # each checked value in the log's clock
         covered = None               # (customer_dt, log_dt, anchor) that matched
+        near = None                  # the stretch of log closest to a missed time
         customer_tz = self._customer_tz(analysis.log_path)
         placements: list[dict] = []  # live panel: every candidate tried
         for raw in analysis.issue_times:
@@ -1859,21 +1863,23 @@ class HandsfreeRunner:
             checked.append(str(raw))
             rows = []
             for cust, cand, anchor in cands[:8]:
-                inside = first - grace <= cand <= last + grace
-                delta = 0 if inside else int((first - cand).total_seconds() if cand < first
-                                              else (cand - last).total_seconds())
+                away = min(max(a - cand, cand - b, timedelta(0)) for a, b in blocks)
+                inside = away <= grace
+                delta = 0 if inside else int(away.total_seconds())
                 rows.append({"customer": format_issue_time(cust, with_ms=False),
                              "log": format_issue_time(cand, with_ms=False),
                              "anchor": anchor, "inside": inside, "outside_s": delta})
             placements.append({"time": str(raw), "candidates": rows})
             for cust, cand, anchor in cands:
-                if first - grace <= cand <= last + grace:
+                if any(a - grace <= cand <= b + grace for a, b in blocks):
                     covered = (cust, cand, anchor)
                     break
             if covered:
                 break
             best = self._preferred_candidate(cands)
             mapped.append(format_issue_time(best[1], with_ms=False) if best else "")
+            if best and near is None:
+                near = min(blocks, key=lambda b: max(b[0] - best[1], best[1] - b[1]))
         td = analysis.time_decision if isinstance(analysis.time_decision, dict) else {}
         analysis.time_decision = td
         td["placements"] = placements
@@ -1903,6 +1909,10 @@ class HandsfreeRunner:
                     f"{analysis.time_alignment['log_time']} (log clock, "
                     f"{analysis.time_alignment['offset']} via {ANCHOR_LABELS[anchor]})")
         elif checked:
+            # Quote the stretch closest to the issue, not a first-last range
+            # with a silent gap that seems to include it.
+            shift = self._log_to_customer_shift(analysis.log_path, first, last, customer_tz)
+            first, last = near or (first, last)
             analysis.time_mismatch = {
                 "issue_times": checked,
                 "log_first": format_issue_time(first, with_ms=False),
@@ -1914,12 +1924,11 @@ class HandsfreeRunner:
                 analysis.time_mismatch["issue_times_log"] = mapped
             # The log's range in the customer's clock, so the public request
             # never shows the customer Taiwan times.
-            shift = self._log_to_customer_shift(analysis.log_path, first, last, customer_tz)
             if shift:
-                cust_first, cust_last, anchor, offset = shift
+                _cust_first, _cust_last, anchor, offset = shift
                 analysis.time_mismatch.update({
-                    "log_first_customer": format_issue_time(cust_first, with_ms=False),
-                    "log_last_customer": format_issue_time(cust_last, with_ms=False),
+                    "log_first_customer": format_issue_time(first - offset, with_ms=False),
+                    "log_last_customer": format_issue_time(last - offset, with_ms=False),
                     "anchor": anchor,
                     "offset": _fmt_offset(offset),
                 })
@@ -1928,6 +1937,25 @@ class HandsfreeRunner:
                 f"WARNING: log covers {analysis.time_mismatch['log_first']} – "
                 f"{analysis.time_mismatch['log_last']} but the reported issue "
                 f"time(s) {', '.join(checked)} are OUTSIDE this window")
+
+    def _prefer_covered_times(self, analysis: CaseAnalysis, first, last) -> None:
+        """Analyze the reported times this log covers. The reader returns up to
+        three and issue_times holds the first ones, which may all lie outside
+        the log while a later one is in it."""
+        found = [str(t) for t in (analysis.case_reader or {}).get("issue_times") or []]
+        if not set(analysis.issue_times) <= set(found):
+            return                   # times from another source (attachment, organizer)
+        covered = [t for t in found
+                   if (self._align_issue_time(t, analysis.log_path, first, last)
+                       or {}).get("inside")]
+        times = covered[:len(analysis.issue_times)]
+        if not times or times == analysis.issue_times:
+            return
+        self.progress("decode_etl", f"issue time(s) in this log: {', '.join(times)}; "
+                      f"not in it: {', '.join(t for t in found if t not in covered) or 'none'}")
+        analysis.issue_times = times
+        for row in (analysis.time_decision or {}).get("found") or []:
+            row["used"] = row.get("time") in times
 
     @staticmethod
     def _customer_tz(log_path: str) -> str:
@@ -2074,9 +2102,11 @@ class HandsfreeRunner:
             # seconds to minutes after the reported moment (01033659: the
             # reported 20:10:00 vs a log starting 20:11:13).
             from datetime import timedelta
+            from utils.issue_time_utils import log_time_blocks
             grace = timedelta(minutes=self.TIME_GRACE_MIN)
+            blocks = log_time_blocks(log_path, first, last)
             for cust, cand, anchor in cands:
-                if first - grace <= cand <= last + grace:
+                if any(a - grace <= cand <= b + grace for a, b in blocks):
                     return {"customer": cust, "log": cand, "anchor": anchor, "inside": True}
         if parse_issue_time_string(str(raw))[1]:
             return None          # clock-only, never inside the log: no anchor

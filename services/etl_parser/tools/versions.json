@@ -1,0 +1,17 @@
+{
+  "tracefmt.exe": {
+    "signature": "893384:1622825564000000000",
+    "share_modified": "2021-06-05T00:52:44",
+    "source": "//infs089.iil.intel.com/HOME/rf/filters\\tracefmt.exe"
+  },
+  "TextAnalysisTool.NET.exe": {
+    "signature": "194560:1682829423644903600",
+    "share_modified": "2023-04-30T12:37:03",
+    "source": "//infs089.iil.intel.com/HOME/rf/filters\\TextAnalysisTool.NET.exe"
+  },
+  "roi.tat": {
+    "signature": "13244:1732069219340999000",
+    "share_modified": "2024-11-20T10:20:19",
+    "source": "//infs089.iil.intel.com/HOME/rf/filters\\roi.tat"
+  }
+}

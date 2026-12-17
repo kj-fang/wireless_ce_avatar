@@ -7,7 +7,7 @@ import re
 from flask import session
 
 from models.models import CaseContext
-from utils.etl_utils import issue_time_text_from_description
+from utils.etl_utils import extract_time_from_description
 from utils.issue_time_utils import (
     format_issue_time,
     resolve_issue_time,
@@ -78,6 +78,18 @@ def organized_issue_context(raw_desc: str, first_ts, last_ts, log_path: str = ""
         "issue_times": realign_times_to_log(d.get("issue_times") or [], first_ts, last_ts, log_path),
         "interpretation": d.get("interpretation", ""),
     }
+
+
+def issue_time_text_from_description(desc) -> str:
+    """The issue time an attachment note states, as text, or "".
+
+    A dated time comes back as MM/DD/YYYY-HH:MM:SS, a bare clock as HH:MM:SS so
+    it can still be put on the log's date.
+    """
+    parsed = extract_time_from_description(desc)
+    if hasattr(parsed, 'strftime'):
+        return parsed.strftime('%m/%d/%Y-%H:%M:%S')
+    return parsed.strip() if isinstance(parsed, str) else ""
 
 
 def extract_issue_context(log_path: str = "") -> dict:

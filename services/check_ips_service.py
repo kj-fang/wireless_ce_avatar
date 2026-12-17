@@ -13,6 +13,7 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1084,6 +1085,9 @@ _case_lookup_slot = threading.BoundedSemaphore(1)
 # that hangs costs the notes and not the case row already in hand.
 _attachment_notes_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ips-attachment-notes")
 _ATTACHMENT_NOTES_WAIT_SEC = 8
+#: Kept free at the end of _ENRICH_TIMEOUT_SEC, so that waiting for the notes
+#: never makes the caller give up on the case row.
+_LOOKUP_RETURN_MARGIN_SEC = 2
 #: How long to queue behind a lookup that is already running. Shorter than
 #: _ENRICH_TIMEOUT_SEC so waiting for the slot and then doing the work still
 #: cannot outlast the patience a lookup of its own would have been given.
@@ -1103,18 +1107,47 @@ class CaseLookupUnavailable(Exception):
 def _read_attachment_times(case_id, passwd) -> dict:
     """Attachment name -> the issue time its note in the case comments states."""
     from services.case_info_service import CaseService
-    from utils.etl_utils import issue_time_text_from_description
+    from services.chatbot.issue_context import issue_time_text_from_description
 
     _comments, attachment_info = CaseService._get_case_comments_from_snowflake(case_id, passwd)
     return {name: issue_time_text_from_description(info[1])
             for name, info in attachment_info.items()}
 
 
+def _await_attachment_times(notes, canonical: str, wait_sec: float) -> Optional[dict]:
+    """The notes query's answer, or None when it fails or takes too long."""
+    try:
+        return notes.result(timeout=max(0, wait_sec))
+    except Exception as e:
+        notes.cancel()
+        print(f"[ips] attachment notes for {canonical} unavailable: "
+              f"{type(e).__name__} {e}")
+        return None
+
+
+def _retry_attachment_times(canonical: str, facts: dict) -> dict:
+    """Read the notes again for a cached case whose notes query had failed."""
+    passwd = getattr(getattr(app_config, "key", None), "snowflake_passwd", None)
+    if not passwd:
+        return facts
+    notes = _attachment_notes_pool.submit(_read_attachment_times, facts["fields"][0], passwd)
+    times = _await_attachment_times(notes, canonical, _ATTACHMENT_NOTES_WAIT_SEC)
+    if times is None:
+        return facts
+    facts = {**facts, "attachment_times": times}
+    with _case_facts_lock:
+        _case_facts[canonical] = facts
+    return facts
+
+
 def _lookup_case_facts(canonical: str) -> Optional[dict]:
     """Snowflake row, attachment note times and classification, cached per process."""
     with _case_facts_lock:
-        if canonical in _case_facts:
-            return _case_facts[canonical]
+        cached = _case_facts.get(canonical)
+    if cached:
+        if cached.get("attachment_times") is None:
+            return _retry_attachment_times(canonical, cached)
+        return cached
     key = getattr(app_config, "key", None)
     passwd = getattr(key, "snowflake_passwd", None)
     if not passwd:
@@ -1138,6 +1171,7 @@ def _lookup_case_facts(canonical: str) -> Optional[dict]:
         raise CaseLookupUnavailable(canonical)
 
     def work():
+        started = time.monotonic()
         try:
             from services.case_info_service import CaseService
             fields = CaseService._get_case_info_from_snowflake(canonical, passwd)
@@ -1157,13 +1191,10 @@ def _lookup_case_facts(canonical: str) -> Optional[dict]:
                     # Classification is optional. Do not throw away a valid
                     # IPS row just because the second, LLM-based step failed.
                     print(f"[ips] classification for {canonical} unavailable: {e}")
-            try:
-                attachment_times = notes.result(timeout=_ATTACHMENT_NOTES_WAIT_SEC)
-            except Exception as e:
-                notes.cancel()
-                attachment_times = None
-                print(f"[ips] attachment notes for {canonical} unavailable: "
-                      f"{type(e).__name__} {e}")
+            time_left = (_ENRICH_TIMEOUT_SEC - _LOOKUP_RETURN_MARGIN_SEC
+                         - (time.monotonic() - started))
+            attachment_times = _await_attachment_times(
+                notes, canonical, min(_ATTACHMENT_NOTES_WAIT_SEC, time_left))
             return {"fields": fields, "classification": classification,
                     "attachment_times": attachment_times,
                     "usage": usage, "model": getattr(llm, "model", "") if llm else ""}
@@ -1312,7 +1343,8 @@ def prefetch_case_facts(case_nbr) -> None:
     if not canonical:
         return
     with _case_facts_lock:
-        if canonical in _case_facts:
+        cached = _case_facts.get(canonical)
+        if cached and cached.get("attachment_times") is not None:
             print(f"[ips] prefetch for {canonical} not needed, already looked up")
             return
     if remembered_case_lookup(canonical).get("description") \

@@ -7,7 +7,7 @@ import re
 from flask import session
 
 from models.models import CaseContext
-from utils.etl_utils import extract_time_from_description
+from utils.etl_utils import issue_time_text_from_description
 from utils.issue_time_utils import (
     format_issue_time,
     resolve_issue_time,
@@ -133,16 +133,6 @@ def extract_issue_context(log_path: str = "") -> dict:
     if cached is not None:
         attachment_time = cached
     else:
-        def _desc_time_to_str(desc: str) -> str:
-            """Parse issue time from attachment gray subtitle text and normalize to MM/DD/YYYY-HH:MM:SS."""
-            parsed = extract_time_from_description(desc)
-            if hasattr(parsed, 'strftime'):
-                return parsed.strftime('%m/%d/%Y-%H:%M:%S')
-            if isinstance(parsed, str) and parsed.strip():
-                # time-only case: keep as HH:MM:SS so agent can still apply segment2 on log date.
-                return parsed.strip()
-            return ""
-
         # Step 1: Get the list of selected file names
         selected_files = session.get("selected_files", [])
         selected_names = set()
@@ -168,7 +158,7 @@ def extract_issue_context(log_path: str = "") -> dict:
         # Step 4 (PRIMARY): parse from gray subtitle description (item[2][1])
         for item in candidates:
             desc_raw = item[2][1] if isinstance(item[2], (list, tuple)) and len(item[2]) >= 2 else None
-            result = _desc_time_to_str(desc_raw)
+            result = issue_time_text_from_description(desc_raw)
             if result:
                 attachment_time = result
                 print(f"[DEBUG] attachment_time from attachment description['{item[0]}']: {attachment_time}")
@@ -179,7 +169,7 @@ def extract_issue_context(log_path: str = "") -> dict:
             for file_info in selected_files:
                 if isinstance(file_info, (list, tuple)) and len(file_info) >= 3:
                     desc_raw = file_info[2][1] if isinstance(file_info[2], (list, tuple)) and len(file_info[2]) >= 2 else None
-                    result = _desc_time_to_str(desc_raw)
+                    result = issue_time_text_from_description(desc_raw)
                     if result:
                         attachment_time = result
                         print(f"[DEBUG] attachment_time from selected_files description['{file_info[0]}']: {attachment_time}")
@@ -191,6 +181,9 @@ def extract_issue_context(log_path: str = "") -> dict:
         # Cache in session so subsequent requests in the same flow skip re-parsing
         session["_attachment_time_cache"] = attachment_time
 
+    if not attachment_time:
+        attachment_time = _attachment_note_time(log_path, ctx.case_nbr)
+
     context = {
         "case_nbr":    ctx.case_nbr or "",
         "subject":     ctx.subject or "",
@@ -199,6 +192,34 @@ def extract_issue_context(log_path: str = "") -> dict:
         "attachment_time": attachment_time,
     }
     return _fill_from_remembered_case(context, log_path)
+
+
+def _context_log_path(log_path: str = "") -> str:
+    """The log this request is about, from the session when not passed in."""
+    from configs.global_configs import app_config
+    return (log_path
+            or session.get("chatbot_log_path")
+            or getattr(app_config, "last_analyzed_log_path", "") or "")
+
+
+def _attachment_note_time(log_path: str, case_nbr) -> str:
+    """The issue time in the IPS note of the attachment this log came from.
+
+    The case search puts its attachment list on the session. Send To and a log
+    opened in the chatbot have no such list, only a case number, so the note is
+    matched to the log by name. Not cached on the session: the case is often
+    attached after the first read.
+    """
+    if not case_nbr:
+        return ""
+    try:
+        # Lazily imported, for the reason given in _fill_from_remembered_case.
+        from services import check_ips_service
+        return check_ips_service.attachment_time_for(
+            _context_log_path(log_path), case_nbr)
+    except Exception as e:
+        print(f"[issue_context] attachment note time unavailable: {e}")
+        return ""
 
 
 def _fill_from_remembered_case(context: dict, log_path: str = "") -> dict:
@@ -221,12 +242,9 @@ def _fill_from_remembered_case(context: dict, log_path: str = "") -> dict:
     try:
         # Lazily imported: check_ips_service reaches back into the chatbot
         # session registry, and this module is imported while that is built.
-        from configs.global_configs import app_config
         from services import check_ips_service
 
-        log_path = (log_path
-                    or session.get("chatbot_log_path")
-                    or getattr(app_config, "last_analyzed_log_path", "") or "")
+        log_path = _context_log_path(log_path)
         remembered = check_ips_service.remembered_case_facts(
             log_path, context["case_nbr"])
     except Exception as e:

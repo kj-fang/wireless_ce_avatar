@@ -175,6 +175,17 @@ def extract_time_from_description(description):
     return None
 
 
+def issue_time_text_from_description(description) -> str:
+    """The issue time an attachment note states, as text, or "".
+
+    A dated time comes back as MM/DD/YYYY-HH:MM:SS, a bare clock as HH:MM:SS.
+    """
+    parsed = extract_time_from_description(description)
+    if isinstance(parsed, datetime):
+        return parsed.strftime('%m/%d/%Y-%H:%M:%S')
+    return parsed.strip() if isinstance(parsed, str) else ""
+
+
 def extract_timestamp_from_folder(folder_path):
     """
     Extract timestamp from folder name like:

@@ -53,6 +53,8 @@ _CASE_KEY_PREFIX = "case:"
 CASE_LOOKUP_KEY = "lookup"
 ORGANIZED_KEY = "organized"
 _LOOKUP_FIELDS = ("subject", "description", "issue_type", "subcategory")
+#: Attachment name -> the issue time its IPS note states, "" when it has none.
+ATTACHMENT_TIMES_KEY = "attachment_times"
 
 _answer_lock = threading.Lock()
 
@@ -630,18 +632,29 @@ def _write_case_holder(canonical: str, field: str, value) -> bool:
 
 
 def remember_case_lookup(case_nbr, subject: str, description: str,
-                         issue_type: str, subcategory: str = "") -> None:
-    """Keep what IPS said about a case, so the next conversation need not ask."""
+                         issue_type: str, subcategory: str = "",
+                         attachment_times: Optional[dict] = None) -> None:
+    """Keep what IPS said about a case, so the next conversation need not ask.
+
+    ``attachment_times`` is None when the notes could not be read: they are then
+    left out, which is what makes the next conversation look them up again.
+    """
     canonical = check_ips_utils.normalise_ips(case_nbr)
     if not canonical or not (subject or description):
         return
-    if _write_case_holder(canonical, CASE_LOOKUP_KEY, {
-            "subject": subject or "",
-            "description": description or "",
-            "issue_type": issue_type or "",
-            # Kept because it is what says which radio the case is about: a
-            # cache hit without it leaves the other-radio guards blind.
-            "subcategory": subcategory or ""}):
+    lookup = {
+        "subject": subject or "",
+        "description": description or "",
+        "issue_type": issue_type or "",
+        # Kept because it is what says which radio the case is about: a
+        # cache hit without it leaves the other-radio guards blind.
+        "subcategory": subcategory or "",
+    }
+    if attachment_times is None:
+        attachment_times = _remembered_attachment_times(canonical)
+    if attachment_times is not None:
+        lookup[ATTACHMENT_TIMES_KEY] = attachment_times
+    if _write_case_holder(canonical, CASE_LOOKUP_KEY, lookup):
         print(f"[ips] kept what IPS said about {canonical}; the next "
               f"conversation about it opens without a lookup")
 
@@ -652,6 +665,48 @@ def remembered_case_lookup(case_nbr) -> dict:
     if not isinstance(found, dict):
         return {}
     return {name: found.get(name) or "" for name in _LOOKUP_FIELDS}
+
+
+def _remembered_attachment_times(case_nbr) -> Optional[dict]:
+    """Attachment name -> issue time for this case; None when never read."""
+    lookup = _case_holder(_load_answers(), case_nbr).get(CASE_LOOKUP_KEY)
+    times = lookup.get(ATTACHMENT_TIMES_KEY) if isinstance(lookup, dict) else None
+    return times if isinstance(times, dict) else None
+
+
+def _folder_spelling(name: str) -> str:
+    """An archive's name the way its extraction folder is spelled."""
+    return str(name or "").strip().replace(" ", "_").lower()
+
+
+def attachment_time_for(log_path, case_nbr) -> str:
+    """The issue time in the note of the attachment this log came out of, or "".
+
+    An archive is extracted into a folder named after it, so one of the log's
+    folders carries the attachment's name -- also when the archive was re-zipped
+    under another name, because the original folder is then inside it. Outermost
+    folder first: what is inside an archive can share a name with another
+    attachment. The first match decides even when its note states no time;
+    another attachment's time is about another capture.
+    """
+    times = _remembered_attachment_times(case_nbr)
+    if not times or not log_path:
+        return ""
+    by_folder = {}
+    for name, stated in times.items():
+        stem, ext = os.path.splitext(str(name))
+        if ext.lower() in _ARCHIVE_EXTS:
+            by_folder[_folder_spelling(stem)] = (name, stated)
+    for folder in re.split(r"[\\/]+", str(log_path))[:-1]:
+        folder = _folder_spelling(folder)
+        # "log (2).zip" is how a browser names a second download of log.zip.
+        match = by_folder.get(folder) or by_folder.get(re.sub(r"_?\(\d+\)$", "", folder))
+        if match:
+            name, stated = match
+            print(f"[ips] this log came from attachment '{name}' of "
+                  f"{case_nbr}; its note says {stated or 'no time'}")
+            return stated or ""
+    return ""
 
 
 def _organize_digest(raw_desc: str, first_ts=None, last_ts=None) -> str:
@@ -1025,6 +1080,10 @@ _ENRICH_TIMEOUT_SEC = 20
 # the backend call really finishes, not when the caller stops waiting.
 _case_lookup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ips-case-lookup")
 _case_lookup_slot = threading.BoundedSemaphore(1)
+# The attachment notes are a second, optional query. On its own worker, so one
+# that hangs costs the notes and not the case row already in hand.
+_attachment_notes_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ips-attachment-notes")
+_ATTACHMENT_NOTES_WAIT_SEC = 8
 #: How long to queue behind a lookup that is already running. Shorter than
 #: _ENRICH_TIMEOUT_SEC so waiting for the slot and then doing the work still
 #: cannot outlast the patience a lookup of its own would have been given.
@@ -1041,8 +1100,18 @@ class CaseLookupUnavailable(Exception):
     """
 
 
+def _read_attachment_times(case_id, passwd) -> dict:
+    """Attachment name -> the issue time its note in the case comments states."""
+    from services.case_info_service import CaseService
+    from utils.etl_utils import issue_time_text_from_description
+
+    _comments, attachment_info = CaseService._get_case_comments_from_snowflake(case_id, passwd)
+    return {name: issue_time_text_from_description(info[1])
+            for name, info in attachment_info.items()}
+
+
 def _lookup_case_facts(canonical: str) -> Optional[dict]:
-    """Snowflake row + classification for a case, cached per process."""
+    """Snowflake row, attachment note times and classification, cached per process."""
     with _case_facts_lock:
         if canonical in _case_facts:
             return _case_facts[canonical]
@@ -1074,7 +1143,8 @@ def _lookup_case_facts(canonical: str) -> Optional[dict]:
             fields = CaseService._get_case_info_from_snowflake(canonical, passwd)
             if not fields:
                 return None
-            _case_id, subject, _env, description, _backend, subcategory = fields
+            case_id, subject, _env, description, _backend, subcategory = fields
+            notes = _attachment_notes_pool.submit(_read_attachment_times, case_id, passwd)
             usage = llm.empty_usage() if llm is not None else None
             classification = None
             if llm is not None:
@@ -1087,7 +1157,15 @@ def _lookup_case_facts(canonical: str) -> Optional[dict]:
                     # Classification is optional. Do not throw away a valid
                     # IPS row just because the second, LLM-based step failed.
                     print(f"[ips] classification for {canonical} unavailable: {e}")
+            try:
+                attachment_times = notes.result(timeout=_ATTACHMENT_NOTES_WAIT_SEC)
+            except Exception as e:
+                notes.cancel()
+                attachment_times = None
+                print(f"[ips] attachment notes for {canonical} unavailable: "
+                      f"{type(e).__name__} {e}")
             return {"fields": fields, "classification": classification,
+                    "attachment_times": attachment_times,
                     "usage": usage, "model": getattr(llm, "model", "") if llm else ""}
         finally:
             _case_lookup_slot.release()
@@ -1193,7 +1271,7 @@ def enrich_attached_case(case_nbr) -> bool:
     remember_case_lookup(canonical, subject, description,
                          (classification or {}).get("issue_type", "")
                          if isinstance(classification, dict) else "",
-                         subcategory)
+                         subcategory, facts.get("attachment_times"))
 
     # The agent reads issue_context on every answer, so updating it is enough;
     # no re-priming, which would reset the conversation.
@@ -1237,7 +1315,8 @@ def prefetch_case_facts(case_nbr) -> None:
         if canonical in _case_facts:
             print(f"[ips] prefetch for {canonical} not needed, already looked up")
             return
-    if remembered_case_lookup(canonical).get("description"):
+    if remembered_case_lookup(canonical).get("description") \
+            and _remembered_attachment_times(canonical) is not None:
         print(f"[ips] prefetch for {canonical} not needed, on file from an "
               f"earlier run")
         return
@@ -1256,7 +1335,7 @@ def prefetch_case_facts(case_nbr) -> None:
                     canonical, subject, description,
                     (classification or {}).get("issue_type", "")
                     if isinstance(classification, dict) else "",
-                    subcategory)
+                    subcategory, facts.get("attachment_times"))
             print(f"[ips] prefetch for {canonical} done: "
                   f"{'IPS returned a row' if facts else 'IPS had no row for it'}")
         except Exception as e:
@@ -1307,6 +1386,9 @@ def enrich_attached_case_if_needed() -> bool:
                                      remembered.get("issue_type", ""))
         print(f"[ips] {canonical} was looked up in an earlier conversation; "
               f"using what is on file instead of asking IPS again")
+        # A case filed before its attachment notes were read: fetch them in the
+        # background. Does nothing when they are already on file.
+        prefetch_case_facts(canonical)
         return True
     print(f"[ips] {canonical} is on the session with nothing filled in; "
           f"looking it up now")

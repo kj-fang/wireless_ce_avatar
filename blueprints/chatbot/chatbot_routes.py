@@ -2043,7 +2043,9 @@ class AgentRoutes:
         # still has to pass the log-range check below like any other source.
         remembered = check_ips_service.remembered_case_facts(
             log_path, ctx.get("case_nbr", ""))
-        if remembered and not issue_times:
+        # Not over an attachment time, though: what was stored may only be the
+        # log's last line, from before the attachment's note could be read.
+        if remembered and not issue_times and not attachment_time:
             issue_times = [t for t in (remembered.get("issue_times")
                                        or [remembered.get("issue_time", "")]) if t]
 

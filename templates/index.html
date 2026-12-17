@@ -1314,7 +1314,7 @@
         .home-card .chatbot-shortcut-links { display: block; text-align: left; }
         .chatbot-shortcut-primary {
             display: grid;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
+            grid-template-columns: minmax(0, 1fr);
             align-items: start;
             gap: 8px;
         }
@@ -1355,9 +1355,20 @@
         .chatbot-log-analysis-options-inner { min-height: 0; overflow: hidden; }
         .chatbot-log-analysis-grid {
             display: grid;
-            grid-template-columns: repeat(4, minmax(0, 1fr));
+            grid-template-columns: repeat(6, minmax(0, 1fr));
             gap: 6px;
             padding-top: 10px;
+        }
+        .chatbot-log-analysis-grid .shortcut-action-wifi,
+        .chatbot-log-analysis-grid .shortcut-action-bluetooth,
+        .chatbot-log-analysis-grid .shortcut-action-linux {
+            grid-column: span 2;
+        }
+        .chatbot-log-analysis-grid .shortcut-action-generic {
+            grid-column: span 2;
+        }
+        .chatbot-log-analysis-grid .shortcut-action-network {
+            grid-column: span 4;
         }
         .chatbot-log-analysis-grid .chatbot-tech-btn {
             width: 100%;
@@ -1383,6 +1394,7 @@
         .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(2) { transition-delay: .03s; }
         .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(3) { transition-delay: .06s; }
         .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(4) { transition-delay: .09s; }
+        .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(5) { transition-delay: .12s; }
         .chatbot-log-analysis-grid .shortcut-action-wifi {
             --action-bg: #4e7773;
             --action-hover: #3f6562;
@@ -1403,6 +1415,14 @@
             --action-hover: #505561;
             --action-shadow: rgba(105, 109, 122, .22);
         }
+        .chatbot-log-analysis-grid .shortcut-action-network {
+            --action-bg: #f7d0cb;
+            --action-hover: #edb9b3;
+            --action-shadow: rgba(80, 46, 51, .18);
+            --action-text: #502e33;
+            gap: 8px;
+            font-size: 12px;
+        }
         .chatbot-log-analysis-grid .chatbot-tech-btn {
             border-color: var(--action-hover);
             color: #fff;
@@ -1415,6 +1435,11 @@
             color: #fff;
             background: var(--action-hover);
             box-shadow: 0 8px 18px var(--action-shadow), inset 0 1px 0 rgba(255, 255, 255, .24);
+        }
+        .chatbot-log-analysis-grid .shortcut-action-network,
+        .chatbot-log-analysis-grid .shortcut-action-network:hover {
+            border-color: #edb9b3;
+            color: #502e33;
         }
         #chatbot-shortcut-links .chatbot-log-analysis-trigger,
         #chatbot-shortcut-links .chatbot-shortcut-primary > a {
@@ -1434,7 +1459,11 @@
         #chatbot-log-analysis-trigger .shortcut-icon,
         #chatbot-shortcut-links .chatbot-shortcut-primary > a .shortcut-icon,
         .chatbot-log-analysis-grid .shortcut-icon { filter: brightness(0) invert(1); }
+        .chatbot-log-analysis-grid .shortcut-action-network .shortcut-icon {
+            filter: brightness(0) saturate(100%) invert(18%) sepia(10%) saturate(1495%) hue-rotate(300deg) brightness(91%) contrast(87%);
+        }
         .home-analysis-unframed .chatbot-log-analysis-grid .chatbot-tech-btn:hover .shortcut-icon { filter: brightness(0) invert(1); }
+        .home-analysis-unframed .chatbot-log-analysis-grid .shortcut-action-network:hover .shortcut-icon { filter: brightness(0) saturate(100%) invert(18%) sepia(10%) saturate(1495%) hue-rotate(300deg) brightness(91%) contrast(87%); }
         @media (prefers-reduced-motion: reduce) {
             .chatbot-log-analysis-options,
             .chatbot-log-analysis-grid .chatbot-tech-btn { transition: none; transform: none; }
@@ -1643,7 +1672,6 @@
                     <img src="{{ url_for('static', filename='lucide-file-text.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">
                     <span>Log Analysis</span>
                 </button>
-                <a href="/nw_analysis/" class="chatbot-tech-btn"><img src="{{ url_for('static', filename='lucide-network.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Network Experience</a>
             </div>
             <div id="chatbot-log-analysis-options" class="chatbot-log-analysis-options" aria-hidden="true" inert>
                 <div class="chatbot-log-analysis-options-inner">
@@ -1652,6 +1680,7 @@
                         <a href="/bt_chatbot/" class="chatbot-tech-btn shortcut-action-bluetooth" aria-label="Bluetooth Log Analysis" title="Bluetooth Log Analysis"><img src="{{ url_for('static', filename='lucide-bluetooth.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Bluetooth</a>
                         <a href="/linux_chatbot/" class="chatbot-tech-btn shortcut-action-linux" aria-label="Linux Log Analysis" title="Linux Log Analysis"><img src="{{ url_for('static', filename='lucide-file-text.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Linux</a>
                         <a href="/generic_chatbot/" class="chatbot-tech-btn shortcut-action-generic" aria-label="Generic Log Analysis" title="Generic Log Analysis"><img src="{{ url_for('static', filename='lucide-file-text.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Generic</a>
+                        <a href="/nw_analysis/" class="chatbot-tech-btn shortcut-action-network" aria-label="Network Experience"><img src="{{ url_for('static', filename='lucide-network.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Network Experience</a>
                     </div>
                 </div>
             </div>

@@ -12,6 +12,7 @@ from .chatbot import bt_chatbot_bp, generic_chatbot_bp, linux_chatbot_bp, log_ch
 from .feedback import feedback_bp
 from .handsfree import handsfree_bp
 from .check_ips import check_ips_bp
+from .download_driver import download_driver_bp
 
 __all__ = [
     "main_bp",
@@ -29,4 +30,5 @@ __all__ = [
     "feedback_bp",
     "handsfree_bp",
     "check_ips_bp",
+    "download_driver_bp",
 ]

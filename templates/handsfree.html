@@ -243,6 +243,25 @@
                                      border-radius: 8px; }
     #draft-chips .chip-label { font-size: 10.5px; font-weight: 650; letter-spacing: 0.08em;
                                text-transform: uppercase; color: var(--faint); margin-right: -3px; }
+    /* ---------- cross-customer early warning (reviewer only) ---------- */
+    #early-warning { display: none; margin-bottom: 12px; padding: 12px 14px; border-radius: 8px;
+                     border: 1px solid var(--border); background: var(--panel2); font-size: 13px; }
+    #early-warning.high   { border-color: var(--bad); }
+    #early-warning.medium { border-color: var(--warn); }
+    #early-warning .ew-head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+    #early-warning .ew-head b { font-size: 14px; }
+    #early-warning .ew-note { color: var(--faint); font-size: 12px; line-height: 1.5; }
+    #early-warning .ew-match { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px;
+                               line-height: 1.55; }
+    #early-warning .ew-cause { margin: 5px 0; }
+    #early-warning .ew-cluster { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px;
+                                 line-height: 1.55; }
+    #early-warning details ul { margin: 4px 0 6px; padding-left: 18px; }
+    #early-warning a { color: var(--fg); font-weight: 600; }
+    #early-warning .ew-ticks { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 5px 0; }
+    #early-warning .ew-ticks .pill { background: var(--field); font-size: 11.5px; }
+    #early-warning .ew-ticks .pill.good { color: var(--good); }
+    #early-warning .ew-ticks .pill.bad { color: var(--bad); }
     details { margin-top: 14px; }
     summary { color: var(--faint); cursor: pointer; font-size: 12.5px; user-select: none;
               transition: color 200ms var(--ease); border-radius: 6px; }
@@ -462,6 +481,9 @@
         </label>
         <label class="server-only" title="Screenshots embedded in IPS comments (or attached to a mail). Unchecked: the AI that reads the case history sees the text descriptions of them only. Checked: it is also given the pictures themselves, each under its comment, so it reads them with the whole case in view (at most 8 per case, the newest comments first). The text descriptions are still made for the checklist and this page. Costs more input tokens on every analysis of a case with screenshots.">
           <input type="checkbox" id="cfg-reader-images"> AI reader sees comment screenshots
+        </label>
+        <label class="server-only" title="Cross-customer early warning. Checked: every night from 22:00 this server copies the wireless IPS cases and customer-found Jira bugs that changed into its own database (the first run reads one year), and every analyzed case is compared with them. When a similar issue is known - same platform or Wi-Fi card, similar test scenario and fail symptom - the reviewer sees it beside the draft. It is never written into the reply. Costs one more AI call per analyzed case, up to four when a similar issue is found (about a minute).">
+          <input type="checkbox" id="cfg-early-warning"> early warning (similar known issues)
         </label>
         <label title="How an approved draft is written into IPS from this PC: rest = the IPS REST API, ui = the IPS web page driven in Chrome (Private-to-Intel only), auto = REST first, the web page if REST cannot post.">Post backend:
           <select id="cfg-backend">
@@ -717,6 +739,7 @@
     <div class="controls">
       <span class="status-line" id="draft-status"></span>
     </div>
+    <div id="early-warning"></div>
     <div id="draft-chips"></div>
     <div class="controls" id="draft-category-row" style="display:none;">
       <span style="color: var(--muted);"
@@ -820,6 +843,7 @@
     document.getElementById('cfg-dry-run').checked = !!cfg.dry_run;
     document.getElementById('cfg-auto-post-fr').checked = !!cfg.auto_post_first_response;
     document.getElementById('cfg-reader-images').checked = !!cfg.reader_sees_images;
+    document.getElementById('cfg-early-warning').checked = !!cfg.early_warning;
     document.getElementById('cfg-backend').value = cfg.post_backend || 'auto';
     document.getElementById('cfg-trial').checked = !!cfg.trial_mode;
     const ldEl = document.getElementById('cfg-latest-driver');
@@ -1064,6 +1088,7 @@
       dry_run: document.getElementById('cfg-dry-run').checked,
       auto_post_first_response: document.getElementById('cfg-auto-post-fr').checked,
       reader_sees_images: document.getElementById('cfg-reader-images').checked,
+      early_warning: document.getElementById('cfg-early-warning').checked,
       post_backend: document.getElementById('cfg-backend').value,
       trial_mode: document.getElementById('cfg-trial').checked,
       latest_driver_manual: document.getElementById('cfg-latest-driver').value.trim(),
@@ -1932,6 +1957,12 @@
         `<td><span class="pill">${esc(it.mode || '')}</span>` +
         (it.trial ? ` <span class="pill warn" title="tuning run on a historical case — cannot be posted">TRIAL</span>` : '') +
         (it.email ? ` <span class="pill" title="${esc('from ' + (it.email.sender_name || it.email.sender_email || '?') + ' · ' + (it.email.subject || ''))}">${it.source === 'email' ? 'email thread' : 'email'}</span>` : '') +
+        (it.early_warning
+          ? ` <span class="pill ${it.early_warning.level === 'high' ? 'bad' : 'warn'}" title="${esc(
+              'A similar issue is known: ' + (it.early_warning.keys || []).join(', ')
+              + ((it.early_warning.customers || []).length
+                  ? ' · other customers: ' + it.early_warning.customers.join(', ') : '')
+              + (it.early_warning.cluster ? ' · ' + it.early_warning.cluster : ''))}">${it.early_warning.cluster ? 'CLUSTER' : 'SIMILAR ISSUE'}</span>` : '') +
         (it.confidence != null ? `<span class="sub" title="Analysis confidence">confidence ${it.confidence}/100</span>` : '') +
         `</td>` +
         `<td><span class="pill dot ${statusCls}">${esc(it.status)}</span>` +
@@ -2051,7 +2082,115 @@
       (b.report.confidence_score > a.report.confidence_score ? b : a));
   }
 
+  // Cross-customer early warning: known issues that look like this case. For
+  // the reviewer only: it names other customers, so it is never part of the
+  // reply text.
+  function renderEarlyWarning(ew) {
+    const el = document.getElementById('early-warning');
+    el.className = '';
+    el.style.display = 'none';
+    if (!ew || !ew.status) return;
+    el.style.display = 'block';
+    if (ew.status !== 'checked') {
+      el.innerHTML = `<span class="ew-note">Early warning: not checked - ${esc(ew.error || ew.status)}</span>`;
+      return;
+    }
+    const matches = ew.matches || [];
+    const ai = ew.checked_by_ai ? '' : ' · compared by wording only, the AI check did not answer';
+    const list = v => (v || []).join(', ');
+    const tick = (label, f) => {
+      const mark = {same: '✓', similar: '≈', different: '✗'}[f.state] || '?';
+      const cls = {same: 'good', similar: 'good', different: 'bad'}[f.state] || '';
+      const known = list(f.known);
+      return `<span class="pill ${cls}" title="${esc('this case: ' + (list(f.new) || 'not known') + '\nknown issue: ' + (known || 'not known'))}">` +
+             `${mark} ${label}${known ? ': ' + esc(known) : ''}</span>`;
+    };
+    const safe = u => /^https:\/\/[a-z0-9.-]+\.(force\.com|atlassian\.net|intel\.com)\//i.test(u || '');
+    // Alike is not the same cause: what the cause check found, with the words
+    // of the case each step stands on.
+    const CAUSE = {confirmed: ['bad', 'same root cause: confirmed'], likely: ['bad', 'same root cause: likely'],
+                   similar: ['warn', 'root cause: not proven'], ruled_out: ['good', 'root cause: probably another one']};
+    const MARK = {seen: '✓', contradicted: '✗'};
+    const cause = m => {
+      const c = m.cause;
+      if (!c || !CAUSE[c.verdict]) return '<div class="ew-note">Root cause not checked.</div>';
+      const k = c.known || {}, part = n => (k[n] || {}).text || '';
+      const origin = {log: 'driver log', engineer: 'comment', reported: 'case text', ai: 'AI log analysis'};
+      const link = (label, text) => `<li>${label}: ${esc(text || 'not recorded')}</li>`;
+      const checks = (c.checks || []).map(x =>
+        `<li>${MARK[x.found] || '?'} ${esc(x.expect)}` +
+        (x.quote ? ` <span class="ew-note">${esc(origin[x.origin] || '')}: “${esc(x.quote)}”</span>`
+                 : ' <span class="ew-note">not shown in this case</span>') + `</li>`).join('');
+      return `<div class="ew-cause"><span class="pill ${CAUSE[c.verdict][0]}">${CAUSE[c.verdict][1]}</span> ${esc(c.because || c.rule)}</div>` +
+        (c.next_check && c.verdict !== 'confirmed' ? `<div>Check next: ${esc(c.next_check)}</div>` : '') +
+        `<details><summary>How this was judged</summary><div>Known issue</div><ul>` +
+        link('Trigger', part('trigger')) + link('Failed first', part('first_fault')) +
+        link('Root cause' + ((k.root_cause || {}).certainty === 'suspected' ? ' (suspected)' : ''), part('root_cause')) +
+        link('Fix', part('fix')) + `</ul><div>If this case has the same cause, it must show</div><ul>${checks}</ul>` +
+        `<div class="ew-note">Rule: ${esc(c.rule)}.</div></details>`;
+    };
+    const row = m =>
+      `<div class="ew-match"><div>` +
+      `<span class="pill ${m.level === 'high' ? 'bad' : m.level === 'medium' ? 'warn' : ''}">${esc(m.level)}</span> ` +
+      (safe(m.url) ? `<a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.key)}</a>` : esc(m.key)) +
+      ((m.also || []).length ? ` (with ${esc(m.also.join(', '))})` : '') +
+      ` · <b>${esc(m.customer || 'customer not named')}</b>` +
+      (m.same_customer === true ? ' (same customer)' : '') +
+      ` · ${esc(m.created || '')} · ${esc(m.subject || '')}</div>` +
+      `<div class="ew-ticks">${tick('platform', m.platform)}${tick('Wi-Fi card', m.card)}` +
+      `${tick('test scenario', m.scenario)}${tick('symptom', m.symptom)}` +
+      (m.cited ? '<span class="pill">named in this case</span>' : '') + `</div>` +
+      (m.why ? `<div>Why: ${esc(m.why)}</div>` : '') +
+      cause(m) +
+      `<div>How it ended: ${esc(m.ending || [m.status, m.resolution].filter(Boolean).join(' · ') || 'not known')}</div></div>`;
+    // Cluster rule: several customers hit it on one platform or driver.
+    const clusterBox = c => {
+      if (!c) return '';
+      const EVENT = {new: 'threshold passed with this case', new_customer: 'a new customer joined: ' + list(c.joined),
+                     grown: 'one more report', known: 'already counted'};
+      const VERDICT = {confirmed: 'same root cause: confirmed', likely: 'same root cause: likely',
+                       similar: 'root cause: not proven', 'this case': 'this case'};
+      const link = r => safe(r.url) ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.key)}</a>` : esc(r.key);
+      const risk = c.at_risk || [];
+      return `<div class="ew-cluster"><div><span class="pill bad">CLUSTER</span> <b>${esc(c.reports)} reports from ` +
+        `${esc((c.customers || []).length)} customers on ${c.kind === 'driver' ? 'driver ' : ''}${esc(c.place)}${c.failure ? ': ' + esc(c.failure) : ''}</b> ` +
+        `(${esc(list(c.customers))}) · first ${esc(c.first)}, ${esc(c.days)} days before this case` +
+        (EVENT[c.event] ? ` · ${esc(EVENT[c.event])}` : '') + `</div>` +
+        (c.why ? `<div>In common: ${esc(c.why)}</div>` : '') +
+        (c.error ? `<div class="ew-note">The AI did not confirm that these are one failure: it did not answer.</div>` : '') +
+        `<div>${risk.length ? 'Not reported yet by, but working on it: ' + risk.slice(0, 8).map(r =>
+            `<b>${esc(r.customer)}</b> (${esc(r.issues)} other issue${r.issues === 1 ? '' : 's'})`).join(', ') +
+            (risk.length > 8 ? ` and ${risk.length - 8} more` : '')
+          : 'Every customer known on it has reported it.'}</div>` +
+        `<details><summary>The ${esc(c.reports)} reports</summary><ul>` + (c.members || []).map(r =>
+          `<li>${esc(r.created)} · ${link(r)}${(r.also || []).length ? ` (with ${esc(list(r.also))})` : ''} · ${esc(r.customer || 'customer not named')} · ${esc(r.subject)} ` +
+          `<span class="ew-note">${esc(VERDICT[r.cause] || 'root cause: not checked')}</span></li>`).join('') +
+        `</ul></details></div>`;
+    };
+    const warned = matches.filter(m => m.level !== 'low'), low = matches.filter(m => m.level === 'low');
+    if (ew.warn) {
+      el.className = ew.level;
+      const others = ew.other_customers || [];
+      el.innerHTML =
+        `<div class="ew-head"><span class="pill ${ew.level === 'high' ? 'bad' : 'warn'}">EARLY WARNING</span>` +
+        `<b>${others.length ? 'Similar issue already reported by ' + esc(others.join(', '))
+            : !warned.length ? 'Several customers report this on the same driver'
+            : warned.every(m => m.same_customer) ? 'Similar issue already known from the same customer' : 'Similar issue already known'}</b></div>` +
+        `<div class="ew-note">For you only, not part of the reply: it names other customers. Compared with ${esc(ew.compared_with)} issues${ai}.</div>` +
+        clusterBox(ew.cluster) + warned.map(row).join('');
+    } else {
+      el.innerHTML = `<span class="ew-note">Early warning: no similar issue on this platform or Wi-Fi card (${esc(ew.compared_with)} issues compared${ai}).</span>`;
+    }
+    if (ew.warn && ew.cause_error) {
+      el.innerHTML += `<div class="ew-note">Root cause not checked: the AI did not answer.</div>`;
+    }
+    if (low.length) {
+      el.innerHTML += `<details><summary>${low.length} similar on another or unknown platform and card</summary>${low.map(row).join('')}</details>`;
+    }
+  }
+
   function renderDraftChips(analysis) {
+    renderEarlyWarning(analysis.early_warning);
     const el = document.getElementById('draft-chips');
     const chips = [];
     const cr = analysis.case_reader || {};

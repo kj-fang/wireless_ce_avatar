@@ -504,6 +504,10 @@ class CaseAnalysis:
                                                        #   (safe source for public fills)
     action_owner: str = ""                             # who acts next: intel | customer | ""
     next_action: str = ""                              # reader's one-sentence next step
+    # Cross-customer early warning (early_warning/): known issues that look like
+    # this one. Names other customers: shown to the reviewer beside the draft,
+    # never written into the draft text. {} = not checked.
+    early_warning: dict = field(default_factory=dict)
     yb_case: bool = False                              # yellow bang / assert issue:
                                                        #   any assert in the log counts
     archive_contents: dict = field(default_factory=dict)  # decompose counts: wifi_wpp,

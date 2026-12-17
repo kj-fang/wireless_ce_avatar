@@ -921,12 +921,37 @@ def maybe_refresh_latest_driver(now: Optional[datetime] = None) -> bool:
         return False
 
 
+def maybe_collect_early_warning(now: Optional[datetime] = None) -> bool:
+    """Server only, setting "early_warning": bring the issue database up to
+    date once a night, shortly before the nightly round (early_warning/
+    collector.py). Reads Snowflake and Jira, opens no Chrome, so it needs no
+    run lock. Never raises. Returns True when a collection ran."""
+    if not can_schedule_here():
+        return False
+    try:
+        if not _store().load_config().get("early_warning"):
+            return False
+        from .early_warning import collector
+        from .early_warning.db import IssueDb
+        db = IssueDb()
+        if not collector.is_due(db, now.replace(tzinfo=None) if now else None):
+            return False
+        from . import server_health
+        with server_health.busy(_store(), "collecting known issues"):
+            print("[handsfree.scheduler] early warning: " + collector.summary(collector.collect(db)))
+        return True
+    except Exception as e:
+        print(f"[handsfree.scheduler] early warning collection failed: {type(e).__name__}: {e}")
+        return False
+
+
 def _tick(now: Optional[datetime] = None) -> bool:
     """One scheduler tick: serve clients' case requests, refresh the latest
     released driver when due, then run the due round when this server owns
     the schedule. Returns True when anything ran."""
     ran = run_requests() > 0
     maybe_refresh_latest_driver(now)       # housekeeping: not a "run"
+    maybe_collect_early_warning(now)
     cfg = _store().load_config()
     if not (cfg.get("auto_check_enabled") and cfg.get("auto_next_run_at")
             and can_schedule_here(cfg) and _runs_here(cfg)):

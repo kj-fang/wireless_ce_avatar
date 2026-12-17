@@ -127,7 +127,7 @@ def _now_iso() -> str:
 
 # Bump when the slim summary written to handsfree_queue_cache.json gains or
 # changes fields: an older cache is then ignored and rebuilt from the files.
-_SUMMARY_VERSION = 3          # 3: email.mailbox (whose Outlook an email draft belongs to)
+_SUMMARY_VERSION = 4          # 4: early_warning (a similar issue is known)
 
 
 _SHARE_RETRIES = 5          # a reader on another PC holds the file open for ~1 s
@@ -311,6 +311,10 @@ class HandsfreeStore:
         # descriptions of them only; on = it is also given the pictures
         # themselves (runner step 2b/3; more input tokens on every run).
         "reader_sees_images": False,
+        # Cross-customer early warning (early_warning/): on = the server collects
+        # IPS cases and Jira bugs every night, and each analysed case is compared
+        # with them; a similar known issue is shown to the reviewer.
+        "early_warning": False,
         # Drafts (and their shared logs) older than this are removed by the
         # nightly cleanup; drafts of closed cases go regardless of age.
         "retention_days": 30,
@@ -993,6 +997,14 @@ class HandsfreeStore:
         slim["log_path"] = str(analysis.get("log_path") or "") if slim["log_dir"] else ""
         slim["action_owner"] = str(analysis.get("action_owner") or "")
         slim["next_action"] = str(analysis.get("next_action") or "")
+        ew = analysis.get("early_warning") or {}
+        cl = ew.get("cluster")
+        slim["early_warning"] = ({"level": ew.get("level"), "customers": ew.get("other_customers") or [],
+                                  "cluster": (f"{cl['reports']} reports from {len(cl['customers'])} customers "
+                                              f"on {cl['place']}" if cl else ""),
+                                  "keys": [m.get("key") for m in ew.get("matches") or []
+                                           if m.get("level") in ("high", "medium")]}
+                                 if ew.get("warn") else None)
         # Where an email-intake draft came from (the page shows the sender).
         email = rec.get("email") or {}
         slim["email"] = ({k: email.get(k, "") for k in

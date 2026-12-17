@@ -280,6 +280,14 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
         except Exception as e:
             print(f"[handsfree] checklist fill failed (continuing): {e}")
 
+    if analysis.mode != "error" and store.load_config().get("early_warning"):
+        from . import early_warning
+        from configs.global_configs import app_config
+        _log_event(f"[{case_nbr}] early warning: comparing with known issues…")
+        analysis.early_warning = early_warning.check_case(
+            analysis, llm=getattr(app_config, "llm_helper", None))
+        _log_event(f"[{case_nbr}] early warning: {early_warning.headline(analysis.early_warning)}")
+
     # The customer-facing overview checklist goes out once per case: later
     # rounds (customer replied, new logs) get targeted asks only.
     analysis.first_response_done = store.first_response_posted(case_nbr)

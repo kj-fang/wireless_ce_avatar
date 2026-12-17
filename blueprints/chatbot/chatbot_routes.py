@@ -143,6 +143,7 @@ from utils.issue_time_ai import (
 )
 from utils.issue_time_utils import (
     format_issue_time,
+    log_time_blocks,
     parse_issue_time_string,
     read_log_time_range,
     validate_issue_time_in_log_range,
@@ -305,6 +306,8 @@ def _log_time_format_note(log_path: str) -> dict:
             "name": fmt.name,
             "note": fmt.describe(first_ts, last_ts),
             "supports_windowing": fmt.supports_windowing,
+            # The UTC offset the log is read on, for a pasted line that names another.
+            "offset": fmt.offset_label,
             # Match the engine's BT policy: BT HCI has dates but still uses
             # the time-of-day window until dated BT slicing is enabled.
             "log_has_date": (fmt.name in LogScopeMixin._DATED_WINDOW_FORMATS
@@ -546,7 +549,7 @@ def _clear_carried_issue_time() -> None:
 
 
 def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
-                              issue_time_str, issue_times):
+                              issue_time_str, issue_times, carried=False):
     """Shift every surfaced time into the LOG frame, and note the customer one.
 
     The picker drives PreScan / Segment-2 against the raw .log content, which
@@ -555,7 +558,8 @@ def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
     CST") lands in customer frame and needs shifting back.
     ``determine_issue_time_frames`` picks which interpretation applies per
     string and returns both frames, so we can also surface a customer-tz
-    annotation for the UI.
+    annotation for the UI. ``carried`` values were converted to the log frame by
+    ``_validate_carried_issue_time``; they only get the annotation.
 
     Returns ``(attachment_time, issue_time_str, issue_times, customer_tz,
     customer_annotations)``.
@@ -587,6 +591,8 @@ def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
                 customer_tz_for_ui = frames["customer_tz"]
             log_dt = frames.get("log_frame") or parsed
             cust_dt = frames.get("customer_frame")
+            if carried and log_dt != parsed:
+                log_dt, cust_dt = parsed, taiwan_to_local(parsed, frames.get("customer_tz"))
             log_str = format_issue_time(log_dt) if log_dt != parsed else s
             if cust_dt and frames.get("customer_tz"):
                 customer_annotations[log_str] = format_issue_time(cust_dt)
@@ -602,7 +608,8 @@ def _align_times_to_log_frame(log_path, first_ts, last_ts, attachment_time,
 
 
 def _guard_times_inside_log_range(first_ts, last_ts, attachment_time,
-                                  issue_time_str, issue_times, carried_present):
+                                  issue_time_str, issue_times, carried_present,
+                                  log_path=""):
     """Final safety net for every auto-filled source, not only the hand-off.
 
     An LLM can choose the wrong date when a log spans midnight; never place
@@ -620,13 +627,15 @@ def _guard_times_inside_log_range(first_ts, last_ts, attachment_time,
     # hand-off carries exactly such a time; its own coverage check allows
     # the same 10 min), while a wrong-date LLM guess is hours or days off.
     grace = timedelta(minutes=10)
+    blocks = log_time_blocks(log_path, first_ts, last_ts) if log_path else [(first_ts, last_ts)]
 
     def _is_inside_log_range(s: str) -> bool:
         parsed, is_time_only = parse_issue_time_string(s)
         return bool(parsed and not is_time_only
-                    and first_ts - grace <= parsed <= last_ts + grace)
+                    and any(a - grace <= parsed <= b + grace for a, b in blocks))
 
     had_auto_candidate = bool(issue_times or attachment_time or issue_time_str)
+    reported = [*issue_times, attachment_time, issue_time_str]
     issue_times = [s for s in issue_times if _is_inside_log_range(s)]
     attachment_time = attachment_time if _is_inside_log_range(attachment_time) else ""
     if issue_times:
@@ -637,6 +646,12 @@ def _guard_times_inside_log_range(first_ts, last_ts, attachment_time,
         # Deterministic log-latest fallback is already safe.
         pass
     elif carried_present or had_auto_candidate:
+        dates = [parse_issue_time_string(s) for s in reported]
+        if any(dt and not clock and first_ts <= dt <= last_ts for dt, clock in dates):
+            return attachment_time, "", issue_times, True, (
+                "The auto-detected issue time was not used because the selected "
+                "log has no lines at that time. Please confirm the issue time."
+            )
         return attachment_time, "", issue_times, True, (
             "The auto-detected issue time was not used because it is outside "
             f"the selected log range ({format_issue_time(first_ts)} to "
@@ -2067,7 +2082,8 @@ class AgentRoutes:
         if self.profile.customer_timezone:
             (attachment_time, issue_time_str, issue_times,
              customer_tz_for_ui, customer_annotations) = _align_times_to_log_frame(
-                log_path, first_ts, last_ts, attachment_time, issue_time_str, issue_times)
+                log_path, first_ts, last_ts, attachment_time, issue_time_str, issue_times,
+                carried=carried_present)
             payload.update({
                 "attachment_time": attachment_time,
                 "issue_time": issue_time_str,
@@ -2086,6 +2102,10 @@ class AgentRoutes:
                 # is known — the frontend then falls back to the label's
                 # standard offset.
                 "customer_iana": to_iana_timezone(customer_tz_for_ui) if customer_tz_for_ui else "",
+                # Where the log has lines, so a time typed in the chat box can be
+                # recognised as the customer's clock and converted.
+                "log_time_blocks": [[format_issue_time(a), format_issue_time(b)]
+                                    for a, b in log_time_blocks(log_path, first_ts, last_ts)],
             })
 
         # Final safety net, for every profile: never put an auto-filled time
@@ -2095,7 +2115,7 @@ class AgentRoutes:
         (attachment_time, issue_time_str, issue_times,
          range_blocked, range_warning) = _guard_times_inside_log_range(
             first_ts, last_ts, attachment_time, issue_time_str, issue_times,
-            carried_present)
+            carried_present, log_path if self.profile.customer_timezone else "")
         payload.update({
             "attachment_time": attachment_time,
             "issue_time": issue_time_str,

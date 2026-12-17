@@ -28,9 +28,10 @@
 
         (async () => {
             let chosen = '';
+            let ctxData = null;
             try {
                 const ctxRes = await fetch(`${this.api}/get_issue_context`);
-                const ctxData = await ctxRes.json();
+                ctxData = await ctxRes.json();
                 const times = Array.isArray(ctxData && ctxData.issue_times)
                     ? ctxData.issue_times.filter(Boolean)
                     : [];
@@ -44,6 +45,7 @@
             // A newer setLog() (or anything that re-loaded a log) started after
             // us → abandon, we'd be writing a stale time.
             if (ctx.logGen !== window.__setLogGen) return;
+            this._onIssueContextLoaded(ctxData || {});   // timezone of THIS log
             if (chosen && typeof setIssueTimeFromString === 'function'
                     && setIssueTimeFromString(chosen)) {
                 // Auto-detected time is applied immediately (the old
@@ -64,6 +66,10 @@
         window.__customerAnnotations = contextData.customer_annotations || {};
         window.__customerTzLabel = contextData.customer_tz || '';
         window.__customerIana = contextData.customer_iana || '';
+        window.__logTimeBlocks = {
+            path: (document.getElementById('log-path-input') || {}).value,
+            blocks: contextData.log_time_blocks || [],
+        };
         if (typeof populateCustomerAnnotation === 'function') {
             populateCustomerAnnotation();
         }

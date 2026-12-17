@@ -641,6 +641,7 @@ class WifiLogAgentSystem(
         self._driver_init_lines: List[str] = []
         self._issue_time_window_lines: List[str] = []
         self._scoped_log_lines: List[str] = []  # merged segments for skill filtering
+        self._scoped_for = None  # (issue time, ± minutes) those segments were cut for
 
         if skills:
             # Use pre-loaded skills passed in (e.g. from LLM_helper.skills)

@@ -15,6 +15,7 @@ model name) so the logic is unit-testable in isolation.
 """
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -1786,6 +1787,8 @@ def determine_issue_time_frames(
     UI, while the picker keeps the log-frame value for PreScan.
 
     Frame detection priority (trust the customer first):
+      0. When the decoded log is given and only one interpretation falls where
+         it has lines, take that one.
       1. If the *customer* interpretation is plausible against any available
          anchor (input ≈ folder ts, or its log-frame shift sits in the log
          range), lock it in — even if the log interpretation also fits.
@@ -1904,6 +1907,16 @@ def determine_issue_time_frames(
         "source_frame": "log",
     }
 
+    # 0) Only one interpretation has log lines near it: that one is right.
+    log_file = next((str(p) for p in folder_paths if os.path.isfile(str(p))), "")
+    if have_range and log_file:
+        from utils.issue_time_utils import log_time_blocks
+        grace = timedelta(minutes=10)
+        blocks = log_time_blocks(log_file, log_first_ts, log_last_ts)
+        has_a, has_b = (any(a - grace <= dt <= b + grace for a, b in blocks)
+                        for dt in (log_a, log_b))
+        if has_a != has_b:
+            return customer_result if has_a else log_result
     # 1) Trust the customer interpretation whenever it's plausible.
     if plausible_a:
         return customer_result

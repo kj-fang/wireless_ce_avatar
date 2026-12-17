@@ -40,6 +40,20 @@ class LogScopeMixin:
         )
         return raw if isinstance(raw, int) and raw >= 0 else default
 
+    def _issue_window_changed(self) -> bool:
+        """True when the issue time is not the one the scoped lines were cut for."""
+        return bool(self.issue_time and self._scoped_for
+                    and self._scoped_for != (self.issue_time, self._effective_issue_window()))
+
+    def _drop_scope_caches(self) -> None:
+        """Forget what was filtered from the previous scoped lines."""
+        self._filter_cache_by_skill = {}
+        self._detail_cache = {}
+        self._detail_query_seen = set()
+        self._assembled_entries_by_key = {}
+        self._assembled_entries_no_ts = {}
+        self._assembled_log_text = ""
+
     def _ensure_raw_log_cache(self) -> Optional[str]:
         """Load raw log once per current log path and keep it in memory."""
         if not self.current_log_path:
@@ -57,18 +71,14 @@ class LogScopeMixin:
             self._original_wrapped_lines = {}
             self._raw_log_line_number_lookup = None
             # A different file means all derived caches are stale.
-            self._filter_cache_by_skill = {}
-            self._detail_cache = {}
-            self._detail_query_seen = set()
+            self._drop_scope_caches()
             self._chat_rules_injected_skills = set()
-            self._assembled_entries_by_key = {}
-            self._assembled_entries_no_ts = {}
-            self._assembled_log_text = ""
             self._filter_export_counter = 0
             self._driver_init_count = 0
             self._driver_init_lines = []
             self._issue_time_window_lines = []
             self._scoped_log_lines = []
+            self._scoped_for = None
             # Date-format detection is per-file — invalidate explicitly so a
             # subsequent _log_has_date() call re-runs on the freshly loaded
             # content. (_log_has_date already keys its own cache on the raw
@@ -590,6 +600,7 @@ class LogScopeMixin:
                 seen_ids.add(lid)
                 merged.append(line)
         self._scoped_log_lines = merged
+        self._scoped_for = (self.issue_time, _win)
 
         overlap = len(self._driver_init_lines) + len(seg2_lines) - len(merged)
         print(

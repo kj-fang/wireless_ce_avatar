@@ -104,6 +104,59 @@ def dedup_by_capture_signature(file_paths):
     return [chosen[sig] for sig in order]
         
 
+def _member_path(extract_to, name):
+    """Path of an archive member under extract_to, or None if it is unsafe."""
+    filename = name.strip().replace('/', os.sep)
+    # Prevent zip-slip / absolute-path extraction
+    if os.path.isabs(filename) or filename.startswith('..' + os.sep) or ('..' + os.sep) in filename:
+        return None
+    dst_path = os.path.normpath(os.path.join(extract_to, filename))
+    extract_root = os.path.normcase(os.path.abspath(extract_to))
+    dst_abs = os.path.normcase(os.path.abspath(dst_path))
+    if not (dst_abs == extract_root or dst_abs.startswith(extract_root + os.sep)):
+        return None
+    return to_long_path(dst_path)
+
+
+def _fix_autolog_name(path):
+    """Fix a legacy typo in some autologger builds."""
+    return path.replace("AutoLoggParser", "AutoLogParser")
+
+
+def _unpacked_state(file_path, extract_to):
+    """(True when every file in the archive is already under extract_to,
+    [paths of its files that the BT parser has split]).
+
+    Nested archives share one folder with the archive they came in, so a
+    non-empty folder does not show that this one was unpacked. The BT parser
+    renames an .etl it has split to .etl.split; that counts as present.
+    Only extract_archive applies _fix_autolog_name (py7zr and the 7-Zip CLI keep
+    the original name), so either name counts.
+    """
+    lower_path = file_path.lower()
+    try:
+        if lower_path.endswith('.zip'):
+            with zipfile.ZipFile(file_path) as archive:
+                names = archive.namelist()
+        elif lower_path.endswith('.rar'):
+            with rarfile.RarFile(file_path) as archive:
+                names = archive.namelist()
+        else:
+            with py7zr.SevenZipFile(file_path, mode='r') as archive:
+                names = archive.getnames()
+    except Exception as e:
+        print(f"Cannot list {file_path}, unpacking it again: {e}")
+        return False, []
+    # extract_archive does not create empty folders, so folder entries are left out.
+    paths = [_member_path(extract_to, n) for n in names if not n.endswith('/')]
+    names = [(p, _fix_autolog_name(p)) for p in paths if p]
+    done = all(any(os.path.exists(c) or os.path.exists(c + '.split') for c in pair)
+               for pair in names)
+    split = [c for pair in names for c in set(pair)
+             if os.path.exists(c + '.split') and not os.path.exists(c)]
+    return done, split
+
+
 def extract_archive(archive, extract_to, progress_cb=None, cancel_event=None):
     """Extract archive contents to target directory.
 
@@ -130,22 +183,11 @@ def extract_archive(archive, extract_to, progress_cb=None, cancel_event=None):
             raise ExtractionCancelled()
 
         filename = member.filename.strip().replace('/', os.sep)
-        # Prevent zip-slip / absolute-path extraction
-        if os.path.isabs(filename) or filename.startswith('..' + os.sep) or ('..' + os.sep) in filename:
+        dst_path = _member_path(extract_to, member.filename)
+        if dst_path is None:
             print(f"Skipping suspicious archive member path: {member.filename!r}")
             continue
-
-        dst_path = os.path.normpath(os.path.join(extract_to, filename))
-        extract_root = os.path.normcase(os.path.abspath(extract_to))
-        dst_abs = os.path.normcase(os.path.abspath(dst_path))
-        if not (dst_abs == extract_root or dst_abs.startswith(extract_root + os.sep)):
-            print(f"Skipping suspicious archive member path: {member.filename!r}")
-            continue
-        dst_path = to_long_path(dst_path)
-
-        # Fix a legacy typo in some autologger builds
-        if "AutoLoggParser" in dst_path:
-            dst_path = dst_path.replace("AutoLoggParser", "AutoLogParser")
+        dst_path = _fix_autolog_name(dst_path)
 
         dst_dir = os.path.dirname(dst_path)
         try:
@@ -244,9 +286,22 @@ def unzip_file(file_path, extract_to, already_downloaded, progress_cb=None, canc
     cancel_event: optional threading.Event forwarded to extract_archive for
                   per-file cancellation of .zip/.rar-fallback extraction.
     """
-    if already_downloaded and len(os.listdir(extract_to)) > 0:
-        return extract_to
-    
+    split = []
+    if already_downloaded:
+        done, split = _unpacked_state(file_path, extract_to)
+        if done:
+            return extract_to
+    try:
+        return _unpack(file_path, extract_to, progress_cb, cancel_event)
+    finally:
+        # Unpacking the missing files also brought these back; the BT parser
+        # would split them again.
+        for path in split:
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def _unpack(file_path, extract_to, progress_cb, cancel_event):
     lower_path = file_path.lower()
     unrar_tool = os.path.abspath(
         os.path.join(os.path.dirname(__file__), '..', 'services', 'UnRAR', 'UnRAR.exe')

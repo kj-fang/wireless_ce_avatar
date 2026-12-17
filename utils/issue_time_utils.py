@@ -15,6 +15,7 @@ canonical strings + log-file-based fallback.
 import os
 import re
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Optional, Tuple
 
 from utils import log_time_format
@@ -50,7 +51,7 @@ _FULL_FORMATS = (
 # 24-hour first so "04:45" / "04:45:00" keep their existing meaning; the 12-hour
 # `%p` variants only match when an explicit AM/PM is present (e.g. "04:45 PM").
 _TIME_ONLY_FORMATS = (
-    "%H:%M:%S", "%H:%M",
+    "%H:%M:%S.%f", "%H:%M:%S", "%H:%M",
     "%I:%M:%S %p", "%I:%M %p", "%I:%M:%S%p", "%I:%M%p",
 )
 
@@ -63,7 +64,7 @@ def parse_issue_time_string(s: str) -> Tuple[Optional[datetime], bool]:
     """Parse a strict issue-time string.
 
     Returns (datetime, is_time_only). When `is_time_only` is True the string
-    only carried HH:MM[:SS] and the date portion of the returned datetime is
+    only carried HH:MM[:SS[.mmm]] and the date portion of the returned datetime is
     `datetime.min.date()` — callers should align it with a real log date.
     Returns (None, False) when nothing parses.
     """
@@ -129,6 +130,47 @@ def read_log_time_range(log_path: str) -> Tuple[Optional[datetime], Optional[dat
     except Exception as e:
         print(f"[issue_time] read_log_time_range failed for {log_path}: {e}")
     return first_ts, last_ts
+
+
+# A log can stay silent for days between two captures appended to one file, so
+# its first/last timestamps do not show which times it covers.
+LOG_GAP = timedelta(minutes=20)
+
+
+@lru_cache(maxsize=16)
+def _log_blocks(log_path: str, _mtime_ns: int, _size: int) -> tuple:
+    fmt = log_time_format.detect(log_path)
+    if not fmt.has_absolute_time:
+        return ()
+    seconds = set()
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            dt = fmt.parse(line)
+            if dt:
+                seconds.add(dt.replace(microsecond=0))
+    blocks = []
+    for dt in sorted(seconds):
+        if blocks and dt - blocks[-1][1] <= LOG_GAP:
+            blocks[-1][1] = dt
+        else:
+            blocks.append([dt, dt])
+    return tuple((a, b + timedelta(seconds=1)) for a, b in blocks)
+
+
+def log_time_blocks(log_path: str, first_ts: Optional[datetime] = None,
+                    last_ts: Optional[datetime] = None) -> list:
+    """[(start, end)] of the stretches the log has lines in, split where it is
+    silent for more than LOG_GAP. Falls back to the given first/last range when
+    the file cannot be read."""
+    blocks = ()
+    try:
+        st = os.stat(log_path)
+        blocks = _log_blocks(log_path, st.st_mtime_ns, st.st_size)
+    except Exception as e:
+        print(f"[issue_time] log_time_blocks failed for {log_path}: {e}")
+    if blocks:
+        return list(blocks)
+    return [(first_ts, last_ts)] if first_ts and last_ts else []
 
 
 def _customer_timezone_for(log_path: str) -> str:
@@ -219,6 +261,11 @@ def validate_issue_time_in_log_range(
             "value could not be converted to the log's clock."
         )
 
+    blocks = log_time_blocks(log_path, first_ts, last_ts)
+
+    def _has_lines(dt: datetime) -> bool:
+        return any(a - LOG_GAP / 2 <= dt <= b + LOG_GAP / 2 for a, b in blocks)
+
     if is_time_only:
         if not first_ts or not last_ts:
             return None, first_ts, last_ts, (
@@ -242,6 +289,9 @@ def validate_issue_time_in_log_range(
                 candidate = local_to_taiwan(candidate, customer_tz) or candidate
             if first_ts <= candidate <= last_ts:
                 candidates.append(candidate)
+        with_lines = [c for c in candidates if _has_lines(c)]
+        if with_lines or not log_in_customer_clock:
+            candidates = with_lines
         if not candidates:
             return None, first_ts, last_ts, (
                 "The carried issue clock does not occur inside the selected log range."
@@ -254,6 +304,12 @@ def validate_issue_time_in_log_range(
     if first_ts and last_ts and not (first_ts <= parsed <= last_ts):
         return None, first_ts, last_ts, (
             "The carried issue time is outside the selected log range." + unverified
+        )
+    # Only a decoded Wi-Fi log: there, silence can mean a wrong clock. A Linux or
+    # BT log needs no conversion and is often quiet for hours.
+    if blocks and not log_in_customer_clock and not _has_lines(parsed):
+        return None, first_ts, last_ts, (
+            "The selected log has no lines at the carried issue time." + unverified
         )
 
     return parsed, first_ts, last_ts, ""

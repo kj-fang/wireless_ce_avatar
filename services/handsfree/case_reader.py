@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 # Caps so a comment-heavy case can't blow the prompt.
@@ -157,6 +158,34 @@ _MINUTE_TIME_RES = (
 def has_minute_precision(value: str) -> bool:
     s = str(value or "")
     return any(r.search(s) for r in _MINUTE_TIME_RES)
+
+
+_CAPTURE_STAMP_RE = re.compile(r"\d{2}-\d{2}-\d{4}_\d{2}-\d{2}-\d{2}")
+
+
+def date_clock_times(times: list, source_text: str) -> list:
+    """Give clock-only times the date of the WRT capture named with them.
+
+    A comment such as "TPL-X_16-11-2026_14-29-45_220.zip 11:34:28.450" states the
+    date in the capture name, in the customer's clock like the times. Unchanged
+    when the text names no capture, or more than one."""
+    from utils.issue_time_utils import format_issue_time, parse_issue_time_string
+    stamps = {parse_issue_time_string(s)[0] for s in _CAPTURE_STAMP_RE.findall(source_text or "")}
+    stamps.discard(None)
+    if len(stamps) != 1:
+        return times
+    stamp = stamps.pop()
+    out = []
+    for t in times:
+        dt, clock_only = parse_issue_time_string(t)
+        if dt is not None and clock_only:
+            dt = datetime.combine(stamp.date(), dt.time())
+            # 23:50 with a capture at 00:10 is the evening before.
+            if stamp < dt and stamp - (dt - timedelta(days=1)) <= timedelta(hours=12):
+                dt -= timedelta(days=1)
+            t = format_issue_time(dt)
+        out.append(t)
+    return out
 
 
 ACTION_OWNER_LABELS = {"intel": "Intel (case owner)", "customer": "customer"}
@@ -536,6 +565,13 @@ def read_case_history(llm, *, subject: str, description: str,
     vague = [t for t in raw_times if t not in times]
     if vague:
         print(f"[handsfree.case_reader] ignored vague issue time(s): {vague}")
+    # "comment #N" counts the rows _format_comments showed.
+    source = re.search(r"#\s*(\d+)", str(res.get("issue_time_source") or ""))
+    rows = _normalize_comments(comments)[-_MAX_COMMENTS:]
+    if source and 1 <= int(source[1]) <= len(rows):
+        times = date_clock_times(times, rows[int(source[1]) - 1]["text"])
+    elif not source:
+        times = date_clock_times(times, description)
 
     # Normalize the completeness assessment: known items only, deduped,
     # reasons capped. Tolerates bare-string entries ("repro_steps").

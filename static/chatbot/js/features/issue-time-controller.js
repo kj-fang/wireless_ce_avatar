@@ -616,26 +616,86 @@
         // Seconds are optional so incomplete clock times like "23:21" are
         // detected too; the missing second defaults to 0 and the date is
         // borrowed from the loaded log when the user reviews the popup.
-        const re = /\b(\d{1,2}):([0-5]?\d)(?::([0-5]?\d))?(?:\.(\d{1,3}))?\b/g;
+        // The neighbours are checked so a MAC or PCI address is not a time.
+        const re = /(?<![:0-9A-SU-Za-z])(\d{1,2}):([0-5]?\d)(?::([0-5]?\d))?(?:\.(\d{1,9}))?(?!:?\d|:[A-Fa-f])(?:\s*([AaPp])\.?[Mm]\b)?/g;
         const out = [];
         const seen = new Set();
         let m;
+        let prev = null;
         while ((m = re.exec(text)) !== null) {
-            const H = parseInt(m[1], 10);
+            let H = parseInt(m[1], 10);
             const M = parseInt(m[2], 10);
             const S = m[3] != null ? parseInt(m[3], 10) : 0;
             if (H > 23 || M > 59 || S > 59) continue;
-            const key = `${H}:${M}:${S}.${m[4] || ''}`;
+            if (m[5] && H >= 1 && H <= 12) H = (H % 12) + (/p/i.test(m[5]) ? 12 : 0);
+            // Skip the offset of an ISO time ("...T01:24:56-07:00"), or it would be
+            // read as a second time.
+            const iso = text.slice(re.lastIndex).match(/T$/.test(text.slice(0, m.index))
+                ? /^(?:Z|[+-]\d{2}:?\d{2}(?![:\d]))/ : /^\+\d{2}:?\d{2}(?![:\d])/);
+            if (iso) re.lastIndex += iso[0].length;
+            // Its own date, or the date of the time it is listed after
+            // ("11/13/2026 20:50:10 and 20:52:00").
+            const listed = prev && /^[\s,;&]*(?:and|to|-)?\s*$/i.test(text.slice(prev.end, m.index));
+            const date = _dateNextToTime(text.slice(0, m.index), text.slice(re.lastIndex))
+                || (listed ? prev.date : null);
+            prev = { end: re.lastIndex, date };
+            const ms = m[4] != null ? parseInt(m[4].padEnd(3, '0').slice(0, 3), 10) : null;
+            const key = [date && [date.year, date.month, date.day], H, M, S, ms].join(':');
             if (seen.has(key)) continue;
             seen.add(key);
-            out.push({
-                hh: H, mm: M, ss: S,
-                ms: m[4] != null ? parseInt(m[4], 10) : null,
-                raw: m[0], index: m.index,
-            });
+            let t = { ...(date || {}), hh: H, mm: M, ss: S, ms };
+            // A log can start on one offset and end on another; it is read on the last.
+            const logOffset = this.strategy._logUtcOffset();
+            if (iso && date && logOffset) {
+                const min = (o) => (o === 'Z' ? 0 : (o[0] === '-' ? -1 : 1) * (+o.slice(1, 3) * 60 + +o.slice(-2)));
+                t = _msToRow(_rowToMs(t) + (min(logOffset) - min(iso[0])) * 60000, ms);
+                t.inLogClock = true;
+            }
+            out.push({ ...t, raw: m[0], index: m.index });
         }
         return out;
     };
+
+    const _rowToMs = (t) => Date.UTC(t.year, t.month - 1, t.day, t.hh, t.mm, t.ss || 0);
+
+    function _msToRow(ms, msec) {
+        const d = new Date(ms);
+        return {
+            year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(),
+            hh: d.getUTCHours(), mm: d.getUTCMinutes(), ss: d.getUTCSeconds(), ms: msec,
+        };
+    }
+
+    // The date written directly before a time, or after it with "on". A year
+    // left out ("Feb 20 01:24:56", logcat "02-20 01:24:56") stays open and is
+    // filled from the log.
+    function _dateNextToTime(before, after) {
+        const gap = '[\\sT_,-]*(?:(?:at|around|@)\\s*)*$';
+        const num = '(\\d{1,4})([-/])(\\d{1,2})\\2(\\d{1,4})';
+        const mon = '\\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?\\s+(\\d{1,2})(?:,?\\s+(\\d{4}))?';
+        let m = before.match(new RegExp('(?<!\\d)' + num + gap, 'i'))
+            || after.match(new RegExp('^\\s*on\\s+' + num, 'i'));
+        let date = null;
+        if (m) {
+            const [a, b, c] = [+m[1], +m[3], +m[4]];
+            if (m[1].length === 4) date = { year: a, month: b, day: c };
+            else if (m[4].length !== 4) return null;
+            // MM/DD/YYYY; a WRT folder name writes DD-MM-YYYY.
+            else if (b > 12 || (a <= 12 && m[2] === '/')) date = { year: c, month: a, day: b };
+            else date = { year: c, month: b, day: a };
+        } else {
+            m = before.match(new RegExp(mon + gap, 'i')) || after.match(new RegExp('^\\s*on\\s+' + mon, 'i'));
+            const logcat = !m && before.match(/(?<![\d/-])(\d{2})-(\d{2}) $/);
+            if (logcat) date = { month: +logcat[1], day: +logcat[2] };
+            else if (!m) return null;
+            else date = {
+                month: 1 + 'janfebmaraprmayjunjulaugsepoctnovdec'.indexOf(m[1].toLowerCase()) / 3,
+                day: +m[2],
+            };
+            if (m && m[3]) date.year = +m[3];
+        }
+        return date.month >= 1 && date.month <= 12 && date.day >= 1 && date.day <= 31 ? date : null;
+    }
 
     IssueTimeController.prototype._getReferenceDateForCapture = function () {
         const num = (id) => {
@@ -991,6 +1051,8 @@
     window._readEitRow = (...args) => window.issueTimeController._readEitRow(...args);
     window._formatEitRowString = (...args) => window.issueTimeController._formatEitRowString(...args);
     window._readPrimaryIssueTime = (...args) => window.issueTimeController._readPrimaryIssueTime(...args);
+    window._rowToMs = _rowToMs;
+    window._msToRow = _msToRow;
     window._parseCanonicalToRow = (...args) => window.issueTimeController._parseCanonicalToRow(...args);
     window.suggestIssueTimesWithAI = (...args) => window.issueTimeController.suggestIssueTimesWithAI(...args);
     window.openLlmTimeConsent = (...args) => window.issueTimeController.openLlmTimeConsent(...args);

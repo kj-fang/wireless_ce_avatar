@@ -559,5 +559,33 @@ class InBeacon(_Base):
             self.assertEqual(collect.call_count, 2)
 
 
+class TestMode(_Base):
+    """tools/early_warning_test_mode.py: works on copies, posts nothing."""
+
+    def test_prepare(self):
+        from tools import early_warning_test_mode as mode
+        self.db.upsert([KNOWN])
+        env, count = mode.prepare(self.db.path)
+        self.assertEqual(count, 1)
+        folder = self.db.path.parent / "test_mode"
+        self.assertEqual(env["INTELAVATAR_HANDSFREE_DIR"], str(folder / "handsfree"))
+        IssueDb(folder / "issues.db").upsert([OTHER_HW])
+        self.assertIsNone(self.db.get(OTHER_HW["key"]))         # the real one is left alone
+
+        from services.handsfree.queue import HandsfreeStore
+        store = HandsfreeStore(folder / "handsfree")
+        store.save_config({"dry_run": False, "trial_mode": False})
+        mode.prepare(self.db.path)                              # on again at every start
+        cfg = HandsfreeStore(folder / "handsfree").load_config()
+        self.assertEqual((cfg["dry_run"], cfg["trial_mode"], cfg["early_warning"]), (True, True, True))
+
+    def test_running_avatar_is_left_alone(self):
+        from tools import early_warning_test_mode as mode
+        with mock.patch("utils.instance_utils.check_already_running", return_value={"url": "u"}), \
+                mock.patch.object(mode, "prepare") as prepare, mock.patch("builtins.print"):
+            self.assertEqual(mode.main(), 1)
+        prepare.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

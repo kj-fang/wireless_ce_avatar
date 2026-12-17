@@ -273,13 +273,13 @@ def _fill_from_remembered_case(context: dict, log_path: str = "") -> dict:
 def resolved_issue_time_for(log_path: str, attachment_time: str) -> str:
     """
     Session-level cache for the canonical sidebar-prefill issue_time.
-    Mirrors `_attachment_time_cache`: keyed by log_path so reloading a
-    different log naturally invalidates. Lets /get_issue_context return
+    Keyed by log_path and attachment_time, so a different log, or an attachment
+    note that is read later, naturally invalidates. Lets /get_issue_context return
     the same value prime_with_context resolved without re-reading the
     log file's first/last timestamps every time.
     """
     cache = session.get("_resolved_issue_time_cache") or {}
-    cache_key = log_path or "__nolog__"
+    cache_key = f"{log_path or '__nolog__'}|{attachment_time or ''}"
     if cache_key in cache:
         return cache[cache_key]
     dt, _ = resolve_issue_time(attachment_time, log_path)

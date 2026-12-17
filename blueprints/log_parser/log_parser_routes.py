@@ -1128,6 +1128,22 @@ def open_local_analysis():
     # browser connects to the /sendto-progress Socket.IO namespace.
     session['sendto_pending_path'] = source_path
 
+    # CLI -s 001/002 flow (see services/cli_auto_analysis.py): -i/-s/-q/-t/-d
+    # reach here as extra query params on the same open_local_analysis URL the
+    # plain SendTo flow uses. A plain SendTo call never sets cli_service, so
+    # it falls through to the existing extension-based behavior unchanged.
+    cli_service = (request.args.get('cli_service') or '').strip().lower()
+    if cli_service in ('wifi', 'bt'):
+        session['cli_service'] = cli_service
+        session['cli_question'] = (request.args.get('cli_question') or '').strip()
+        session['cli_issue_time'] = (request.args.get('cli_issue_time') or '').strip()
+        session['cli_dest'] = (request.args.get('cli_dest') or '').strip()
+    else:
+        session.pop('cli_service', None)
+        session.pop('cli_question', None)
+        session.pop('cli_issue_time', None)
+        session.pop('cli_dest', None)
+
     # Nobody typed a case number on the way in -- Send To is a right-click in
     # Explorer -- so the page asks before it emits start_sendto. A path that
     # already names its case answers the question without interrupting anyone.
@@ -1143,9 +1159,17 @@ def open_local_analysis():
         except ValueError:
             pass
 
+    # -s 001/002 CLI flow only: never show this modal -- there's no one to
+    # answer it. Not persisted (unlike check_ips_service.attach() above,
+    # which still runs normally when the path names a case): a later,
+    # genuinely manual SendTo of the same file still gets the real prompt.
+    ips_state = check_ips_service.prompt_state(source_path)
+    if cli_service in ('wifi', 'bt'):
+        ips_state = {**ips_state, 'needs_ips': False}
+
     return render_template('sendto_transmission.html',
                            filename=original_name,
-                           ips_state=check_ips_service.prompt_state(source_path))
+                           ips_state=ips_state)
 
 
 @log_parser_bp.route('/navigate_existing_browser', methods=['POST'])
@@ -1590,7 +1614,13 @@ def register_socketio_handlers(socketio):
         # 428 interception that guards every other entry point, so the refusal
         # is repeated here. The pending path is deliberately left in the
         # session: this is the one error the user can act on and retry.
-        if check_ips_service.needs_ips(source_path):
+        # -s 001/002 CLI flow only: never block here -- there's no one to
+        # answer the prompt. A case already derivable from the file's path
+        # (open_local_analysis's existing derive_ips_from_path, above) is
+        # unaffected; this only lifts the block when nothing could be
+        # derived. Nothing is recorded, so a later, genuinely manual SendTo
+        # of the same file still prompts normally.
+        if not session.get('cli_service') and check_ips_service.needs_ips(source_path):
             socketio.emit('sendto_error',
                           {'message': 'Enter the IPS case number for this log '
                                       'before the analysis starts.'},
@@ -1643,45 +1673,65 @@ def _run_sendto_in_background(socketio, client_sid, source_path: str):
         emit_progress(5, f'File validated: {original_name}')
         time.sleep(0.5)
 
-        # ── Determine file type and emit appropriate pre-step message ────────
-        if file_lower.endswith('.dmp'):
-            emit_progress(10, 'BSOD dump detected. Copying to shared folder…')
-        elif file_lower.endswith(('.zip', '.7z', '.rar')):
-            emit_progress(10, 'Archive detected. Extracting…')
-        elif file_lower.endswith('.log'):
-            emit_progress(10, 'Log file detected. Preparing chatbot…')
-        elif file_lower.endswith('.hci.txt'):
-            emit_progress(10, 'Bluetooth log detected. Preparing Bluetooth chatbot…')
-        elif _is_bt_etl(source_path):
-            emit_progress(10, 'Bluetooth ETL detected. Starting HCI decode…')
-        elif _is_fw_etl(source_path):
-            emit_progress(10, 'FW ETL detected. Preparing…')
-        else:
-            emit_progress(10, 'Wi-Fi ETL file detected. Starting WPP/DDD parser…')
-        time.sleep(0.5)
-        # ── Intercept wpp_log events and forward to /sendto-progress ─────────
-        # Temporarily monkey-patch the socketio emit for wpp_log so the
-        # detail log on the waiting page also shows ETL sub-step output.
-        _orig_emit = socketio.emit
-
-        def _forwarding_emit(event, data=None, **kwargs):
-            _orig_emit(event, data, **kwargs)
-            if event == 'wpp_log' and isinstance(data, dict):
-                _emit_sendto(socketio, client_sid, 'sendto_wpp_log', data)
-            elif event == 'wpp_error' and isinstance(data, dict):
-                _emit_sendto(socketio, client_sid, 'sendto_wpp_error', data)
-
-        socketio.emit = _forwarding_emit
-
-        try:
-            emit_progress(15, 'Processing file…')
+        cli_service = session.get('cli_service')
+        if cli_service:
+            # CLI-driven -s 001/002 flow (see services/cli_auto_analysis.py):
+            # skip the file-type detection / download_result hand-off below
+            # entirely — pick, decode, and build the final chatbot URL directly.
+            from services.cli_auto_analysis import run_cli_analysis
+            emit_progress(10, f"{'BT' if cli_service == 'bt' else 'Wi-Fi'} analysis requested via CLI…")
             time.sleep(0.5)
-            redirect_url = _process_local_analysis(
-                source_path, source_dir, source_path, original_name, timestamp,
-                progress_cb=emit_progress,
+            emit_progress(50, 'Processing file…')
+            redirect_url = run_cli_analysis(
+                cli_service, source_path,
+                question=session.pop('cli_question', None) or None,
+                issue_time=session.pop('cli_issue_time', None) or None,
+                # Neither of these is popped here: the /chat route
+                # (chatbot_routes.py) consumes cli_dest once the one automatic
+                # turn completes, and cli_service to bypass that turn's IPS
+                # prompt gate -- both are one-shot, popped there, not here.
+                dest=session.get('cli_dest', None) or None,
             )
-        finally:
-            socketio.emit = _orig_emit   # always restore original emit
+        else:
+            # ── Determine file type and emit appropriate pre-step message ────────
+            if file_lower.endswith('.dmp'):
+                emit_progress(10, 'BSOD dump detected. Copying to shared folder…')
+            elif file_lower.endswith(('.zip', '.7z', '.rar')):
+                emit_progress(10, 'Archive detected. Extracting…')
+            elif file_lower.endswith('.log'):
+                emit_progress(10, 'Log file detected. Preparing chatbot…')
+            elif file_lower.endswith('.hci.txt'):
+                emit_progress(10, 'Bluetooth log detected. Preparing Bluetooth chatbot…')
+            elif _is_bt_etl(source_path):
+                emit_progress(10, 'Bluetooth ETL detected. Starting HCI decode…')
+            elif _is_fw_etl(source_path):
+                emit_progress(10, 'FW ETL detected. Preparing…')
+            else:
+                emit_progress(10, 'Wi-Fi ETL file detected. Starting WPP/DDD parser…')
+            time.sleep(0.5)
+            # ── Intercept wpp_log events and forward to /sendto-progress ─────────
+            # Temporarily monkey-patch the socketio emit for wpp_log so the
+            # detail log on the waiting page also shows ETL sub-step output.
+            _orig_emit = socketio.emit
+
+            def _forwarding_emit(event, data=None, **kwargs):
+                _orig_emit(event, data, **kwargs)
+                if event == 'wpp_log' and isinstance(data, dict):
+                    _emit_sendto(socketio, client_sid, 'sendto_wpp_log', data)
+                elif event == 'wpp_error' and isinstance(data, dict):
+                    _emit_sendto(socketio, client_sid, 'sendto_wpp_error', data)
+
+            socketio.emit = _forwarding_emit
+
+            try:
+                emit_progress(15, 'Processing file…')
+                time.sleep(0.5)
+                redirect_url = _process_local_analysis(
+                    source_path, source_dir, source_path, original_name, timestamp,
+                    progress_cb=emit_progress,
+                )
+            finally:
+                socketio.emit = _orig_emit   # always restore original emit
 
         # Flask-Session (filesystem) save_session is unreliable from a background
         # thread (flask-session 0.8.0 _ManagedSession has no 'sid' in Socket.IO

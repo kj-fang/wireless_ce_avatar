@@ -890,6 +890,12 @@
         const _urlParams = new URLSearchParams(window.location.search);
         const autoRun = _urlParams.get('auto_run');
         const urlIssueTime = (_urlParams.get('issue_time') || '').trim();
+        const urlQuestion = (_urlParams.get('question') || '').trim();
+        // Generic "send it automatically" signal, independent of question's presence.
+        // Only the CLI flow (services/cli_auto_analysis.py) sets this today; 
+        // the plain auto_run=analyze_all flow (download_result, Handsfree) never does,
+        // so its prefill-only behavior below is unchanged.
+        const autoSend = _urlParams.get('auto_send') === '1';
         const shouldAutoRun = (autoRun === 'analyze_all') || !!suggestedLog;
 
         if (!shouldAutoRun || !suggestedLog) return;
@@ -909,7 +915,7 @@
             // ---  fetch the concise issue description from the backend ---
             const contextRes = await fetch(`${this.api}/get_issue_context`);
             const contextData = await contextRes.json();
-            const question = contextData.description;
+            const question = urlQuestion || contextData.description;
             // Prefer the backend-resolved issue_time (attachment_time, with
             // log-latest fallback). attachment_time is kept as a separate
             // signal in case the description still embeds the same string.
@@ -1008,6 +1014,21 @@
                 else if (prefillHint) prefillHint.style.display = 'block';
                 validateUserInput();
                 this._afterAutoPrefill();
+
+                // auto_send=1: send immediately instead of waiting for the user
+                // to review/click Send. Proceeds even when issue_time_blocked.
+                //
+                // BT's issueTimeAwaitingConfirm gate (bt-chat-runtime.js) makes
+                // getAllIssueTimesParsed() ignore the picker fields -- however
+                // fully they were just populated above -- until a human ticks
+                // the "use this auto-detected time" checkbox. Nobody's there to
+                // tick it on an unattended auto-send, so clear it the same way
+                // a manual edit would, right before sending. No-op on profiles
+                // that never set this flag (Wi-Fi, Generic).
+                if (autoSend && typeof this.sendMessage === 'function') {
+                    if (typeof markIssueTimeUserOwned === 'function') markIssueTimeUserOwned();
+                    this.sendMessage();
+                }
             }, 400);
 
         } catch (err) {

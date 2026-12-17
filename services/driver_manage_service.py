@@ -97,7 +97,7 @@ class DriverManager:
         print("⚠️ Chrome binary not found in registry or default locations.")
         return None
 
-    def run_driver(self, socketio, app, port=None, startup_path='/'):
+    def run_driver(self, socketio, app, port=None, startup_path='/', headless=False):
         try:
             signal.signal(signal.SIGINT, self.signal_handler)
             signal.signal(signal.SIGTERM, self.signal_handler)
@@ -106,7 +106,7 @@ class DriverManager:
                 rand_port = helpers.get_available_port(54000, 60000)
             else:
                 rand_port = port
-            threading.Timer(1.5, self.open_browser, args=(rand_port, startup_path)).start()
+            threading.Timer(1.5, self.open_browser, args=(rand_port, startup_path, headless)).start()
             socketio.run(app,  host="0.0.0.0", debug=False, port=rand_port)
         except Exception as e:
             print("❌  An error has occurred：")
@@ -160,6 +160,9 @@ class DriverManager:
             options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
 
         service = Service(self.chrome_driver_path )
+        # Selenium's Service spawns chromedriver.exe as a console subprocess;
+        # on Windows that pops its own visible console window unless told not to.
+        service.creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         # Chrome inherits the environment at spawn, so hiding the proxy only for
         # the launch is enough — and it leaves it in place for everything else.
         with without_proxy_env():
@@ -180,14 +183,23 @@ class DriverManager:
             print(f"❌ ChromeDriver setup failed: {e}")
             return None
 
-    def open_browser(self, port, startup_path='/'):
+    def open_browser(self, port, startup_path='/', headless=False):
         options = webdriver.ChromeOptions()
         if self.chrome_binary_path:
             options.binary_location = self.chrome_binary_path
         options.add_argument('ignore-certificate-errors')
         options.add_argument("--disable-gpu")
         options.add_argument("--log-level=3")
-        options.add_argument("--start-maximized")
+        if headless:
+            # -i headless hides the window only. The Chrome process, its JS,
+            # and tryAutoAnalyzeOnLoad()/auto_send all still run exactly as
+            # under -i web. --start-maximized has no effect in headless mode,
+            # so give it an explicit size instead (same size
+            # create_download_driver() already uses for its own background driver).
+            options.add_argument('--headless=new')
+            options.add_argument('--window-size=2560,1440')
+        else:
+            options.add_argument("--start-maximized")
         # When Python/Selenium exits, the driver is quit, or the process is terminated, Chrome will close along with it.
         options.add_experimental_option("detach", False)
         if not self.chrome_driver_path:
@@ -196,7 +208,9 @@ class DriverManager:
             print(f"✅ ChromeDriver ready: {self.chrome_driver_path}")
         
         with without_proxy_env():
-            self.main_driver = webdriver.Chrome(service=Service(self.chrome_driver_path), options=options)
+            service = Service(self.chrome_driver_path)
+            service.creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            self.main_driver = webdriver.Chrome(service=service, options=options)
         # set a longer timeout for slow-loading pages, default is 120s.
         self.main_driver.set_page_load_timeout(300)
         base_url = f"http://localhost:{port}/"

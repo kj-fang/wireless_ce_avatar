@@ -1394,7 +1394,7 @@
             min-height: 38px;
             gap: 4px;
             padding: 6px;
-            font-size: 12px;
+            font-size: 13px;
             white-space: nowrap;
         }
         .chatbot-log-analysis-row .shortcut-action-generic {
@@ -1447,7 +1447,6 @@
             --action-shadow: rgba(80, 46, 51, .18);
             --action-text: #502e33;
             gap: 8px;
-            font-size: 12px;
         }
         .chatbot-log-analysis-grid .chatbot-tech-btn {
             border-color: var(--action-hover);
@@ -1688,7 +1687,7 @@
 
     <!-- 🤖 Log Chatbot shortcut -->
     <div id="chatbot-shortcut-section" class="chatbot-shortcut-section">
-        <div class="chatbot-shortcut-caption">Already got logs?  Try these</div>
+        <div class="chatbot-shortcut-caption">Already got logs or need other tools?  Try these</div>
         <div id="chatbot-shortcut-links" class="chatbot-shortcut-links">
             <div class="chatbot-shortcut-primary">
                 <button type="button" class="chatbot-tech-btn chatbot-log-analysis-trigger" id="chatbot-log-analysis-trigger" data-menu-trigger="log" aria-expanded="false" aria-controls="chatbot-shortcut-options">
@@ -1712,7 +1711,7 @@
                         </div>
                     </div>
                     <div class="chatbot-log-analysis-grid chatbot-tools-grid" data-menu-content="tools" hidden>
-                        <a href="{{ url_for('download_driver.index') }}" class="chatbot-tech-btn shortcut-action-generic" title="Open Anubis"><img src="{{ url_for('static', filename='anubis.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Anubis</a>
+                        <a href="{{ url_for('download_driver.index') }}" class="chatbot-tech-btn shortcut-action-generic" title="Open Upuaut"><img src="{{ url_for('static', filename='anubis.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Upuaut</a>
                     </div>
                 </div>
             </div>

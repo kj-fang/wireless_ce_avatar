@@ -22,7 +22,7 @@ DOWNLOADDRIVER_CONFIG_FILE_NAME = "downloadDriver_config.json"
 SHARE_CONFIG_TIMEOUT = 5.0
 
 
-def _config_dirs():
+def config_dirs():
     override = os.environ.get("DOWNLOADDRIVER_CONFIG_DIRS")
     return tuple(p for p in override.split(os.pathsep) if p) if override else DOWNLOADDRIVER_CONFIG_DIRS
 
@@ -38,7 +38,7 @@ def _read_config_file(directory):
 
 def _load_share_config(timeout: float = SHARE_CONFIG_TIMEOUT) -> dict:
     """Read every config folder at once, giving up after `timeout` s in total so an unreachable share cannot hang the host app."""
-    dirs = _config_dirs()
+    dirs = config_dirs()
     results = [None] * len(dirs)
 
     def read(index, directory):
@@ -68,6 +68,12 @@ def __getattr__(name):
         globals()["ANUBIS_INBOX"] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def reload_inbox():
+    """Forget the cached inbox path and read the shared config again, e.g. after the user signed in to the share."""
+    globals().pop("ANUBIS_INBOX", None)
+    return __getattr__("ANUBIS_INBOX")
 
 
 CUSTOMERS = [

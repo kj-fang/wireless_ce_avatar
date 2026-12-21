@@ -2,6 +2,7 @@ import os
 import threading
 import time
 import zipfile
+from unittest import mock
 
 from dd_helpers import DDTestCase, dddplayer_bytes
 from flask import Flask
@@ -299,6 +300,54 @@ class OpenFolderTests(BlueprintTestCase):
         self.patch(routes.dialogs, "open_in_explorer", boom)
         response = self.open_folder()
         assert response.status_code == 500 and response.get_json()["title"] == "Open Folder"
+
+
+class ArchiveShareTests(BlueprintTestCase):
+    def setUp(self):
+        super().setUp()
+        self.opened = []
+        self.patch(routes.dialogs, "open_in_explorer", lambda path, select=False: self.opened.append(path))
+        self.patch(routes.config, "ANUBIS_INBOX", None)  # restored on cleanup
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("ANUBIS_INBOX", None)
+        self.patch(routes.config, "DOWNLOADDRIVER_CONFIG_DIRS", (r"\\srv\config", r"\\old\config"))
+
+    def post(self, name, headers=None):
+        return self.client.post(f"{BASE}/api/archive/{name}", headers=headers or self.auth, json={})
+
+    def test_recheck_picks_up_the_inbox_once_the_share_is_readable(self):
+        self.patch(routes.config, "_load_share_config", lambda: {})
+        assert self.post("recheck").get_json() == {"inbox_ok": False}
+        self.patch(routes.config, "_load_share_config", lambda: {"anubis_inbox": r"\\srv\inbox"})
+        assert self.post("recheck").get_json() == {"inbox_ok": True}
+
+    def test_connect_opens_the_first_config_folder_while_the_inbox_is_unknown(self):
+        assert self.post("connect").get_json() == {"ok": True}
+        assert self.opened == [r"\\srv\config"]
+
+    def test_connect_opens_the_inbox_once_it_is_known(self):
+        self.patch(routes.config, "ANUBIS_INBOX", r"\\srv\inbox")
+        self.post("connect")
+        assert self.opened == [r"\\srv\inbox"]
+
+    def test_connect_refuses_in_silent_mode_and_failure_is_reported(self):
+        self.patch(routes.app_config, "silent_mode", True)
+        assert self.post("connect").status_code == 400 and self.opened == []
+        self.patch(routes.app_config, "silent_mode", False)
+
+        def boom(path, select=False):
+            raise OSError("no explorer")
+
+        self.patch(routes.dialogs, "open_in_explorer", boom)
+        response = self.post("connect")
+        assert response.status_code == 500 and response.get_json()["title"] == "Archive Share"
+
+    def test_both_need_the_token(self):
+        for name in ("recheck", "connect"):
+            assert self.client.post(f"{BASE}/api/archive/{name}", json={}).status_code == 403
+        assert self.opened == []
 
 
 class OutputDirTests(DDTestCase):

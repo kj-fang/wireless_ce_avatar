@@ -31,6 +31,31 @@
     $("archive").disabled = !allowed;
     const inputsOn = allowed && $("archive").checked;
     for (const id of ["customer", "ticket", "note"]) $(id).disabled = !inputsOn;
+    $("archive-help").style.display = cfg.inbox_ok ? "none" : "flex";
+  }
+
+  // Explorer asks Windows for credentials; the page re-reads the shared config when the user comes back.
+  let awaitingSignIn = false;
+
+  async function onArchiveConnect() {
+    const { ok, body } = await api("api/archive/connect", { method: "POST", body: "{}" });
+    if (ok) {
+      awaitingSignIn = true;
+      $("archive-help-text").textContent = "Sign in in the Explorer window, then come back here.";
+    } else if (body) {
+      $("archive-help-text").textContent = body.message || "Cannot open the share.";
+    }
+  }
+
+  async function onArchiveRetry() {
+    awaitingSignIn = false;
+    $("archive-retry").disabled = true;
+    $("archive-help-text").textContent = "Checking...";
+    const { ok, body } = await api("api/archive/recheck", { method: "POST", body: "{}" });
+    $("archive-retry").disabled = false;
+    cfg.inbox_ok = ok && !!body && body.inbox_ok === true;
+    $("archive-help-text").textContent = "Still cannot reach the Anubis share.";
+    updateArchiveState();
   }
 
   async function onOpenFolder() {
@@ -229,6 +254,9 @@
   $("driver").addEventListener("change", updateArchiveState);
   $("archive").addEventListener("change", updateArchiveState);
   $("browse").addEventListener("click", onBrowse);
+  $("archive-connect").addEventListener("click", onArchiveConnect);
+  $("archive-retry").addEventListener("click", onArchiveRetry);
+  window.addEventListener("focus", () => { if (awaitingSignIn && !cfg.inbox_ok) onArchiveRetry(); });
   $("start").addEventListener("click", onStart);
   updateArchiveState();
   api("api/status").then(({ body }) => {

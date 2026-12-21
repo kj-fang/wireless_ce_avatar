@@ -118,6 +118,25 @@ def browse():
     return jsonify({"path": os.path.normpath(picked)})
 
 
+@download_driver_bp.post("/api/archive/recheck")
+def archive_recheck():
+    """Read the shared config again; the page calls this after the user signed in to the share."""
+    return jsonify({"inbox_ok": config.reload_inbox() is not None})
+
+
+@download_driver_bp.post("/api/archive/connect")
+def archive_connect():
+    """Open the archive share in Explorer so Windows asks for credentials; the path never comes from the request."""
+    if app_config.silent_mode:
+        return _silent_mode_error()
+    try:
+        dialogs.open_in_explorer(config.ANUBIS_INBOX or config.config_dirs()[0])
+    except OSError as e:
+        return jsonify({"title": "Archive Share", "message": f"Cannot open the share:\n{e}",
+                        "severity": "error"}), 500
+    return jsonify({"ok": True})
+
+
 @download_driver_bp.post("/api/start")
 def start():
     data = request.get_json(silent=True)

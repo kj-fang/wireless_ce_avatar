@@ -275,7 +275,8 @@
         }
     };
 
-    ChatRuntimeStrategyBase.prototype.sendMessage = async function () {
+    ChatRuntimeStrategyBase.prototype.sendMessage = async function (opts) {
+        const unattended = !!(opts && opts.unattended === true);
         const input = document.getElementById('user-input');
         let desc = input.value.trim();
 
@@ -316,7 +317,7 @@
         // ── Detect time tokens inside the typed message ──────────────
         // Skipped on continuations and on the second-pass call after
         // the popup has already been resolved (via __skipTimeCaptureOnce).
-        if (!isContinuation && !window.__skipTimeCaptureOnce) {
+        if (!unattended && !isContinuation && !window.__skipTimeCaptureOnce) {
             const detected = _detectIssueTimesInText(desc);
             if (detected.length > 0) {
                 // The popup's buttons drive what happens next: "Apply & send to
@@ -360,7 +361,12 @@
         // the user back to the AI dialog that produced the offset.
         const carriesBootElapsed = typeof questionCarriesBootElapsed === 'function'
             && questionCarriesBootElapsed(desc);
-        if (firstRound && !issueTime && !carriesBootElapsed) {
+        if (unattended && !issueTime && !carriesBootElapsed && window.__logTimeAxis !== false &&
+            window.__logLastTime && setIssueTimeFromString(window.__logLastTime) && checkIssueTime().valid) {
+            if (typeof markIssueTimeUserOwned === 'function') markIssueTimeUserOwned();
+            issueTime = getIssueTimeString();
+        }
+        if (!unattended && firstRound && !issueTime && !carriesBootElapsed) {
             const confirmed = await confirmNoIssueTime();
             if (!confirmed) {
                 input.focus();
@@ -446,6 +452,7 @@
                     // removed all time fields (vs. time-only with blank date).
                     issue_time: issueTime || "",
                     issue_time_cleared: !issueTime && !checkIssueTime().anyFilled,
+                    unattended_missing_issue_time: unattended && !issueTime && !carriesBootElapsed,
                     // Per-Send UUID; shared across every iteration of a
                     // multi-incident chained send so all resulting turns
                     // carry the same parent_message_id in the snapshot.
@@ -550,7 +557,7 @@
             const stillChaining = !!(window.__multiTimeContext
                                      && window.__multiTimeContext.queue.length > 0);
             if (stillChaining) {
-                setTimeout(() => sendMessage(), 250);
+                setTimeout(() => sendMessage({unattended}), 250);
                 // intentionally NOT touching send-btn.disabled here
             } else {
                 if (window.__multiTimeContext) {
@@ -957,10 +964,17 @@
                 // in — that is what used to anchor an analysis on a timestamp
                 // belonging to a different capture.
                 const issueTimeBlocked = !!contextData.issue_time_blocked;
-                // Priority: LLM-organized multi-time list (from the case
-                // description) → URL ?issue_time= → attachment_time →
-                // backend-resolved issue_time → regex on description.
-                if (issueTimeBlocked) {
+                // auto_send's -t is authoritative and is checked FIRST: issueTimes
+                // (case-description guess) and issue_time_blocked are both computed
+                // server-side with no knowledge of -t, so letting them run first
+                // could silently analyze a CLI-supplied capture at a DIFFERENT time
+                // than the one explicitly requested. Inferred context (the rest of
+                // this chain) only applies when -t was not given.
+                if (autoSend && urlIssueTime && setIssueTimeFromString(urlIssueTime)) {
+                    descPart = rawQuestion.replace(urlIssueTime, ' ');
+                    this._onAutoIssueTimeApplied();
+                    validateUserInput();
+                } else if (issueTimeBlocked) {
                     clearAllIssueTimes();
                     const warn = document.getElementById('it-unknown-warn');
                     if (warn) {
@@ -1027,7 +1041,7 @@
                 // that never set this flag (Wi-Fi, Generic).
                 if (autoSend && typeof this.sendMessage === 'function') {
                     if (typeof markIssueTimeUserOwned === 'function') markIssueTimeUserOwned();
-                    this.sendMessage();
+                    this.sendMessage({unattended: true});
                 }
             }, 400);
 

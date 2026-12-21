@@ -1339,17 +1339,11 @@ def estimate_tokens():
 # agent, a conversation, a skill or a profile's UI. Choosing which capture to
 # open is log-parser work, so it lives here now and is served once.
 #
-# The two rules below are DATA. Supporting a new collector layout or a new
-# richness proxy is an edit to a list, not a change to the selection logic.
-
-# Capture-timestamp formats seen in collection folder / file names. Each regex
-# must expose 6 numeric groups in (Y, M, D, h, m, s) order.
-#   e.g. ".../DESKTOP-8ED6JMJ-2026-04-08-00-16-16Z/ibtpci-...-boot.etl"
-PATH_TS_PATTERNS = [
-    re.compile(r'(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})'),      # 2026-04-08-00-16-16[Z]
-    re.compile(r'(\d{4})-(\d{2})-(\d{2})[ _](\d{2})-(\d{2})-(\d{2})'),   # 2026-04-08_00-16-16
-    re.compile(r'(\d{4})(\d{2})(\d{2})[ _T-](\d{2})(\d{2})(\d{2})'),     # 20260408T001616
-]
+# The rule below is DATA. Supporting a new content-richness proxy is an edit
+# to a list, not a change to the selection logic. (Capture-timestamp formats
+# are recognized in utils.etl_utils.extract_timestamp_from_folder, the one
+# shared place both this module's and utils/issue_time_ai.py's callers go
+# through -- see _parse_path_timestamp below.)
 
 # Suffixes probed (in order) to size a candidate as a content-richness proxy.
 # "" means the etl path itself (the raw .etl).
@@ -1366,20 +1360,16 @@ def _parse_path_timestamp(path: str):
     never needs this because its <etl>.log is written by the parse step that
     got us here.
 
-    Tries each pattern in PATH_TS_PATTERNS — extend that list for new layouts.
+    Delegates to utils.etl_utils.extract_timestamp_from_folder -- the one
+    shared place both this module's year-first BT folder convention and
+    utils/issue_time_ai.py's day-first Wi-Fi/DDD one are recognized, so a
+    layout taught there benefits every caller without a second pattern list
+    here (and without this utils-level module depending on this blueprint).
     """
     if not path:
         return None
-    for rx in PATH_TS_PATTERNS:
-        m = rx.search(path)
-        if not m:
-            continue
-        try:
-            y, mo, d, hh, mm, ss = (int(g) for g in m.groups())
-            return datetime.datetime(y, mo, d, hh, mm, ss)
-        except (ValueError, TypeError):
-            continue
-    return None
+    from utils.etl_utils import extract_timestamp_from_folder
+    return extract_timestamp_from_folder(path)
 
 
 def _etl_size(etl_path: str) -> int:

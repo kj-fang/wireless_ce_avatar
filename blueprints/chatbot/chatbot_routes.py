@@ -1390,6 +1390,9 @@ class AgentRoutes:
         if blocked:
             return jsonify(blocked), 428
 
+        if data.get("unattended_missing_issue_time"):
+            print("[WARNING] Unattended analysis is proceeding without an issue time.")
+
         try:
             temperature = float(data.get("temperature", 0.2))
         except Exception:

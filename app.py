@@ -34,6 +34,36 @@ def _normalize_interface(value):
     return "headless" if (value or "").strip().lower() == "headless" else "web"
 
 
+def _validate_cli_absolute_paths(service, file_path, dest_path):
+    """Require absolute -f and -d paths for -s 001/002 CLI runs.
+
+    Relative paths are ambiguous after a second terminal hands the request off
+    to an already-running Avatar instance, whose cwd is not the caller's cwd.
+    Reject before reuse/tray/browser startup so no partial work is started.
+    """
+    normalized_service = _normalize_service(service)
+    if normalized_service not in ('wifi', 'bt'):
+        return
+
+    if file_path:
+        if not os.path.isabs(file_path):
+            print(
+                "⚠️ [CLI] Invalid -f/--file path: relative paths are not allowed for "
+                f"-s 001/002 CLI analysis. Received: {file_path!r}. "
+                "Use an absolute path and rerun."
+            )
+            sys.exit(2)
+
+    if dest_path:
+        if not os.path.isabs(dest_path):
+            print(
+                "⚠️ [CLI] Invalid -d/--dest path: relative paths are not allowed for "
+                f"-s 001/002 CLI analysis. Received: {dest_path!r}. "
+                "Use an absolute path and rerun."
+            )
+            sys.exit(2)
+
+
 def _parse_leading_flags(argv):
     """Pull -i/-s (and their values) out of argv wherever they appear.
 
@@ -402,15 +432,20 @@ if __name__ == "__main__":
     # conditionally required on --service, so any "-s 001 needs -f" validation
     # belongs to the WiFi/BT chatbot code path.
     parser.add_argument('-f', '--file', type=str, default=None,
-                        help="Input file for -s 001/002 (WiFi/BT); file type not yet restricted.")
+                        help="Absolute input file path for -s 001/002 (WiFi/BT); relative paths are rejected.")
     parser.add_argument('-d', '--dest', type=str, default=None,
-                        help="Destination for -s 001/002 (WiFi/BT) results; defaults to the --file location if not given.")
+                        help="Absolute destination for -s 001/002 (WiFi/BT) results; relative paths are rejected and omitted defaults to the absolute --file location.")
     parser.add_argument('-q', '--question', type=str, default=None,
                         help='Problem description for -s 001/002 (WiFi/BT), e.g. "BT YB during Sx cycles, ...".')
     parser.add_argument('-t', '--issue-time', type=str, default=None,
                         help='Issue time for -s 001/002 (WiFi/BT), format "YYYY/MM/DD HH/MM/SS".')
     parser.add_argument('input_paths', nargs='*', help='Optional local analysis file paths passed from Windows SendTo.')
     args = parser.parse_args()
+
+    # CLI absolute-path policy must run before single-instance reuse, tray setup,
+    # browser startup, or any file processing. setup_file_logging() has already
+    # installed the tee, so print() records this warning in avatar.log.
+    _validate_cli_absolute_paths(args.service, args.file, args.dest)
 
     from services.handsfree.scheduler import bundled_role
     handsfree_role = (args.handsfree_role or os.environ.get('INTELAVATAR_HANDSFREE_ROLE', '')
@@ -430,8 +465,9 @@ if __name__ == "__main__":
     _cli_service = _normalize_service(args.service) if args.file else None
     if _cli_service not in ('wifi', 'bt'):
         _cli_service = None
-    # CLI arguments: -d defaults to -f's own folder when not given.
-    _cli_dest = args.dest or (os.path.dirname(args.file) if args.file else None)
+    # CLI arguments: -d defaults to -f's own absolute folder when not given.
+    # -f and explicit -d were already rejected above if non-absolute.
+    _cli_dest = args.dest or (os.path.dirname(os.path.abspath(args.file)) if args.file else None)
     startup_path = _build_startup_path(candidate_paths, sendto_token=args.sendto_token,
                                        default=home_path,
                                        cli_service=_cli_service, cli_question=args.question,

@@ -175,20 +175,43 @@ def extract_time_from_description(description):
     return None
 
 
+# Folder-timestamp naming conventions seen across capture types: Wi-Fi/DDD
+# autologger folders are day-first (DD-MM-YYYY_HH-MM-SS); BT capture folders
+# are commonly year-first (e.g. Host_Logs-2026-05-25-10-52-27, or with a
+# trailing Z/T). Tried in order; the first one to match wins. This is the one
+# shared place both of these conventions are recognized -- blueprints/log_parser
+# /log_parser_routes.py's _parse_path_timestamp() (BT-focused callers) and this
+# module's own WiFi/DDD callers both go through it, so a format taught here
+# benefits every caller without any of them needing their own pattern list.
+_DAY_FIRST_FOLDER_TS_RE = re.compile(r'(\d{2})-(\d{2})-(\d{4})_(\d{2})-(\d{2})-(\d{2})')
+_YEAR_FIRST_FOLDER_TS_PATTERNS = [
+    re.compile(r'(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})'),      # 2026-04-08-00-16-16[Z]
+    re.compile(r'(\d{4})-(\d{2})-(\d{2})[ _](\d{2})-(\d{2})-(\d{2})'),   # 2026-04-08_00-16-16
+    re.compile(r'(\d{4})(\d{2})(\d{2})[ _T-](\d{2})(\d{2})(\d{2})'),     # 20260408T001616
+]
+
+
 def extract_timestamp_from_folder(folder_path):
     """
-    Extract timestamp from folder name like:
+    Extract timestamp from folder name, day-first (Wi-Fi/DDD) or year-first
+    (BT) -- see _DAY_FIRST_FOLDER_TS_RE / _YEAR_FIRST_FOLDER_TS_PATTERNS above.
+    Day-first example:
     'LAPTOP-H2CAUN1I_02-09-2025_14-13-56_518_5_5055_0x20100508_0x1ef80002_0x2'
     Returns datetime object or None
     """
     try:
-        # Extract date and time pattern: DD-MM-YYYY_HH-MM-SS
-        pattern = r'(\d{2})-(\d{2})-(\d{4})_(\d{2})-(\d{2})-(\d{2})'
-        match = re.search(pattern, folder_path)
-        
+        match = _DAY_FIRST_FOLDER_TS_RE.search(folder_path)
         if match:
             day, month, year, hour, minute, second = match.groups()
-            return datetime(int(year), int(month), int(day), 
+            return datetime(int(year), int(month), int(day),
+                        int(hour), int(minute), int(second))
+
+        for rx in _YEAR_FIRST_FOLDER_TS_PATTERNS:
+            match = rx.search(folder_path)
+            if not match:
+                continue
+            year, month, day, hour, minute, second = match.groups()
+            return datetime(int(year), int(month), int(day),
                         int(hour), int(minute), int(second))
 
     except Exception as e:

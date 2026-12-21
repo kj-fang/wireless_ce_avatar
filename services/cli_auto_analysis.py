@@ -19,11 +19,11 @@ from urllib.parse import urlencode
 
 from flask import session, url_for
 
-from blueprints.log_parser.log_parser_routes import _parse_path_timestamp
 from configs.global_configs import app_config
 from services.etl_parser.bt_parser import bt_decode_via_cli
 from services.sleepstudy_pipeline import decode_wifi_etl
 from utils import attachment_decompose
+from utils.etl_utils import extract_timestamp_from_folder
 from utils.issue_time_ai import pick_etl_by_ai_time
 
 
@@ -34,10 +34,15 @@ def _is_archive(path: str) -> bool:
 def _newest(paths: list) -> Optional[str]:
     """Pick the path whose folder timestamp is latest; same rule the existing
     AI-pick fallback and Handsfree's own BT picker both use, just
-    reimplemented here so this module doesn't import from services/handsfree/."""
+    reimplemented here so this module doesn't import from services/handsfree/.
+
+    extract_timestamp_from_folder recognizes both Wi-Fi/DDD's day-first
+    (DD-MM-YYYY_HH-MM-SS) and BT's year-first folder-naming conventions, so
+    this works for either; only a folder name matching neither falls back to
+    a lexicographic sort."""
     if not paths:
         return None
-    timed = [(p, _parse_path_timestamp(p)) for p in paths]
+    timed = [(p, extract_timestamp_from_folder(p)) for p in paths]
     timed = [(p, ts) for p, ts in timed if ts is not None]
     if timed:
         return max(timed, key=lambda item: item[1])[0]
@@ -144,7 +149,11 @@ def _compose_markdown(result: dict, question: str = '') -> str:
     if issue_time:
         lines.extend(['', '## Event Time', str(issue_time)])
     report = result.get('data')
-    report = report if isinstance(report, dict) else {}
+    if not isinstance(report, dict):
+        if report is not None:
+            heading = '## Error' if result.get('type') == 'error' else '## Response'
+            lines.extend(['', heading, str(report)])
+        return '\n'.join(lines)
     root_cause = report.get('root_cause_summary')
     if root_cause:
         lines.extend(['', '## Root Cause', str(root_cause)])

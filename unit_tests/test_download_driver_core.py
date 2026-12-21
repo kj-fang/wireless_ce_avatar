@@ -6,9 +6,9 @@ from unittest import mock
 
 from dd_helpers import DDTestCase, dddplayer_bytes, free_ticket
 
-from blueprints.download_driver import core
-from blueprints.download_driver.core import ArchiveFields, JobRequest, PreparedJob, ValidationError, config
-from blueprints.download_driver.core.archive import find_dddplayer_build_id, validate_archive_fields
+from services import download_driver as core
+from services.download_driver import ArchiveFields, JobRequest, PreparedJob, ValidationError, config
+from services.download_driver.archive import find_dddplayer_build_id, validate_archive_fields
 
 
 def job_zip_names(inbox):

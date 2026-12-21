@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from blueprints.download_driver.core import config
+from services.download_driver import config
 
 # Resolve the inbox up front so no test ever reads the shared config over the network.
 vars(config).setdefault("ANUBIS_INBOX", None)

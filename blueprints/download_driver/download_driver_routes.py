@@ -6,10 +6,10 @@ from flask import Blueprint, jsonify, render_template, request, url_for
 
 from configs.global_configs import app_config
 
-from . import core, dialogs
-from .core import ARCHIVE_DRIVER_TYPES, CUSTOMERS, VERSION, ArchiveFields, JobRequest, ValidationError, config
-from .jobs import BusyError, JobManager
-from .security import Security
+from services import download_driver as core
+from services.download_driver import ARCHIVE_DRIVER_TYPES, CUSTOMERS, VERSION, ArchiveFields, JobRequest, ValidationError, config, dialogs
+from services.download_driver.job_manager import BusyError, JobManager
+from services.download_driver.security import Security
 
 DRIVER_TYPES = ["Free", "RLG", "DDD"]
 WIN_TYPES = ["WinA", "WinT", "WinU", "WinN", "WinP"]
@@ -19,7 +19,7 @@ LINKS = [
     ("Bluetooth (Driver/Tool Package)",
      "https://ubit-artifactory-ba.intel.com/artifactory/ibt-binaries-ba-local/RELEASE/HOST/"),
 ]
-PUBLIC_ENDPOINTS = ("download_driver.index", "download_driver.static")
+PUBLIC_ENDPOINTS = ("download_driver.index",)
 
 
 def default_output_dir():
@@ -62,9 +62,7 @@ class WebState:
         self._output_dir = value
 
 
-download_driver_bp = Blueprint(
-    "download_driver", __name__, url_prefix="/download_driver",
-    template_folder="templates", static_folder="static")
+download_driver_bp = Blueprint("download_driver", __name__, url_prefix="/download_driver")
 
 security = Security()
 manager = JobManager()
@@ -100,7 +98,7 @@ def index():
         "links": LINKS,
         "version": VERSION,
     }
-    return render_template("download_driver/index.html", token=security.token, page_config=page_config)
+    return render_template("download_driver.html", token=security.token, page_config=page_config)
 
 
 @download_driver_bp.post("/api/browse")

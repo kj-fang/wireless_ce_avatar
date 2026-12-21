@@ -1,7 +1,7 @@
 import threading
 import uuid
 
-from . import core
+from .job import run
 
 
 class BusyError(Exception):
@@ -13,7 +13,7 @@ def _short(path):
 
 
 def describe_progress(p):
-    """Status-line text for a core.Progress, matching the Tkinter UI."""
+    """Status-line text for a Progress, matching the Tkinter UI."""
     if p.stage == "scan":
         return "Scanning source files..." if p.current == 0 else f"Scanning... {p.current} | {_short(p.path)}"
     if p.stage == "zip":
@@ -41,7 +41,7 @@ def result_payload(result):
 class JobManager:
     """Runs one core job at a time in a background thread and keeps its progress for polling."""
 
-    def __init__(self, runner=core.run):
+    def __init__(self, runner=run):
         self._runner = runner
         self._lock = threading.Lock()
         self._job = None

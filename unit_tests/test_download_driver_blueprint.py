@@ -2,17 +2,19 @@ import os
 import threading
 import time
 import zipfile
+from pathlib import Path
 from unittest import mock
 
 from dd_helpers import DDTestCase, dddplayer_bytes
 from flask import Flask
 
-from blueprints.download_driver import core
 from blueprints.download_driver import download_driver_bp
 from blueprints.download_driver import download_driver_routes as routes
-from blueprints.download_driver.jobs import JobManager
+from services import download_driver as core
+from services.download_driver.job_manager import JobManager
 
 BASE = "/download_driver"
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class BlueprintTestCase(DDTestCase):
@@ -22,7 +24,7 @@ class BlueprintTestCase(DDTestCase):
         state = routes.WebState()
         state.output_dir = str(self.tmp_path / "out")
         self.patch(routes, "state", state)
-        app = Flask(__name__)
+        app = Flask(__name__, template_folder=str(ROOT / "templates"), static_folder=str(ROOT / "static"))
         app.register_blueprint(download_driver_bp)
         app.testing = True
         self.client = app.test_client()
@@ -60,7 +62,7 @@ class PageTests(BlueprintTestCase):
         assert str(inbox) not in html
 
     def test_static_script_is_public(self):
-        response = self.client.get(f"{BASE}/static/download_driver/app.js")
+        response = self.client.get("/static/js/download_driver.js")
         self.addCleanup(response.close)
         assert response.status_code == 200 and b"X-DD-Token" in response.data
 

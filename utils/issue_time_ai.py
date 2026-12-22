@@ -1128,7 +1128,12 @@ def organize_issue_context(
         "clean_description": str,    # problem statement for the chat input box
         "issue_times": [str, ...],   # canonical MM/DD/YYYY-HH:MM:SS.mmm, best-first
         "interpretation": str,
+        "log_question": str,         # only when the text needs one, see below
       }
+
+    ``log_question`` is there only when the description blames something a log
+    does not record (frame contents, the peer's side): the same symptom, asked
+    so that the log can answer it.
 
     With ``return_usage=True`` the return is instead a ``(data, usage)`` tuple,
     where ``data`` is the dict above and ``usage`` carries the token counts of
@@ -1210,10 +1215,16 @@ def organize_issue_context(
         "the user wants analyzed, WITHOUT the raw timestamps.\n"
         "2. issue_times: EVERY distinct issue time point mentioned (there may be "
         f"several). {time_instruction}\n"
+        "3. log_question: \"\" unless the text blames something a device log does "
+        "not record (contents of over-the-air frames, what the AP or other peer "
+        "did or did not send). Then, in at most 40 words: only the symptom the "
+        "user saw (e.g. fails to connect), then ask at which stage or setting it "
+        "fails and what status or reason code, if any, the log recorded. No "
+        "times, product versions or those claims.\n"
         f"{rng}\n"
         "Reply with STRICT JSON only (no markdown, no prose):\n"
         '{"clean_description":"...","issue_times":["MM/DD/YYYY-HH:MM:SS.mmm", ...],'
-        '"interpretation":"<one short sentence>"}\n'
+        '"interpretation":"<one short sentence>","log_question":"..."}\n'
         "If no time is present, issue_times = []. Keep at most 5 times, best-first."
     )
     # Deterministic pre-filter trims environment dumps / boilerplate before the
@@ -1249,11 +1260,15 @@ def organize_issue_context(
         # deterministic extractor as a backstop for the time(s).
         times = _fallback()["issue_times"]
     clean = str(data.get("clean_description") or "").strip() or description
-    return _finish({
+    result = {
         "clean_description": clean,
         "issue_times": times,
         "interpretation": str(data.get("interpretation") or ""),
-    })
+    }
+    log_question = str(data.get("log_question") or "").strip()
+    if log_question:
+        result["log_question"] = log_question
+    return _finish(result)
 
 
 # ---------------------------------------------------------------------------

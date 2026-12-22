@@ -16,7 +16,7 @@ def construct_target_path(base_path, driver_type, win_type):
 
 
 def default_zip_name(base_path, driver_type, win_type):
-    last_folder_name = os.path.basename(base_path.rstrip('\\'))
+    last_folder_name = os.path.basename(os.path.normpath(base_path))
     return f"{last_folder_name}_ENG_{driver_type}_{win_type}.zip"
 
 
@@ -54,10 +54,11 @@ def _prepare_archive(archive_input: ArchiveFields, driver_type, win_type, target
     error = archive.validate_archive_fields(fields)
     if error:
         raise ValidationError(label, error, "warning")
-    if config.ANUBIS_INBOX is None:
+    inbox = config.ANUBIS_INBOX
+    if inbox is None:
         raise ValidationError(label, "Archive inbox location is unknown (shared config unreachable). Cannot archive right now.")
-    if not os.path.isdir(config.ANUBIS_INBOX) and not (anubis_share.connect() and os.path.isdir(config.ANUBIS_INBOX)):
-        raise ValidationError(label, f"Archive inbox is not reachable:\n{config.ANUBIS_INBOX}")
+    if not os.path.isdir(inbox) and not (anubis_share.connect() and os.path.isdir(inbox)):
+        raise ValidationError(label, f"Archive inbox is not reachable:\n{inbox}")
 
     if driver_type != "DDD":
         ticket = {

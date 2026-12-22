@@ -17,9 +17,9 @@ def scan_files(target_path, on_file=None):
         for file in files:
             scanned += 1
             file_path = os.path.join(walk_root, file)
-            if file.endswith('.pdb'):
+            if file.lower().endswith('.pdb'):
                 pdb_files.append((file_path, os.path.relpath(file_path, target_path)))
-            elif not file.endswith('.exe'):
+            elif not file.lower().endswith('.exe'):
                 eligible_files.append(file_path)
             if on_file:
                 on_file(scanned, file_path)

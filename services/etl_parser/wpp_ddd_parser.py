@@ -413,11 +413,11 @@ class Parser:
         return self.__send_rest_call_to_pf(
             f"api/external/get_build?jenkins_build_id={jenkins_build_id}&strict", fatal=fatal)
 
-    def get_latest_nightly(self) -> dict:
+    def get_latest_nightly(self, fatal: bool = True) -> dict:
         """
         function retrieves latest master nightly details from PF
         """
-        return self.__send_rest_call_to_pf("api/external/get_latest_nightly")
+        return self.__send_rest_call_to_pf("api/external/get_latest_nightly", fatal=fatal)
 
     @staticmethod
     def __get_tat_file() -> str:
@@ -819,9 +819,18 @@ class DddParser(Parser):
         >>> get latest nightly build, extract build ID
         >>> fetch latest DDD player, to extract the exact sha1
         >>> get the right DDD player and parse the binary
+        returns (0, "") when this approach cannot be used, so the caller reads the binary header instead
         """
+        if ANUBIS_ONLY:
+            emit_and_log("ANUBIS_ONLY test mode: skipping the latest nightly lookup")
+            return (0, "")
+
         # get latest nightly build details from PF server
-        res = self.get_latest_nightly()
+        try:
+            res = self.get_latest_nightly(fatal=False)
+        except WppParserError:
+            emit_and_log("PF is unreachable - reading the build ID from the DDD binary instead")
+            return (0, "")
 
         # copy latest DDD player to workspace
         self.copy_ddd_player_to_ws(res["jenkins_build_id"], "WinT")

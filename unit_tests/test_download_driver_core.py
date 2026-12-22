@@ -50,6 +50,17 @@ class RunTests(CoreTestCase):
         assert result.zipped_count == 2 and result.zip_path == zip_path
         assert "queued" in result.archive_summary
 
+    def test_extensions_are_matched_without_regard_to_case(self):
+        inbox = self.make_inbox()
+        target = self.make_tree("t", {"a.txt": b"1", "B.PDB": b"2", "C.EXE": b"3", "d.Pdb": b"4"})
+        zip_path = str(self.tmp_path / "out.zip")
+        job = PreparedJob(target, "x.zip", archive_kind="PDB", archive_ticket=free_ticket())
+
+        core.run(job, zip_path)
+
+        assert set(zipfile.ZipFile(zip_path).namelist()) == {"a.txt"}
+        assert job_zip_names(inbox)[1][0] == {"ticket.json", "B.PDB", "d.Pdb"}
+
     def test_archive_not_requested(self):
         inbox = self.make_inbox()
         target = self.make_tree("t", {"a.txt": b"1", "b.pdb": b"3"})
@@ -199,6 +210,11 @@ class ValidateTests(CoreTestCase):
         job = core.validate(request(base, "RLG", archive=ArchiveFields("Dell")))
         assert job.archive_kind is None and job.archive_ticket is None
         assert job.target_path == target
+
+    def test_trailing_slashes_do_not_empty_the_zip_name(self):
+        from services.download_driver.job import default_zip_name
+        for path in ("C:/builds/78815/", "C:\\builds\\78815\\", "C:\\builds\\78815", r"\\srv\share\78815\\"):
+            assert default_zip_name(path, "Free", "WinA") == "78815_ENG_Free_WinA.zip", path
 
     def test_free_build_version_comes_from_default_zip_name_not_save_name(self):
         inbox = self.make_inbox()
@@ -384,6 +400,17 @@ class InboxConfigTests(DDTestCase):
                 mock.patch.object(config.anubis_share, "connect", return_value=False):
             assert config._load_share_config() == {}
         assert reads.call_count == 1
+
+    def test_a_failed_lookup_is_asked_again_and_only_a_found_path_is_cached(self):
+        self.patch(config, "ANUBIS_INBOX", None)  # restored on cleanup
+        del vars(config)["ANUBIS_INBOX"]
+        loads = mock.Mock(side_effect=[{}, {"anubis_inbox": r"\\srv\in"}])
+        with mock.patch.dict(os.environ), mock.patch.object(config, "_load_share_config", loads):
+            os.environ.pop("ANUBIS_INBOX", None)
+            assert config.ANUBIS_INBOX is None
+            assert config.ANUBIS_INBOX == r"\\srv\in"
+            assert config.ANUBIS_INBOX == r"\\srv\in"
+        assert loads.call_count == 2
 
     def test_inbox_comes_from_env_without_touching_the_share(self):
         self.patch(config, "ANUBIS_INBOX", None)  # restored on cleanup

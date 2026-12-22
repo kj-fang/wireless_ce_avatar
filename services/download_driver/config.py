@@ -70,11 +70,13 @@ def _load_share_config(timeout: float = SHARE_CONFIG_TIMEOUT) -> dict:
 # None here means "we don't know a safe inbox" and disables archiving
 # entirely (see validate() and the UI's archive controls).
 # Resolved on first access, not at import, so importing this package never touches the network.
+# Only a found path is cached: a share that is down now (e.g. no VPN) is asked again on the next access.
 # Read as config.ANUBIS_INBOX (not copied with from-import) so it can be overridden at runtime.
 def __getattr__(name):
     if name == "ANUBIS_INBOX":
         value = os.environ.get("ANUBIS_INBOX") or _load_share_config().get("anubis_inbox") or None
-        globals()["ANUBIS_INBOX"] = value
+        if value is not None:
+            globals()["ANUBIS_INBOX"] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

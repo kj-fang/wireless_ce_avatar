@@ -2121,7 +2121,7 @@ def smoke_auto_scan(tmp: Path) -> None:
           "Owner.Name = 'O\\'Neil'" in q and "IsClosed = false" in q
           and "ORDER BY LastModifiedDate DESC" in q, q)
     q2 = build_customer_updates_soql(["500A", "500B"], "2026-10-05T00:00:00Z")
-    check("S16.b customer-updates SOQL: bounded by case ids, time and customer authors",
+    check("S16.b customer-updates SOQL: bounded by case ids, time and request authors",
           "IN ('500A', '500B')" in q2 and "CreatedDate > 2026-10-05T00:00:00Z" in q2
           and "'Partner'" in q2 and "'Agent'" not in q2 and "'FAE'" not in q2, q2)
     try:

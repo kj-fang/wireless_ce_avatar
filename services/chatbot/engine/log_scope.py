@@ -852,47 +852,36 @@ class LogScopeMixin:
 
         return "[" + " | ".join(header) + "]\n" + body
 
-    _LINE_CLOCK_RE = re.compile(r"^<(\d{2}:\d{2}:\d{2})")
+    _LINE_CLOCK_RE = re.compile(r"^<(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)")
     #: Lines kept from the whole window even when they fall outside the run
     #: around the issue time, and the share of the budget they may use.
     _KEY_EVENT_RE = re.compile(r"FAIL|TIMEOUT|ERROR|ASSERT|DISCONNECT|DEAUTH|DISASSOC", re.IGNORECASE)
     KEY_EVENT_SHARE = 0.25
 
     def _issue_line_index(self, lines: list) -> Optional[int]:
-        """Index of the first compact line at or after the issue time.
+        """Index of the compact line whose clock is nearest the issue time.
 
-        Compact lines carry only a clock ("<HH:MM:SS...>"), in log order. A
-        clock more than 12 hours earlier than the one before it is read as the
-        next day, and so is an issue time more than 12 hours before the first
-        line, so a window across midnight still finds its place. The last timed
-        line when every line is earlier; None without an issue time or without
-        any timed line.
+        Compact lines carry only a clock ("<HH:MM:SS.mmm>"), and the driver-init
+        block comes first even when it is later than the issue or from another
+        day, so the order of the lines says nothing. The distance wraps at
+        midnight. None without an issue time or without any timed line.
         """
         issue_time = getattr(self, "issue_time", None)
         if not issue_time:
             return None
-        half_day = 12 * 3600
-        target = issue_time.hour * 3600 + issue_time.minute * 60 + issue_time.second
-        prev = first = last = None
-        day = 0
+        day = 24 * 3600
+        target = (issue_time.hour * 3600 + issue_time.minute * 60
+                  + issue_time.second + issue_time.microsecond / 1e6)
+        best = nearest = None
         for i, line in enumerate(lines):
             m = self._LINE_CLOCK_RE.match(line)
             if not m:
                 continue
-            h, mi, sec = (int(x) for x in m.group(1).split(":"))
-            clock = h * 3600 + mi * 60 + sec
-            if prev is not None and clock < prev - half_day:
-                day += 24 * 3600
-            prev = clock
-            clock += day
-            if first is None:
-                first = clock
-                if target < first - half_day:
-                    target += 24 * 3600
-            if clock >= target:
-                return i
-            last = i
-        return last
+            gap = abs(int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) - target)
+            gap = min(gap, day - gap)
+            if nearest is None or gap < nearest:
+                best, nearest = i, gap
+        return best
 
     def _window_lines(self, lines: list, max_lines: int, max_chars: int) -> Tuple[list, str]:
         """

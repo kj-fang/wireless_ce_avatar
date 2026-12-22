@@ -834,18 +834,16 @@ class LogScopeMixin:
         body = self._assembled_log_text
         if apply_limits:
             all_lines = self._assembled_log_text.splitlines() if self._assembled_log_text else []
-            max_lines = self.MAX_ASSEMBLED_LOG_LINES_PER_TOOL_CALL
-            if len(all_lines) > max_lines:
-                head_n = max_lines // 2
-                tail_n = max_lines - head_n
-                kept_lines = all_lines[:head_n] + [
-                    f"... ({len(all_lines) - max_lines} lines omitted for token safety) ..."
-                ] + all_lines[-tail_n:]
+            kept_lines, shown = self._window_lines(
+                all_lines,
+                self.MAX_ASSEMBLED_LOG_LINES_PER_TOOL_CALL,
+                self.MAX_ASSEMBLED_LOG_CHARS_PER_TOOL_CALL,
+            )
+            if shown:
                 body = "\n".join(kept_lines)
-                header.append(
-                    f"⚠ Lines windowed: showing {max_lines}/{len(all_lines)} lines for token safety."
-                )
+                header.append(f"⚠ Lines windowed for token safety: {shown}.")
 
+            # Not reached: the window above already fits the character limit.
             if len(body) > self.MAX_ASSEMBLED_LOG_CHARS_PER_TOOL_CALL:
                 body = body[:self.MAX_ASSEMBLED_LOG_CHARS_PER_TOOL_CALL]
                 header.append(
@@ -853,6 +851,146 @@ class LogScopeMixin:
                 )
 
         return "[" + " | ".join(header) + "]\n" + body
+
+    _LINE_CLOCK_RE = re.compile(r"^<(\d{2}:\d{2}:\d{2})")
+    #: Lines kept from the whole window even when they fall outside the run
+    #: around the issue time, and the share of the budget they may use.
+    _KEY_EVENT_RE = re.compile(r"FAIL|TIMEOUT|ERROR|ASSERT|DISCONNECT|DEAUTH|DISASSOC", re.IGNORECASE)
+    KEY_EVENT_SHARE = 0.25
+
+    def _issue_line_index(self, lines: list) -> Optional[int]:
+        """Index of the first compact line at or after the issue time.
+
+        Compact lines carry only a clock ("<HH:MM:SS...>"), in log order. A
+        clock more than 12 hours earlier than the one before it is read as the
+        next day, and so is an issue time more than 12 hours before the first
+        line, so a window across midnight still finds its place. The last timed
+        line when every line is earlier; None without an issue time or without
+        any timed line.
+        """
+        issue_time = getattr(self, "issue_time", None)
+        if not issue_time:
+            return None
+        half_day = 12 * 3600
+        target = issue_time.hour * 3600 + issue_time.minute * 60 + issue_time.second
+        prev = first = last = None
+        day = 0
+        for i, line in enumerate(lines):
+            m = self._LINE_CLOCK_RE.match(line)
+            if not m:
+                continue
+            h, mi, sec = (int(x) for x in m.group(1).split(":"))
+            clock = h * 3600 + mi * 60 + sec
+            if prev is not None and clock < prev - half_day:
+                day += 24 * 3600
+            prev = clock
+            clock += day
+            if first is None:
+                first = clock
+                if target < first - half_day:
+                    target += 24 * 3600
+            if clock >= target:
+                return i
+            last = i
+        return last
+
+    def _window_lines(self, lines: list, max_lines: int, max_chars: int) -> Tuple[list, str]:
+        """
+        The lines to show when they do not all fit, and a note saying which.
+
+        A contiguous run centred on the issue time, so the moment the user
+        asked about is always shown; the start and the end of the window when
+        there is no issue time to centre on. Lines and characters are both
+        counted here, so nothing has to cut the result off at its end later.
+        That cut used to drop the whole second half -- the half holding the
+        issue -- whenever the lines were long. Returns (lines, "") when
+        everything fits.
+        """
+        n = len(lines)
+        size = [len(line) + 1 for line in lines]
+        if n <= max_lines and sum(size) <= max_chars:
+            return lines, ""
+        budget = max_chars - 120            # room for the omitted-lines markers
+
+        anchor = self._issue_line_index(lines)
+        if anchor is not None:
+            if size[anchor] > budget:
+                return [lines[anchor][:budget]], f"1 clipped line of {n}, at the issue time"
+            # Failure lines anywhere in the window first, within a share of the
+            # budget: the run below can be filled by chatter (EAPOL frames
+            # alternating RX/TX) long before it reaches a failure seconds away.
+            # The nearest line of each kind of failure comes first, so thirty
+            # repeats of one failure do not crowd out a different one.
+            events = sorted((i for i in range(n) if i != anchor and self._KEY_EVENT_RE.search(lines[i])),
+                            key=lambda i: abs(i - anchor))
+            kinds, first_of_kind = set(), []
+            for i in events:
+                kind = re.sub(r"[0-9A-Fa-f]{2,}|\d+", "#", lines[i].split(">", 1)[-1])
+                if kind not in kinds:
+                    kinds.add(kind)
+                    first_of_kind.append(i)
+            firsts = set(first_of_kind)
+            events = first_of_kind + [i for i in events if i not in firsts]
+            marker = 40                     # an omitted-lines marker may come with each one
+            # Within the share, and within what the issue-time line leaves.
+            allowance = min(budget * self.KEY_EVENT_SHARE, budget - size[anchor])
+            picked, event_chars = set(), 0
+            for i in events:
+                if len(picked) >= max_lines // 4:
+                    break
+                if event_chars + size[i] + marker <= allowance:
+                    picked.add(i)
+                    event_chars += size[i] + marker
+
+            lo = hi = anchor
+            used = size[anchor] + event_chars
+            while hi - lo + 1 + len(picked) < max_lines:
+                sides = [i for i in (lo - 1, hi + 1) if 0 <= i < n]
+                # The nearer side first, so the run grows evenly both ways.
+                sides.sort(key=lambda i: abs(i - anchor))
+                # A failure line already counted costs nothing more.
+                taken = next((i for i in sides if i in picked or used + size[i] <= budget), None)
+                if taken is None:
+                    break
+                if taken in picked:
+                    picked.discard(taken)
+                else:
+                    used += size[taken]
+                lo, hi = min(lo, taken), max(hi, taken)
+
+            kept, prev = [], -1
+            for i in sorted(picked | set(range(lo, hi + 1))):
+                if i > prev + 1:
+                    kept.append(f"... ({i - prev - 1} lines omitted) ...")
+                kept.append(lines[i])
+                prev = i
+            if prev < n - 1:
+                kept.append(f"... ({n - 1 - prev} lines omitted) ...")
+            clock = self.issue_time.strftime("%H:%M:%S")
+            shown = f"showing {hi - lo + 1}/{n} lines around the issue time {clock}"
+            if picked:
+                shown += f", plus {len(picked)} failure lines from the rest of the window"
+            return kept, shown
+
+        head, tail, used = [], [], 0
+        i, j = 0, n - 1
+        while i <= j and len(head) + len(tail) < max_lines:
+            k = i if len(head) <= len(tail) else j
+            if used + size[k] > budget:
+                if not head and not tail:
+                    # One line longer than the budget: clip it, not show nothing.
+                    head.append(lines[k][:budget])
+                    i += 1
+                break
+            used += size[k]
+            if k == i:
+                head.append(lines[i])
+                i += 1
+            else:
+                tail.append(lines[j])
+                j -= 1
+        kept = head + [f"... ({n - len(head) - len(tail)} lines omitted) ..."] + tail[::-1]
+        return kept, f"showing the first {len(head)} and last {len(tail)} of {n} lines"
 
     SKILL_FOCUS_CHUNKS = 8
 
@@ -946,19 +1084,6 @@ class LogScopeMixin:
         lines = list(cached.get("lines", []) or [])
         line_count = len(lines)
 
-        # Keep head+tail to preserve both early and latest evidence in this skill;
-        # an agent that opts in ("spread", the Sleep Study analysis) samples the
-        # whole window instead.
-        focus_lines = lines
-        if getattr(self, "SKILL_FOCUS_SAMPLING", "head_tail") == "spread":
-            focus_lines = self._spread_focus_lines(lines)
-        elif line_count > self.MAX_SKILL_FOCUS_LINES:
-            head_n = self.MAX_SKILL_FOCUS_LINES // 2
-            tail_n = self.MAX_SKILL_FOCUS_LINES - head_n
-            focus_lines = lines[:head_n] + [
-                f"... ({line_count - self.MAX_SKILL_FOCUS_LINES} lines omitted) ..."
-            ] + lines[-tail_n:]
-
         # Small cross-skill reminder, not full assembled body.
         other_skills = [k for k in sorted(self._filter_cache_by_skill.keys()) if k != skill_name]
         recent_history = []
@@ -973,11 +1098,31 @@ class LogScopeMixin:
             recent_history = recent_history[:self.MAX_RECENT_SKILL_HISTORY_LINES]
             recent_history.append("... (recent skill history truncated) ...")
 
+        # This skill's lines get what the tool result has left once the hints
+        # and headers are in. The tool result is clipped again from its end at
+        # MAX_TOOL_RESULT_CHARS_IN_MESSAGES, below MAX_SKILL_FOCUS_CHARS, so the
+        # smaller of the two is the real limit. An agent that opts in
+        # ("spread", the Sleep Study analysis) samples the whole window;
+        # every other one sees a run around the issue time.
+        shown = ""
+        if getattr(self, "SKILL_FOCUS_SAMPLING", "head_tail") == "spread":
+            focus_lines = self._spread_focus_lines(lines)
+        else:
+            limit = min(self.MAX_SKILL_FOCUS_CHARS,
+                        getattr(self, "MAX_TOOL_RESULT_CHARS_IN_MESSAGES", self.MAX_SKILL_FOCUS_CHARS))
+            hints_chars = sum(len(line) + 1 for line in recent_history)
+            focus_lines, shown = self._window_lines(
+                lines, self.MAX_SKILL_FOCUS_LINES, max(2000, limit - hints_chars - 600))
+
         parts = [
             f"=== Skill Focus: {skill_name} ===",
             f"Current skill matched lines: {line_count}",
             f"New lines merged this round: {new_added}",
             f"Assembled total lines (stored): {total_count}",
+        ]
+        if shown:
+            parts.append(f"Lines windowed for token safety: {shown}")
+        parts += [
             "",
             "=== Current Skill Evidence (message-only compact view) ===",
             "\n".join(focus_lines) if focus_lines else "(no lines)",

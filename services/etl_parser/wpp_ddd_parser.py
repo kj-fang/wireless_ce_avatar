@@ -12,6 +12,7 @@ and your desired filters
 """
 
 import re
+import csv
 import argparse
 import logging
 import os
@@ -27,6 +28,7 @@ import requests
 import urllib3
 
 from configs.global_configs import app_config
+from services.etl_parser.tool_cache import ensure_tool
 
 
 
@@ -94,6 +96,21 @@ DRIVER_PATH_LIST = ["zip_listener_path", "jer_server_path", "dfs_path"]
 # PF URLs
 POTATO_FARM_SITE_LIST = ["potatofarm.intel.com", "potatofarm-pre.intel.com"]
 
+# Anubis: long-term PDB archive, only consulted once PF has purged a build (~2 weeks).
+# The env vars override the defaults per machine.
+ANUBIS_DATA_ROOT = r"\\DESKTOP-SRO0TH3.itwn.intel.com\Shares\[Driver]\[Anubis]"
+ANUBIS_SYMBOL_STORE = os.environ.get("ANUBIS_SYMBOL_STORE") or os.path.join(ANUBIS_DATA_ROOT, "SymbolStore")
+# TEST ONLY: set ANUBIS_ONLY=1 to skip local cache, PF and the next-to-log file and fetch PDBs from Anubis only.
+ANUBIS_ONLY = os.environ.get("ANUBIS_ONLY", "").lower() in ("1", "true", "yes")
+# comp_type (PF Driver/<comp_type>/... folder) -> (Anubis product, build-id match mode).
+# "contains": Anubis build version is the whole ZIP name, which embeds the Jenkins build ID.
+# "exact":    Anubis build version is "<Jenkins build ID>_<WinA|WinT|...>"; WinA and WinT players share a file name, so the variant must match.
+# Registrations made before the variant was recorded (bare build ID) are never used.
+ANUBIS_PRODUCT_BY_COMP_TYPE = {
+    "fre": ("WiFiDriver", "contains"),
+    "ddd_free_logs": ("DDDPlayer", "exact"),
+}
+
 
 def _persistent_cache_dir() -> str:
     """Folder that survives temp cleanup for PDB / DDD-player copies:
@@ -101,6 +118,55 @@ def _persistent_cache_dir() -> str:
     base = getattr(app_config, "avatarfiles_dir", None) or os.path.join(
         os.environ.get("LOCALAPPDATA") or os.environ["tmp"], "IntelAvatar")
     return os.path.join(base, "pdb_cache")
+
+
+def _tools_cache_dir() -> str:
+    """Writable place for tools downloaded because a share has a newer copy than the one shipped."""
+    return os.path.join(os.path.dirname(_persistent_cache_dir()), "tools")
+
+
+# Tools shipped with AVATAR (refresh_bundled_tools.py fills this folder and versions.json).
+_BUNDLED_TOOLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
+
+
+def _ensure_tool(name: str, share_path: str):
+    return ensure_tool(name, share_path, _tools_cache_dir(), _BUNDLED_TOOLS_DIR, emit_and_log)
+
+
+def _symstore_find(store: str, product: str, match_mode: str, build_id, file_name: str, variant: str = None):
+    """(path, transaction id) of file_name for a build in a symstore, newest registration first, or None.
+
+    000Admin\\history.txt maps product + build version to a transaction; that transaction's file lists
+    "<name>\\<GUID+age>", which is the folder holding the PDB.
+    """
+    admin = os.path.join(store, "000Admin")
+    build_id = str(build_id)
+    if match_mode == "exact":
+        wanted = f"{build_id}_{variant}".lower() if variant else build_id
+        matches = lambda version: version.lower() == wanted
+    else:
+        build_re = re.compile(rf"(?<!\d){re.escape(build_id)}(?!\d)")
+        matches = lambda version: bool(build_re.search(version))
+
+    with open(os.path.join(admin, "history.txt"), "r", encoding="utf-8", errors="replace") as f:
+        rows = [row for row in csv.reader(f) if len(row) > 6]
+
+    for row in reversed(rows):
+        txn_id, op, row_product, version = row[0], row[1], row[5], row[6]
+        if op != "add" or row_product != product or not matches(version):
+            continue
+        try:
+            with open(os.path.join(admin, txn_id), "r", encoding="utf-8", errors="replace") as f:
+                entries = [entry_row[0] for entry_row in csv.reader(f) if entry_row]
+        except OSError:
+            continue
+        for entry in entries:
+            name, _, guid = entry.partition("\\")
+            if name.lower() == file_name.lower() and guid:
+                candidate = os.path.join(store, name, guid, name)
+                if os.path.isfile(candidate):
+                    return candidate, txn_id
+    return None
 
 
 class CacheManager:
@@ -240,13 +306,19 @@ class Parser:
 
     def copy_artifacts_to_local_ws(self) -> None:
         """
-        function copies some artifacts listed in FILES_TO_COPY lists to local workspace
+        function copies the tools listed in FILES_TO_COPY lists to the local workspace.
+        they come from the tools shipped with AVATAR; ARTIFACTS_SHARE is only checked for a newer copy
         """
-        emit_and_log(f"--> copying files from {ARTIFACTS_SHARE}")
+        emit_and_log(f"--> preparing tools (downloaded from {ARTIFACTS_SHARE} only if it has a newer copy)")
         emit_and_log(f"<-- to {self.workspace}")
 
         for file_to_copy in self.files_to_copy:
-            shutil.copyfile(os.path.join(ARTIFACTS_SHARE, file_to_copy), file_to_copy)
+            src = _ensure_tool(file_to_copy, os.path.join(ARTIFACTS_SHARE, file_to_copy))
+            if not src:
+                msg = f"{file_to_copy} is not available (not shipped with AVATAR and {ARTIFACTS_SHARE} is unreachable)"
+                emit_error(msg, fatal=True)
+                raise WppParserError(msg)
+            shutil.copyfile(src, file_to_copy)
             emit_and_log(f"successfully copied {file_to_copy}")
 
         # copy log file
@@ -275,11 +347,13 @@ class Parser:
         except PermissionError:
             log.warning("there are no permissions to copy parsed file to original path")
 
-    def __send_rest_call_to_pf(self, api_name: str) -> dict:
+    def __send_rest_call_to_pf(self, api_name: str, fatal: bool = True) -> dict:
         """
         function sends REST call to PF web with given API
         function returns the JSON dict provided by PF
         assumption: PF API returns JSON
+        fatal=False: when no PF site answers, raise WppParserError without a fatal UI error,
+        so the caller can fall back (e.g. to Anubis)
         """
         # add the token of the sys_wirelessce user
         headers = {"X-Api-Token": "ggmuaUOTsdF7Vjm7Mp4SoKmfG3NV41P8IL0zYqAOghM"}
@@ -324,21 +398,25 @@ class Parser:
                 log.error("PF returned an invalid build response (%s); URL: %s", type(exc).__name__, url)
 
         message = "Failed to fetch build info from any Potato Farm site; see logs for request or response errors"
-        emit_error(message, fatal=True)
+        if fatal:
+            emit_error(message, fatal=True)
+        else:
+            log.warning(message)
         raise WppParserError(message)
 
-    def __get_build_details(self, jenkins_build_id: str) -> dict:
+    def __get_build_details(self, jenkins_build_id: str, fatal: bool = True) -> dict:
         """
         function retrieves build details from PF based on jenkins build ID
         """
         # query PF API to get more details about build ID
-        return self.__send_rest_call_to_pf(f"api/external/get_build?jenkins_build_id={jenkins_build_id}&strict")
+        return self.__send_rest_call_to_pf(
+            f"api/external/get_build?jenkins_build_id={jenkins_build_id}&strict", fatal=fatal)
 
-    def get_latest_nightly(self) -> dict:
+    def get_latest_nightly(self, fatal: bool = True) -> dict:
         """
         function retrieves latest master nightly details from PF
         """
-        return self.__send_rest_call_to_pf("api/external/get_latest_nightly")
+        return self.__send_rest_call_to_pf("api/external/get_latest_nightly", fatal=fatal)
 
     @staticmethod
     def __get_tat_file() -> str:
@@ -401,40 +479,71 @@ class Parser:
         # calculate the number of days in time delta
         return (datetime.datetime.now() - datetime_object).days
 
+    def __anubis_lookup(self, jenkins_build_id: int, file_name: str, comp_type: str, os_type: str):
+        """
+        path of this build's file in Anubis's Symbol Store (read-only lookup), or None.
+        Never raises: a miss just means "try the next fallback".
+        """
+        if comp_type not in ANUBIS_PRODUCT_BY_COMP_TYPE:
+            return None
+
+        product, match_mode = ANUBIS_PRODUCT_BY_COMP_TYPE[comp_type]
+        variant = os_type if match_mode == "exact" else None
+        try:
+            found = _symstore_find(ANUBIS_SYMBOL_STORE, product, match_mode, jenkins_build_id, file_name, variant)
+        except OSError as exc:
+            log.warning(f"Anubis symbol store is not readable ({exc!r}); skipping Anubis")
+            return None
+
+        if not found:
+            log.warning(f"Anubis has no record of {file_name} for build {jenkins_build_id}{' ' + variant if variant else ''}")
+            return None
+
+        store_path, transaction_id = found
+        emit_and_log(f"found {file_name} in Anubis: {store_path} (transaction {transaction_id})")
+        return store_path
+
     def __copy_driver_file_to_ws(self, jenkins_build_id: int, os_type: str, file_name: str, comp_type: str) -> None:
         """
         function find the relevant driver file and copies to workspace
-        flow:
-        >>> query PF with this ID to get the build paths
-        >>> copy the relevant file to local WS
+        search order (stop at the first hit): local cache -> PF -> Anubis -> file next to the log
         """
-        # get build details from PF server
-        res = self.__get_build_details(jenkins_build_id)
-
-        # print the build date
-        built_days_ago = self.__get_build_days_ago(res)
-        drv_branch = res["drv_branch"]
-        emit_and_log(f"drv_branch: {drv_branch} [{built_days_ago} days ago]")
-
         # try to get the file from cache
         file_path = None
         cache_manager = CacheManager(jenkins_build_id, os_type, file_name)
-        file_path = cache_manager.get_binary_path()
+        file_path = None if ANUBIS_ONLY else cache_manager.get_binary_path()
 
         # get the file, in case not found in cache
         if not file_path:
+            res = None
+            if ANUBIS_ONLY:
+                emit_and_log("ANUBIS_ONLY test mode: skipping local cache and PF")
+            else:
+                # only now is it worth asking PF (no PF call or network needed for a cached build)
+                try:
+                    res = self.__get_build_details(jenkins_build_id, fatal=False)
+                except WppParserError:
+                    # PF unreachable: not the end - Anubis may still have the build
+                    emit_and_log("PF is unreachable - trying Anubis")
+
             # try to get the driver file from any of the paths below
             file_dir_path = ""
 
-            for driver_path in DRIVER_PATH_LIST:
-                if driver_path in res:
-                    try:
-                        if os.path.isdir(res[driver_path]):
-                            file_dir_path = res[driver_path]
-                            break
-                    except TypeError:
-                        # path not found
-                        pass
+            if res:
+                # print the build date
+                built_days_ago = self.__get_build_days_ago(res)
+                drv_branch = res["drv_branch"]
+                emit_and_log(f"drv_branch: {drv_branch} [{built_days_ago} days ago]")
+
+                for driver_path in DRIVER_PATH_LIST:
+                    if driver_path in res:
+                        try:
+                            if os.path.isdir(res[driver_path]):
+                                file_dir_path = res[driver_path]
+                                break
+                        except TypeError:
+                            # path not found
+                            pass
 
             if file_dir_path:
                 # driver and file path found
@@ -456,8 +565,14 @@ class Parser:
                     # exit outer loop
                     if file_path:
                         break
-            else:
+            elif not ANUBIS_ONLY:
                 log.warning(f"failed to find {file_name} inside PF folders - probably was purged")
+
+            if not file_path:
+                # PF no longer has it: ask Anubis's long-term archive before falling back
+                file_path = self.__anubis_lookup(jenkins_build_id, file_name, comp_type, os_type)
+
+            if not file_path and not ANUBIS_ONLY:
                 # try to see if orig folder has file
                 local_file_name = os.path.join(os.path.dirname(self.binary_path), file_name)
                 if os.path.isfile(local_file_name):
@@ -465,13 +580,11 @@ class Parser:
                     emit_and_log(f"found local file to use: {local_file_name}")
                     # override file path dir
                     file_path = local_file_name
-                else:
-                    emit_error(f"failed to find build path - {file_name} could not be extracted", fatal=True)
-                    raise WppParserError(f"failed to find build path - {file_name} could not be extracted")
 
             if not file_path:
-                emit_error(f"failed to find file in {file_path_glob}", fatal=True)
-                raise WppParserError(f"failed to find file in {file_path_glob}")
+                msg = f"failed to find {file_name} for build {jenkins_build_id} in PF, Anubis, or next to the log"
+                emit_error(msg, fatal=True)
+                raise WppParserError(msg)
 
         # directory cannot have multiple PDBs with same name, therefore, add _build suffix
         local_pdb_name = file_name.replace(".pdb", f"_{jenkins_build_id}.pdb")
@@ -701,9 +814,18 @@ class DddParser(Parser):
         >>> get latest nightly build, extract build ID
         >>> fetch latest DDD player, to extract the exact sha1
         >>> get the right DDD player and parse the binary
+        returns (0, "") when this approach cannot be used, so the caller reads the binary header instead
         """
+        if ANUBIS_ONLY:
+            emit_and_log("ANUBIS_ONLY test mode: skipping the latest nightly lookup")
+            return (0, "")
+
         # get latest nightly build details from PF server
-        res = self.get_latest_nightly()
+        try:
+            res = self.get_latest_nightly(fatal=False)
+        except WppParserError:
+            emit_and_log("PF is unreachable - reading the build ID from the DDD binary instead")
+            return (0, "")
 
         # copy latest DDD player to workspace
         self.copy_ddd_player_to_ws(res["jenkins_build_id"], "WinT")

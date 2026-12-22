@@ -174,15 +174,23 @@ class ConversationMixin:
         """
         The BACKGROUND CONTEXT block the system prompt opens with.
 
-        Built from issue_context, which prime_with_context() fills in and
-        which does not change during a conversation. It lives in its own
-        method so the first turn and a later rebuild cannot drift apart: the
-        rebuild has to reproduce this block exactly, or refreshing the prompt
-        would quietly drop the case number from the agent's context.
-        """
-        if not self.issue_context:
-            return ""
+        Built from issue_context (which prime_with_context() fills in and
+        which does not change during a conversation) and current_log_path.
+        It lives in its own method so the first turn and a later rebuild
+        cannot drift apart: the rebuild has to reproduce this block exactly,
+        or refreshing the prompt would quietly drop the case number -- or the
+        loaded file's path -- from the agent's context.
 
+        current_log_path is included unconditionally (not gated behind
+        issue_context) because some tools (e.g. run_powershell) take a path
+        as part of a free-form argument the model itself composes, unlike
+        fetch_filtered_logs/query_log_detail/etc., whose Python code already
+        reads self.current_log_path internally and never asks the model to
+        name it. Without this, a model asked to act on "the loaded file"
+        has no real path to put in such a command and fabricates one instead
+        of asking -- see docs/workpad/pcap_tshark_tool/ for the incident this
+        fixes.
+        """
         context_parts = []
         if self.issue_context.get("case_nbr"):
             context_parts.append(f"**Case Number:** {self.issue_context.get('case_nbr')}")
@@ -190,6 +198,8 @@ class ConversationMixin:
             context_parts.append(f"**Issue Type:** {self.issue_context.get('issue_type')}")
         if self.issue_context.get("subject"):
             context_parts.append(f"**Subject:** {self.issue_context.get('subject')}")
+        if self.current_log_path:
+            context_parts.append(f"**Loaded File:** {self.current_log_path}")
         if not context_parts:
             return ""
         return "\n=== BACKGROUND CONTEXT ===\n" + "\n".join(context_parts) + "\n\n"
@@ -1006,7 +1016,19 @@ class ConversationMixin:
                             detail_sig = f"{anchor_text.lower()}|{anchor_ts}"
                             detail_call_counts[detail_sig] = detail_call_counts.get(detail_sig, 0) + 1
 
-                        _emit({"role": "agent", "content": f"🔍 **Invoking** `{skill_label}`..."})
+                        # run_powershell's argument is the actual command the model
+                        # composed -- surface it verbatim so the live step stream
+                        # shows what will run, not just the tool's name.
+                        if args.get("command"):
+                            _emit({
+                                "role": "agent",
+                                "content": (
+                                    f"🔍 **Invoking** `{skill_label}`:\n"
+                                    f"```powershell\n{args['command']}\n```"
+                                ),
+                            })
+                        else:
+                            _emit({"role": "agent", "content": f"🔍 **Invoking** `{skill_label}`..."})
                         tool_result = self._invoke_tool(tool_call.function.name, args)
 
                         if tool_call.function.name == "query_log_detail":

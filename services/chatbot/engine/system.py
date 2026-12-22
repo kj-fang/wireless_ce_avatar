@@ -189,10 +189,17 @@ class AgentCapabilityPolicy:
     log_in_decode_host_clock: bool = True
 
 
-WIFI_AGENT_POLICY = AgentCapabilityPolicy()
+# run_powershell: staged rollout, generic_chatbot exercises it first (see
+# docs/workpad/pcap_tshark_tool/). Not a permanent subsystem exclusion like
+# the other disabled_tools entries below -- flip it on here once proven out.
+WIFI_AGENT_POLICY = AgentCapabilityPolicy(
+    disabled_tools=frozenset({"run_powershell"}),
+)
 NW_AGENT_POLICY = AgentCapabilityPolicy(
     profile="nw",
-    disabled_tools=frozenset({"softAP_supported_channel"}),
+    # run_powershell: staged rollout, generic_chatbot exercises it first (see
+    # docs/workpad/pcap_tshark_tool/). Not a permanent subsystem exclusion.
+    disabled_tools=frozenset({"softAP_supported_channel", "run_powershell"}),
     ace_playbooks=False,
     cooperative_cancellation=False,
     repair_tool_history=False,
@@ -211,7 +218,9 @@ NW_AGENT_POLICY = AgentCapabilityPolicy(
 )
 BT_AGENT_POLICY = AgentCapabilityPolicy(
     profile="bt",
-    disabled_tools=frozenset({"lookup_assert_code", "softAP_supported_channel"}),
+    # run_powershell: staged rollout, generic_chatbot exercises it first (see
+    # docs/workpad/pcap_tshark_tool/). Not a permanent subsystem exclusion.
+    disabled_tools=frozenset({"lookup_assert_code", "softAP_supported_channel", "run_powershell"}),
     follow_up_max_steps=None,
     # .hci.txt keeps the customer's clock. Unread today: BtLogAgentSystem
     # overrides prime_with_context without calling super().
@@ -223,7 +232,9 @@ BT_AGENT_POLICY = AgentCapabilityPolicy(
 # timestamps are already the customer's clock -- the same clock IPS reports.
 LINUX_AGENT_POLICY = AgentCapabilityPolicy(
     profile="linux",
-    disabled_tools=frozenset({"lookup_assert_code", "softAP_supported_channel"}),
+    # run_powershell: staged rollout, generic_chatbot exercises it first (see
+    # docs/workpad/pcap_tshark_tool/). Not a permanent subsystem exclusion.
+    disabled_tools=frozenset({"lookup_assert_code", "softAP_supported_channel", "run_powershell"}),
     log_in_decode_host_clock=False,
 )
 # A log of unknown/arbitrary domain cannot assume the Wi-Fi/BT firmware

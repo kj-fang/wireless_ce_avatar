@@ -267,9 +267,15 @@ class _AnthropicCompletions:
             # Snapshot the client that will actually service this attempt so a
             # concurrent rotation on another thread cannot misattribute the
             # 429 to the wrong pool entry.
-            client_snapshot = self._adapter._client
+            # Client and token are read as one pair: during a rotation the pool
+            # already names the next token while the old client may still be
+            # in place, and blaming the new token would kill it unused.
             pool = self._adapter._pool
-            used_token = pool.current()[1] if pool is not None else None
+            with self._adapter._swap_lock:
+                client_snapshot = self._adapter._client
+                used_token = self._adapter._client_token
+            if used_token is None and pool is not None:
+                used_token = pool.current()[1]
             try:
                 return _AnthropicResponseAdapter(
                     client_snapshot.messages.create(**params)
@@ -326,6 +332,9 @@ class AnthropicOpenAIAdapter:
     def __init__(self, anthropic_client, pool=None, client_factory=None, helper=None):
         self._client = anthropic_client
         self._pool = pool
+        # The token self._client was built with, swapped together with it.
+        self._client_token = pool.current()[1] if pool is not None else None
+        self._swap_lock = threading.Lock()
         self._client_factory = client_factory
         self._helper = helper
         self.chat = _AnthropicChatAdapter(self)
@@ -333,15 +342,26 @@ class AnthropicOpenAIAdapter:
     def _rebuild_underlying(self, new_token):
         if self._client_factory is None:
             raise RuntimeError("client_factory required to rotate tokens")
-        old_client = self._client
         # Concurrent rotations may briefly build two clients; the loser is GC'd.
-        self._client = self._client_factory(new_token)
-        close = getattr(old_client, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        new_client = self._client_factory(new_token)
+        with self._swap_lock:
+            old_client = self._client
+            self._client, self._client_token = new_client, new_token
+        # Other threads (e.g. Sleep Study sessions analysed in parallel) may
+        # still have requests in flight on the old client: closing it now would
+        # break them. Retired clients are kept and closed a few rotations later.
+        with self._swap_lock:
+            retired = self.__dict__.setdefault("_retired_clients", [])
+            retired.append(old_client)
+            to_close = retired[:-4] if len(retired) > 4 else []
+            del retired[:len(to_close)]
+        for client in to_close:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def hot_swap_token(self, new_token, new_pool_entries=None, random_start=False):
         """In-place update of underlying client and token pool.

@@ -2471,7 +2471,7 @@ def _decode_steps(etl_path: str, head: str):
 
 def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str,
                    agent_factory, max_steps: int, on_agent=None,
-                   log_clock: Optional[int] = None) -> Iterator[dict]:
+                   log_clock: Optional[int] = None, defer_agent: bool = False) -> Iterator[dict]:
     """
     Analyse one time point in p.driver_log_path. Yields "step" events for
     the pipeline's own progress and "agent_step" events carrying each step
@@ -2573,8 +2573,13 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
             if p.log_clock_note:
                 yield {"type": "step", "content": f"🕐 {p.log_clock_note}"}
             p.driver_log_files = [h.describe() for h in hits]
+            # The agent writes scoped.txt / filterlogN.txt beside its log: with
+            # agents running at once, each point gets its own folder so one
+            # session's evidence files cannot overwrite another's.
+            point_dir = os.path.join(out_dir, f"point{p.index:02d}") if defer_agent else out_dir
+            os.makedirs(point_dir, exist_ok=True)
             p.excerpt_path = os.path.join(
-                out_dir, f"point{p.index:02d}_session{p.session_id}_{p.device}.log")
+                point_dir, f"point{p.index:02d}_session{p.session_id}_{p.device}.log")
             yield {"type": "step", "content": (
                 f"{head}: cutting the driver log — "
                 + ", ".join(f"`{h.describe()['file']}`" for h in hits) + "…")}
@@ -2655,8 +2660,71 @@ def _analyze_point(p: TimePoint, indexed: dict, log_warnings: list, out_dir: str
                         + sleepstudy_context.context_text(p.standby_context))
                 yield {"type": "step", "content": (
                     f"{head}: {ex['lines']} lines → {DEVICE_LABELS[p.device]} agent…")}
+                if defer_agent:
+                    # Cut and primed: the caller runs the agents, several at once.
+                    return True
                 yield from _agent_steps(p, agent_factory, max_steps, on_agent)
     yield {"type": "step", "content": f"{head}: **{p.status}** {p.message}".rstrip()}
+    return False
+
+
+def _finish_agent(p: TimePoint, kind: str, value) -> None:
+    """A point's status once its agent returned ("ok") or raised ("failed")."""
+    if kind == "ok":
+        # agent.chat() reports a provider failure or an exhausted reasoning
+        # budget in its return value instead of raising, and that text must
+        # not reach the combined report as a driver's conclusion.
+        if p.agent_result_type == "error":
+            p.status = STATUS_AGENT_FAILED
+            p.message = f"Agent failed: {p.agent_report or 'no reason given'}"
+        else:
+            p.status = STATUS_ANALYZED
+    else:
+        p.status = STATUS_AGENT_FAILED
+        p.message = f"Agent failed: {type(value).__name__}: {value}"
+
+
+def _agents_in_parallel(points: list, agent_factory, max_steps: int, workers: int) -> Iterator[dict]:
+    """
+    Run the agents of points already cut (_analyze_point(defer_agent=True)),
+    `workers` at a time: each session waits on its own LLM calls, so the run
+    takes about as long as its slowest few sessions instead of all of them in
+    a row. Yields each agent's steps as they happen (tagged with the point's
+    index), then the point's status line and its "point" event as it finishes.
+    """
+    events: queue.Queue = queue.Queue()
+    pending: queue.Queue = queue.Queue()
+    for p in points:
+        pending.put(p)
+
+    def worker():
+        # A fixed number of threads takes points off the queue: a job with
+        # many sessions does not start one thread per session.
+        while True:
+            try:
+                p = pending.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                agent = agent_factory(p.device)
+                _run_agent(p, agent, max_steps,
+                           on_step=lambda st, p=p: events.put(("step", p, st)))
+                events.put(("ok", p, None))
+            except Exception as exc:
+                events.put(("failed", p, exc))
+
+    for _ in range(max(1, min(workers, len(points)))):
+        threading.Thread(target=worker, daemon=True).start()
+    left = len(points)
+    while left:
+        kind, p, value = events.get()
+        if kind == "step":
+            yield {"type": "agent_step", "step": value, "point": p.index}
+            continue
+        _finish_agent(p, kind, value)
+        yield {"type": "step", "content": f"{_head(p)}: **{p.status}** {p.message}".rstrip()}
+        yield {"type": "point", "data": p.to_dict()}
+        left -= 1
 
 
 def _agent_steps(p: TimePoint, agent_factory, max_steps: int, on_agent) -> Iterator[dict]:
@@ -2678,19 +2746,8 @@ def _agent_steps(p: TimePoint, agent_factory, max_steps: int, on_agent) -> Itera
         kind, value = steps.get()
         if kind == "step":
             yield {"type": "agent_step", "step": value}
-        elif kind == "ok":
-            # agent.chat() reports a provider failure or an exhausted reasoning
-            # budget in its return value instead of raising, and that text must
-            # not reach the combined report as a driver's conclusion.
-            if p.agent_result_type == "error":
-                p.status = STATUS_AGENT_FAILED
-                p.message = f"Agent failed: {p.agent_report or 'no reason given'}"
-            else:
-                p.status = STATUS_ANALYZED
-            return
         else:
-            p.status = STATUS_AGENT_FAILED
-            p.message = f"Agent failed: {type(value).__name__}: {value}"
+            _finish_agent(p, kind, value)
             return
 
 
@@ -2963,6 +3020,7 @@ def run_pipeline(
     overrides: Optional[dict] = None,
     caller_points: Optional[list] = None,
     include_ac: bool = False,
+    parallel: int = 1,
 ) -> Iterator[dict]:
     """
     Analyse every time point and yield events: "step" and "agent_step" as in
@@ -3080,11 +3138,22 @@ def run_pipeline(
         log_warnings: list[str] = []
         out_dir = out_dir or tempfile.mkdtemp(prefix="sleepstudy_")
         os.makedirs(out_dir, exist_ok=True)
+        # Logs are cut one point after another (decoding shares the index);
+        # with parallel > 1 the agents then run several at once.
+        deferred = []
         for p in points:
             p.driver_log_path = chosen.get(p.index, "")
             p.issue_description = _issue_description(p, drip_threshold, point_template)
-            yield from _analyze_point(p, indexed, log_warnings, out_dir, agent_factory, max_steps)
+            if (yield from _analyze_point(p, indexed, log_warnings, out_dir, agent_factory, max_steps,
+                                          defer_agent=parallel > 1 and agent_factory is not None)):
+                deferred.append(p)
+                continue
             yield {"type": "point", "data": p.to_dict()}
+        if deferred:
+            yield {"type": "step", "content": (
+                f"Analysing {len(deferred)} session(s) with the driver-log agent, "
+                f"{min(parallel, len(deferred))} at a time…")}
+            yield from _agents_in_parallel(deferred, agent_factory, max_steps, parallel)
 
         result = {
             "source": html_path,

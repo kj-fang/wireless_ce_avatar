@@ -3,16 +3,15 @@ import unittest
 from pydantic import ValidationError
 
 from services.handsfree.investigation_contracts import (
-    EvidenceRequest, EvidenceRetrievalOutput, InvestigationOutput, LogAnalyzerOutput,
-    ModelCallUsage, QuestionAnswerOutput,
+    EvidenceRequest, EvidenceRetrievalOutput, InvestigationOutput, LogAnalyzerOutput, LogFinding, LogObservation,
+    ModelCallUsage, QuestionAnswerOutput, SourceLocation,
 )
 from services.handsfree.investigation_controller import (
     InvalidTransition, apply_log_analysis, apply_question_answer, apply_retrieval,
-    begin_log_analysis, finalize_review_draft,
+    finalize_review_draft,
     finish_investigation, request_evidence, route_case,
 )
-from services.handsfree.investigation_log_analyzer import analyze_wifi_log_text
-from unit_tests.test_handsfree_investigation_store import make_state
+from unit_tests.test_handsfree_investigation_store import begin_log_analysis, make_state
 
 
 def make_request(request_id="ER01", objective="Find operating channel"):
@@ -51,7 +50,16 @@ class TestInvestigationController(unittest.TestCase):
             state, log_text, source_reference="manual/log", analysis_objective="Find disconnect events",
         )
         self.assertEqual(analyzing.status, "ANALYZING_LOG")
-        output = analyze_wifi_log_text(log_text, handoff)
+        where = SourceLocation(line_start=1, line_end=1)
+        output = LogAnalyzerOutput(
+            schema_version="1", case_id=handoff.case_id, run_id=handoff.run_id, handoff_id="HO-LOG",
+            state_revision=handoff.state_revision, role="LOG_ANALYZER", status="COMPLETE",
+            finding=LogFinding(finding_id="F1", evidence_id=handoff.evidence_id,
+                               analysis_objective=handoff.analysis_objective,
+                               observations=[LogObservation(text="12:00:00.000 a disconnect was recorded",
+                                                            source_location=where)],
+                               unknowns=["Observations only; no root cause is determined."],
+                               event_names=["DISCONNECT"], source_locations=[where]))
         investigating = apply_log_analysis(analyzing, output)
         self.assertEqual(investigating.status, "INVESTIGATING")
         self.assertEqual(investigating.evidence_requests[-1].status, "FOUND")

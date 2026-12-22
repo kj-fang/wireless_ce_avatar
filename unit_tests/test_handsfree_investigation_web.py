@@ -3,7 +3,6 @@ import os
 import re
 import unittest
 from html.parser import HTMLParser
-from threading import Event
 from unittest.mock import patch
 
 from services.handsfree.investigation_web import create_app
@@ -11,104 +10,30 @@ from services.handsfree.investigation_web import create_app
 
 class TestInvestigationWeb(unittest.TestCase):
     def setUp(self):
-        self.calls = []
-        self.log_domains = []
-        def runner(comment, root, **kwargs):
-            self.calls.append((comment, kwargs["history"], kwargs["description"], kwargs.get("log_text", "")))
-            self.log_domains.append(kwargs.get("log_domain"))
-            kwargs["progress"]({"role": "ORCHESTRATOR", "phase": "started", "message": "Classifying"})
-            kwargs["progress"]({"role": "ORCHESTRATOR", "phase": "completed", "message": "Question"})
-            return {"reviewer_draft": "Internal answer", "state": {"status": "COMPLETED", "usage_calls": []}}
-        self.app = create_app(llm_factory=lambda: object(), runner=runner)
-        self.client = self.app.test_client()
+        self.client = create_app().test_client()
         page = self.client.get("/")
         self.token = re.search(r'name="demo-token" content="([^"]+)"', page.get_data(as_text=True)).group(1)
 
-    def test_page_load_does_not_run_models(self):
-        self.assertEqual(self.calls, [])
-        page = self.client.get("/")
-        self.assertIn(b"Multi-Agent Investigation", page.data)
-        self.assertIn("no-store", page.headers["Cache-Control"])
-
-    def test_page_has_message_optional_context_and_no_route_selection(self):
+    def test_the_page_is_only_for_replaying_a_saved_case(self):
         class Elements(HTMLParser):
             def __init__(self):
                 super().__init__()
-                self.textareas = []
-                self.required = []
-                self.sample_buttons = []
+                self.forms, self.textareas = [], []
             def handle_starttag(self, tag, attrs):
-                attrs = dict(attrs)
+                if tag == "form":
+                    self.forms.append(dict(attrs).get("id"))
                 if tag == "textarea":
-                    self.textareas.append(attrs.get("id"))
-                    if "required" in attrs:
-                        self.required.append(attrs.get("id"))
-                if tag == "button" and "data-example" in attrs:
-                    self.sample_buttons.append(attrs["data-example"])
+                    self.textareas.append(dict(attrs).get("id"))
         elements = Elements()
-        page = self.client.get("/").get_data(as_text=True)
-        elements.feed(page)
-        self.assertEqual(elements.textareas, ["comment", "history", "description", "log-excerpt"])
-        self.assertEqual(elements.required, ["comment"])
-        self.assertEqual(elements.sample_buttons, [])
-        self.assertNotIn('<details id="evidence-details"', page)
+        response = self.client.get("/")
+        elements.feed(response.get_data(as_text=True))
+        self.assertEqual((elements.forms, elements.textareas), (["replay-form"], []))   # no customer-input form
+        self.assertIn(b"Multi-Agent Investigation", response.data)
+        self.assertIn("no-store", response.headers["Cache-Control"])
 
-    def test_stream_contains_real_progress_and_answer(self):
-        response = self.client.post("/run", json={"comment": "What is DFS?", "history": ["Earlier comment"],
-                             "description": "Synthetic background"},
-                                    headers={"X-Demo-Token": self.token})
-        self.assertEqual(response.status_code, 200)
-        events = [json.loads(line) for line in response.get_data(as_text=True).splitlines()]
-        self.assertEqual(events[-1]["type"], "end")
-        self.assertTrue(any(event.get("role") == "ORCHESTRATOR" for event in events))
-        result = next(event["result"] for event in events if event["type"] == "result")
-        self.assertEqual(result["reviewer_draft"], "Internal answer")
-        self.assertEqual(self.calls, [("What is DFS?", ["Earlier comment"], "Synthetic background", "")])
-
-    def test_context_can_be_omitted(self):
-        response = self.client.post("/run", json={"comment": "What is DFS?"},
-                                    headers={"X-Demo-Token": self.token})
-        response.get_data()
-        self.assertEqual(self.calls, [("What is DFS?", [], "", "")])
-
-    def test_scoped_log_excerpt_is_forwarded_to_the_demo_runner(self):
-        response = self.client.post("/run", json={"comment": "Wi-Fi disconnects", "log_text": "parsed log", "log_domain": "bt"},
-                                    headers={"X-Demo-Token": self.token})
-        response.get_data()
-        self.assertEqual(self.calls, [("Wi-Fi disconnects", [], "", "parsed log")])
-        self.assertEqual(self.log_domains, ["bt"])
-
-    def test_continue_flag_is_forwarded_and_keeps_the_case_between_runs(self):
-        seen = []
-
-        def runner(comment, root, **kwargs):
-            from services.handsfree.investigation_store import InvestigationStore
-            seen.append((comment, kwargs.get("resume", False), root))
-            marker = root / "kept.txt"
-            seen.append(marker.exists())
-            marker.write_text("x", encoding="utf-8")
-            return {"reviewer_draft": "ok", "state": {"status": "WAITING_CUSTOMER", "usage_calls": []}}
-
-        app = create_app(llm_factory=lambda: object(), runner=runner)
-        client = app.test_client()
-        token = re.search(r'name="demo-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
-        for body in ({"comment": "first"}, {"comment": "second", "resume": True}):
-            client.post("/run", json=body, headers={"X-Demo-Token": token}).get_data()
-        self.assertEqual((seen[0][:2], seen[2][:2]), (("first", False), ("second", True)))
-        self.assertEqual(seen[0][2], seen[2][2])                      # the same case folder
-        self.assertEqual((seen[1], seen[3]), (False, True))           # still there for the next run
-        self.assertEqual(client.post("/run", json={"comment": "x", "resume": "yes"},
-                                     headers={"X-Demo-Token": token}).status_code, 400)
-
-    def test_resume_refusal_message_reaches_the_page(self):
-        def runner(comment, root, **kwargs):
-            raise ValueError("There is no earlier case to continue; run a case first")
-        app = create_app(llm_factory=lambda: object(), runner=runner)
-        client = app.test_client()
-        token = re.search(r'name="demo-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
-        output = client.post("/run", json={"comment": "x", "resume": True},
-                             headers={"X-Demo-Token": token}).get_data(as_text=True)
-        self.assertIn("no earlier case to continue", output)
+    def test_a_case_can_no_longer_be_run_from_the_page(self):
+        response = self.client.post("/run", json={"comment": "Hello"}, headers={"X-Demo-Token": self.token})
+        self.assertEqual(response.status_code, 404)
 
     def test_replay_plays_back_a_saved_parallel_case(self):
         import tempfile
@@ -177,56 +102,141 @@ class TestInvestigationWeb(unittest.TestCase):
                                     headers={"X-Demo-Token": self.token})
         self.assertEqual(response.status_code, 400)
 
+    def test_purge_clears_a_saved_case_and_remembers_the_since_time(self):
+        import tempfile
+        from services.handsfree.investigation_parallel import load_replay, read_since_override, save_replay
+        from services.handsfree.investigation_store import InvestigationStore
+        from unit_tests.test_handsfree_investigation_store import make_state
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):
+            InvestigationStore(root).save(make_state("01090001"), expected_revision=None)
+            save_replay(root, "01090001", [{"role": "ORCHESTRATOR", "phase": "started", "message": "x"}], None)
+            response = self.client.post("/purge", json={"case_nbr": "01090001", "since": "2026-12-14T09:05:00"},
+                                        headers={"X-Demo-Token": self.token})
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.get_json()["state_removed"])
+            self.assertIsNone(InvestigationStore(root).load("01090001"))
+            self.assertEqual(load_replay(root, "01090001"), ([], None))
+            self.assertEqual(read_since_override(root, "01090001"), "2026-12-14T09:05:00")
+
+    def test_purge_of_a_case_that_is_running_is_refused(self):
+        import tempfile
+        from services.handsfree.investigation_store import InvestigationStore
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):
+            self.assertIsNone(InvestigationStore(root).claim("01090001", "worker"))
+            response = self.client.post("/purge", json={"case_nbr": "01090001"},
+                                        headers={"X-Demo-Token": self.token})
+        self.assertEqual(response.status_code, 409)
+
+    def test_purge_validates_input_origin_and_token(self):
+        self.assertEqual(self.client.post("/purge", json={"case_nbr": "../etc"},
+                                          headers={"X-Demo-Token": self.token}).status_code, 400)
+        self.assertEqual(self.client.post("/purge", json={"case_nbr": "01090001", "since": "x" * 100},
+                                          headers={"X-Demo-Token": self.token}).status_code, 400)
+        self.assertEqual(self.client.post("/purge", json={"case_nbr": "01090001"}).status_code, 403)
+        headers = {"X-Demo-Token": self.token, "Origin": "https://other.invalid"}
+        self.assertEqual(self.client.post("/purge", json={"case_nbr": "01090001"}, headers=headers).status_code, 403)
+
+    def test_purge_refuses_a_since_that_is_not_a_time(self):
+        # Seen on case 01038996: the case number was typed into the time box and was kept as the "time".
+        for since in ("01038996", "yesterday", "9", "2026-13-45T99:00:00"):
+            response = self.client.post("/purge", json={"case_nbr": "01090001", "since": since},
+                                        headers={"X-Demo-Token": self.token})
+            self.assertEqual(response.status_code, 400, since)
+        for since in ("2026-12-14T09:05:00", "2026-12-14 09:05", "2026-12-14T09:05:00Z", "12/14/2026 09:05"):
+            import tempfile
+            with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):
+                response = self.client.post("/purge", json={"case_nbr": "01090001", "since": since},
+                                            headers={"X-Demo-Token": self.token})
+            self.assertEqual(response.status_code, 200, since)
+
+    def test_a_time_with_an_offset_is_stored_as_utc_like_the_comment_times_are(self):
+        # IPS comment times are UTC without a zone; a time written with an offset must be moved to UTC, not trimmed.
+        import tempfile
+        from services.handsfree.investigation_parallel import read_since_override
+        cases = {"2026-12-15T17:00:00+08:00": "2026-12-15T09:00:00", "2026-12-15T09:00:00Z": "2026-12-15T09:00:00",
+                 "2026-12-15T09:00:00": "2026-12-15T09:00:00", "2026-12-15 09:00": "2026-12-15T09:00:00",
+                 "12/15/2026 09:00": "2026-12-15T09:00:00"}
+        for given, stored in cases.items():
+            with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):
+                response = self.client.post("/purge", json={"case_nbr": "01090001", "since": given},
+                                            headers={"X-Demo-Token": self.token})
+                self.assertEqual(response.status_code, 200, given)
+                self.assertEqual(read_since_override(root, "01090001"), stored, given)
+                self.assertEqual(response.get_json()["since"], stored, given)
+
+    def test_the_page_has_a_purge_button(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="purge-button"', page)
+        self.assertIn('id="purge-since"', page)
+
+    def test_selected_range_is_normalized_and_can_be_cleared_without_purging_state(self):
+        import tempfile
+        from services.handsfree.investigation_store import InvestigationStore
+        from unit_tests.test_handsfree_investigation_store import make_state
+        headers = {"X-Demo-Token": self.token}
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):
+            original = make_state("01090001")
+            InvestigationStore(root).save(original, expected_revision=None)
+            response = self.client.post("/selection", json={"case_nbr": "01090001",
+                "start": "2026-12-14T17:00:00+08:00", "end": "2026-12-14T18:00:00+08:00"}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual((response.json["start"], response.json["end"]),
+                             ("2026-12-14T09:00:00", "2026-12-14T10:00:00"))
+            saved = self.client.get("/selection?case_nbr=01090001", headers=headers).json
+            self.assertEqual(saved, {"start": "2026-12-14T09:00:00", "end": "2026-12-14T10:00:00"})
+            cleared = self.client.post("/selection", json={"case_nbr": "01090001"}, headers=headers)
+            self.assertEqual(cleared.status_code, 200)
+            self.assertEqual(self.client.get("/selection?case_nbr=01090001", headers=headers).json,
+                             {"start": "", "end": ""})
+            self.assertEqual(InvestigationStore(root).load("01090001"), original)
+
+    def test_selected_range_rejects_bad_inputs_and_running_case(self):
+        import tempfile
+        from services.handsfree.investigation_store import InvestigationStore
+        headers = {"X-Demo-Token": self.token}
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}):
+            for selection in ({"start": "invalid"}, {"end": "2026-12-14T09:00:00"},
+                              {"start": "2026-12-14T10:00:00", "end": "2026-12-14T09:00:00"}):
+                response = self.client.post("/selection", json={"case_nbr": "01090001", **selection}, headers=headers)
+                self.assertEqual(response.status_code, 400)
+            self.assertIsNone(InvestigationStore(root).claim("01090001", "worker"))
+            response = self.client.post("/selection", json={"case_nbr": "01090001", "start": "2026-12-14T09:00:00"}, headers=headers)
+            self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.client.post("/selection", json={"case_nbr": "01090001"}).status_code, 403)
+
+    def test_replay_reads_selected_run_without_overwriting_original(self):
+        import tempfile
+        from services.handsfree.investigation_parallel import read_selection, save_replay, selection_root, set_selection
+        from services.handsfree.investigation_store import InvestigationStore
+        from unit_tests.test_handsfree_investigation_store import make_state
+        headers = {"X-Demo-Token": self.token}
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}), \
+                patch("services.handsfree.investigation_web.REPLAY_STEP_DELAY_S", 0):
+            InvestigationStore(root).save(make_state("01090001"), expected_revision=None)
+            save_replay(root, "01090001", [], {"reviewer_draft": "Original result"})
+            set_selection(root, "01090001", "2026-12-14T09:00:00")
+            response = self.client.post("/replay", json={"case_nbr": "01090001"}, headers=headers)
+            self.assertEqual(response.status_code, 404)
+            selected = selection_root(root, "01090001", read_selection(root, "01090001"))
+            InvestigationStore(selected).save(make_state("01090001"), expected_revision=None)
+            save_replay(selected, "01090001", [], {"reviewer_draft": "Selected result"})
+            response = self.client.post("/replay", json={"case_nbr": "01090001"}, headers=headers)
+            result = next(json.loads(line)["result"] for line in response.get_data(as_text=True).splitlines()
+                          if json.loads(line)["type"] == "result")
+            self.assertEqual(result["reviewer_draft"], "Selected result")
+            self.client.post("/selection", json={"case_nbr": "01090001"}, headers=headers)
+            response = self.client.post("/replay", json={"case_nbr": "01090001"}, headers=headers)
+            result = next(json.loads(line)["result"] for line in response.get_data(as_text=True).splitlines()
+                          if json.loads(line)["type"] == "result")
+            self.assertEqual(result["reviewer_draft"], "Original result")
+
     def test_replay_still_enforces_origin_and_token(self):
         self.assertEqual(self.client.post("/replay", json={"case_nbr": "01090001"}).status_code, 403)
         headers = {"X-Demo-Token": self.token, "Origin": "https://other.invalid"}
         self.assertEqual(self.client.post("/replay", json={"case_nbr": "01090001"}, headers=headers).status_code, 403)
 
-    def test_rejects_cross_origin_missing_token_and_bad_input(self):
-        self.assertEqual(self.client.post("/run", json={"comment": "Hello"}).status_code, 403)
-        headers = {"X-Demo-Token": self.token, "Origin": "https://other.invalid"}
-        self.assertEqual(self.client.post("/run", json={"comment": "Hello"}, headers=headers).status_code, 403)
-        for data in ({"comment": ""}, {"comment": "test", "history": "invalid"},
-                     {"comment": "x" * 4001}, {"comment": "test", "history": [5]},
-                     {"comment": "test", "log_text": "x" * 100001}, {"comment": "test", "log_domain": "other"}):
-            with self.subTest(data=data):
-                self.assertEqual(self.client.post("/run", json=data,
-                    headers={"X-Demo-Token": self.token}).status_code, 400)
-        self.assertEqual(self.calls, [])
-
     def test_refuses_untrusted_host(self):
         self.assertEqual(self.client.get("/", headers={"Host": "other.invalid"}).status_code, 403)
-
-    def test_only_one_run_can_execute_at_a_time(self):
-        release = Event()
-        def runner(comment, root, **kwargs):
-            release.wait(5)
-            return {"reviewer_draft": "Done", "state": {"status": "COMPLETED", "usage_calls": []}}
-        app = create_app(llm_factory=lambda: object(), runner=runner)
-        client = app.test_client()
-        token = re.search(r'name="demo-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
-        headers = {"X-Demo-Token": token}
-        first = client.post("/run", json={"comment": "First"}, headers=headers, buffered=False)
-        try:
-            second = app.test_client().post("/run", json={"comment": "Second"}, headers=headers)
-            self.assertEqual(second.status_code, 409)
-        finally:
-            release.set()
-            first.get_data()
-            first.close()
-
-    def test_worker_failure_is_sanitized_and_releases_run(self):
-        def failing_factory():
-            raise RuntimeError("credential must not be exposed")
-        app = create_app(llm_factory=failing_factory)
-        client = app.test_client()
-        token = re.search(r'name="demo-token" content="([^"]+)"', client.get("/").get_data(as_text=True)).group(1)
-        for _attempt in range(2):
-            response = client.post("/run", json={"comment": "Hello"}, headers={"X-Demo-Token": token})
-            output = response.get_data(as_text=True)
-            self.assertNotIn("credential must not be exposed", output)
-            self.assertIn('"type": "error"', output)
-            self.assertEqual(response.status_code, 200)
 
 
 if __name__ == "__main__":

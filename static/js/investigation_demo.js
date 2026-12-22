@@ -169,11 +169,8 @@
     $('usage-label').textContent = `${reported.toLocaleString()} reported tokens${missing ? ' · partial total' : ''}${cost}`;
     showRole(selected);
     $('run-state').textContent = data.state.status;
-    // A case waiting for the customer, or finished, can take a new customer comment.
-    const resumable = ['WAITING_CUSTOMER', 'COMPLETED', 'BLOCKED', 'INCONCLUSIVE'].includes(data.state.status);
-    $('continue-label').hidden = !resumable; $('continue-case').checked = false;
     $('run-state').className = `run-state ${data.state.status === 'COMPLETED' ? 'finished' : ''}`;
-    $('round-count').querySelector('strong').textContent = `${data.state.current_round || 0} / 3`;
+    $('round-count').querySelector('strong').textContent = `${data.state.current_round || 0} / ${data.state.max_rounds || 3}`;
     const evidence = data.state.evidence_items || [];
     const assessments = (data.state.agent_decisions || []).filter(item => item.agent === 'EVIDENCE_RETRIEVAL');
     const logFindings = data.state.log_findings || [];
@@ -205,14 +202,12 @@
     $('error').hidden = true; $('result').textContent = 'Waiting for result...'; $('result').classList.add('empty');
     usageCost = null;
     $('route-label').textContent = 'Routing pending'; $('usage-label').textContent = 'Awaiting usage';
-    $('continue-label').hidden = true; $('continue-case').checked = false;
     $('evidence-details').hidden = true; $('round-count').querySelector('strong').textContent = '0 / 3';
     showRole('ORCHESTRATOR');
   }
   nodes.forEach(node => node.addEventListener('click', () => showRole(node.dataset.role)));
 
-  // Shared by the Run form and the Replay form: both post a JSON payload to an ndjson stream of the
-  // same {type: progress|result|error} shape and drive the same robot visualization.
+  // Posts a JSON payload to an ndjson stream of {type: progress|result|error} events and drives the robot view.
   async function streamRun(url, payload, controlsSelector) {
     if (running) return;
     running = true; reset();
@@ -253,30 +248,67 @@
     }
   }
 
-  $('case-form').addEventListener('submit', event => {
-    event.preventDefault(); if (running) return;
-    const payload = {
-      comment: $('comment').value.trim(),
-      history: $('history').value.split(/\r?\n\s*\r?\n/).map(value => value.trim()).filter(Boolean),
-      description: $('description').value,
-      log_text: $('log-excerpt').value,
-      log_domain: $('log-domain').value,
-      resume: $('continue-case').checked,
-    };
-    if (!payload.comment) return;
-    if (payload.history.length > 20 || payload.history.some(value => value.length > 4000)) {
-      $('error').hidden = false;
-      $('error').textContent = 'Use up to 20 history comments, each at most 4,000 characters.';
-      return;
-    }
-    streamRun('/run', payload, '#case-form button, #case-form textarea, #case-form select');
-  });
-
   $('replay-form').addEventListener('submit', event => {
     event.preventDefault(); if (running) return;
     const caseNbr = $('replay-case-nbr').value.trim();
     if (!caseNbr) return;
     streamRun('/replay', {case_nbr: caseNbr}, '#replay-form button, #replay-form input');
+  });
+  async function loadSelection() {
+    const caseNbr = $('replay-case-nbr').value.trim();
+    if (!caseNbr) return;
+    try {
+      const response = await fetch('/selection?case_nbr=' + encodeURIComponent(caseNbr), {headers: {'X-Demo-Token': token}});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not load comment range');
+      $('selection-start').value = data.start || '';
+      $('selection-end').value = data.end || '';
+      $('selection-status').textContent = data.start ? 'Selected range: ' + data.start + ' UTC to ' + (data.end ? data.end + ' UTC' : 'latest') : 'No selected range.';
+    } catch (error) {
+      $('error').hidden = false; $('error').textContent = error.message;
+    }
+  }
+  async function saveSelection(clear) {
+    if (running) return;
+    const caseNbr = $('replay-case-nbr').value.trim();
+    if (!caseNbr) return;
+    const start = clear ? '' : $('selection-start').value.trim();
+    const end = clear ? '' : $('selection-end').value.trim();
+    if (!clear && !start) {
+      $('error').hidden = false; $('error').textContent = 'Enter a start time.'; return;
+    }
+    $('error').hidden = true;
+    try {
+      const response = await fetch('/selection', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Demo-Token': token},
+                                                   body: JSON.stringify({case_nbr: caseNbr, start, end})});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not save comment range');
+      $('selection-start').value = data.start || '';
+      $('selection-end').value = data.end || '';
+      $('selection-status').textContent = data.start ? 'Selected range: ' + data.start + ' UTC to ' + (data.end ? data.end + ' UTC' : 'latest') : 'No selected range.';
+      $('run-state').textContent = data.start ? 'Range saved. Run this case from Handsfree.' : 'Range cleared';
+    } catch (error) {
+      $('error').hidden = false; $('error').textContent = error.message;
+    }
+  }
+  $('replay-case-nbr').addEventListener('change', loadSelection);
+  $('selection-save').addEventListener('click', () => saveSelection(false));
+  $('selection-clear').addEventListener('click', () => saveSelection(true));
+  $('purge-button').addEventListener('click', async () => {
+    if (running) return;
+    const caseNbr = $('replay-case-nbr').value.trim();
+    if (!caseNbr) return;
+    if (!window.confirm('Forget the saved investigation of case ' + caseNbr + '?')) return;
+    $('error').hidden = true;
+    try {
+      const response = await fetch('/purge', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Demo-Token': token},
+                                              body: JSON.stringify({case_nbr: caseNbr, since: $('purge-since').value.trim()})});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Purge failed');
+      $('run-state').textContent = data.state_removed ? 'Case ' + caseNbr + ' purged' : 'Nothing saved for case ' + caseNbr;
+    } catch (error) {
+      $('error').hidden = false; $('error').textContent = error.message;
+    }
   });
   window.addEventListener('beforeunload', event => { if (running) { event.preventDefault(); event.returnValue = ''; } });
   new ResizeObserver(drawArrows).observe(stage);

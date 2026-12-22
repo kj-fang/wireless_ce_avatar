@@ -9,7 +9,7 @@ from typing import Literal
 from .investigation_contracts import (
     CaseState, CustomerInput, EchoAdvice, EchoAnswer, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput,
     HypothesisProposal, Hypothesis, InvestigationOutput, AgentDecision, LogAnalyzerInput, LogAnalyzerOutput, ModelCallUsage,
-    QuestionAnswerOutput, ReviewDraft,
+    QuestionAnswerOutput, ReviewDraft, HistoryAnswer,
 )
 
 
@@ -54,6 +54,7 @@ MAX_DRAFT_LOG_LINES = 40     # verified log lines per analysis shown in the draf
 
 def _investigation_sections(state: CaseState) -> list[tuple[str, str]]:
     """Reviewer-facing findings (evidence and log observations) as (title, body) pairs."""
+    state = state.this_run()
     sections: list[tuple[str, str]] = []
     reportable_evidence = [item for item in state.evidence_items
                            if item.source_type not in {"LOG_FILE", "LOG_SECTION"}]
@@ -67,9 +68,9 @@ def _investigation_sections(state: CaseState) -> list[tuple[str, str]]:
         for item in state.hypotheses:
             lines.append(f"- {item.description} [{item.status}, confidence {item.confidence}]")
             if item.supporting_evidence:
-                lines.append("    supported by: " + ", ".join(sources[eid] for eid in item.supporting_evidence))
+                lines.append("    supported by: " + ", ".join(sources.get(eid, eid) for eid in item.supporting_evidence))
             if item.contradicting_evidence:
-                lines.append("    contradicted by: " + ", ".join(sources[eid] for eid in item.contradicting_evidence))
+                lines.append("    contradicted by: " + ", ".join(sources.get(eid, eid) for eid in item.contradicting_evidence))
             if item.missing_evidence:
                 lines.append("    still missing: " + "; ".join(item.missing_evidence))
         sections.append(("Possible causes (hypotheses from Echo, checked only against case evidence; "
@@ -101,12 +102,38 @@ def _customer_draft_parts(state: CaseState, kind: str, reply) -> list[str]:
     handsfree's question-mode draft: customer text first, reviewer-only Echo section last."""
     composer = _composer_module()
     text = reply.text if reply is not None and reply.text else ""
-    if kind == "ANSWER":
+    if kind == "HISTORY_ANSWER":
+        from .investigation_reply import MANUAL_ANSWER
+        answer = state.history_answer
+        customer = [composer.AI_MARKER, "", "Hello,", "", text or MANUAL_ANSWER, "", "Thank you!"]
+        internal = [*_REVIEW_NOTES, "", "Original customer message:", state.customer_input.text, "",
+                    "Customer reply: written from the earlier replies below only; no log was analyzed for this "
+                    "request. Check that they really answer it before sending.", "",
+                    "Earlier reply used as the basis:"]
+        for item in answer.basis:
+            internal.extend([f"  [{item.source_reference}] {item.date or 'no time'} by {item.author or 'support'}:",
+                             f"  {item.quote}"])
+        internal.extend(["", "Why it answers the request (model, checked only for the quote):", answer.explanation])
+        note = _QUESTION_SECTION_NOTE
+    elif kind == "ANSWER":
         from .investigation_reply import MANUAL_ANSWER
         customer = [composer.AI_MARKER, "", "[Answer generated from Echo]", "", "Hello,", "",
                     text or MANUAL_ANSWER, "", "Thank you!"]
         internal = [*_REVIEW_NOTES, "", "Original customer question:", state.customer_input.text, "",
                     *(_echo_lines(state) or ["Raw Echo answer:", "(no answer returned)"])]
+        note = _QUESTION_SECTION_NOTE
+    elif kind == "CONCLUSION":
+        from .investigation_reply import MANUAL_CONCLUSION
+        customer = [composer.AI_MARKER, "", "Hello,", "", "Thank you for reporting this issue.", "",
+                    text or MANUAL_CONCLUSION, "", "Thank you!"]
+        internal = [*_REVIEW_NOTES, "", "Original customer message:", state.customer_input.text, "",
+                    "Customer reply: drafted from the completed investigation's validated findings. "
+                    "Check the wording against the source-backed observations before sending."]
+        for title, section_body in _investigation_sections(state):
+            internal.extend(["", title, section_body])
+        echo = _echo_lines(state)
+        if echo:
+            internal.extend(["", *echo])
         note = _QUESTION_SECTION_NOTE
     else:
         from .investigation_reply import MANUAL_REQUEST, request_items
@@ -225,7 +252,16 @@ def interrupt_run(state: CaseState, reason: str) -> CaseState:
                    agent_decisions=[*state.agent_decisions, decision])
 
 
-def _new_run(state: CaseState, run_id: str, decision: str, reason: str, **changes) -> CaseState:
+def _run_log(state: CaseState) -> str:
+    """The log the current run used: its last successful LOG_ARCHIVE_CHOSEN record, else the log it was pinned to."""
+    decisions = state.agent_decisions[state.run_marks.get("agent_decisions", 0):]
+    used = [item.output_reference for item in decisions if item.decision == "LOG_ARCHIVE_CHOSEN"
+            and item.reason.startswith("Using ") and item.output_reference != state.case_id]
+    return used[-1] if used else state.run_archive
+
+
+def _new_run(state: CaseState, run_id: str, decision: str, reason: str, *, archive: str | None = None,
+             **changes) -> CaseState:
     """Start a fresh, audited run on the same case. Evidence, findings, facts, usage and decisions of
     earlier runs are kept as history; the round budget, route, stop reason, outstanding customer request
     and draft belong to the run and start over."""
@@ -237,13 +273,18 @@ def _new_run(state: CaseState, run_id: str, decision: str, reason: str, **change
         input_reference=f"{state.case_id}@{state.revision}", decision=decision, reason=reason,
         output_reference=run_id, timestamp=datetime.now(timezone.utc), state_revision=state.revision,
     )
+    from .investigation_contracts import RUN_SCOPED, EarlierRun
+    marks = {name: len(getattr(state, name)) for name in (*RUN_SCOPED, "agent_decisions")}
+    closed = EarlierRun(archive=_run_log(state), start=dict(state.run_marks), end=marks)
     return _update(state, status="RECEIVED", route=None, run_id=run_id, current_round=0, stop_reason=None,
-                   missing_information=[], review_draft=None,
+                   run_marks=marks, earlier_runs=[*state.earlier_runs, closed],
+                   run_archive=state.run_archive if archive is None else archive.strip(),
+                   missing_information=[], review_draft=None, history_answer=None,
                    agent_decisions=[*state.agent_decisions, audit], **changes)
 
 
 def resume_with_comment(state: CaseState, comment: CustomerInput, *, run_id: str,
-                        source_snapshot: str) -> CaseState:
+                        source_snapshot: str, archive: str = "") -> CaseState:
     """A new customer comment arrived for a case that was waiting for the customer or had stopped
     (completed, blocked or inconclusive): a stopped run must never keep a case from taking a later comment,
     for example a run that was BLOCKED only because the model service was down.
@@ -262,7 +303,8 @@ def resume_with_comment(state: CaseState, comment: CustomerInput, *, run_id: str
         raise InvalidTransition("a new comment requires a new source snapshot")
     return _new_run(state, run_id, "RUN_RESUMED",
                     f"New customer comment {comment.comment_id} received after {state.status}",
-                    customer_input=comment, previous_inputs=[*state.previous_inputs, state.customer_input],
+                    archive=archive, customer_input=comment,
+                    previous_inputs=[*state.previous_inputs, state.customer_input],
                     input_revision=state.input_revision + 1, source_snapshot=source_snapshot.strip())
 
 
@@ -557,6 +599,36 @@ def finish_investigation(state: CaseState, result: InvestigationOutput) -> CaseS
                    missing_information=[*state.missing_information, *result.missing_information])
 
 
+def set_round_budget(state: CaseState, rounds: int) -> CaseState:
+    """Allow at least `rounds` evidence requests in this run (never fewer than it already has)."""
+    if state.status != "INVESTIGATING":
+        raise InvalidTransition("the round budget is set while investigating")
+    if state.max_rounds >= rounds:
+        return state
+    return _update(state, max_rounds=rounds)
+
+
+def record_history_check(state: CaseState, usage: ModelCallUsage, answer: HistoryAnswer | None = None) -> CaseState:
+    """Investigation's reading of the earlier comments. With an `answer` (already verified against the comment)
+    the request is settled by what the support side said (COMPLETED, no log analysis); without one only the model
+    call is recorded and the investigation goes on."""
+    if state.status != "INVESTIGATING":
+        raise InvalidTransition("the earlier comments are checked while investigating")
+    usage = ModelCallUsage.model_validate(usage)
+    if (usage.role not in {"HISTORY_CHECK", "INVESTIGATION"} or usage.case_id != state.case_id
+            or usage.run_id != state.run_id or usage.state_revision != state.revision
+            or usage.state != state.status):
+        raise InvalidTransition("history check usage must match the current case revision")
+    changes = dict(usage_calls=[*state.usage_calls, usage], usage_call_ids=[*state.usage_call_ids, usage.call_id])
+    if answer is None:
+        return _update(state, **changes)
+    answer = HistoryAnswer.model_validate(answer)
+    if answer.usage_call_id != usage.call_id:
+        raise InvalidTransition("the history answer must reference its model call")
+    return _update(state, status="COMPLETED", stop_reason="Answered from the earlier comments of this case",
+                   history_answer=answer, **changes)
+
+
 def stop_for_customer(state: CaseState, reason: str) -> CaseState:
     """The log cannot be analyzed until the customer supplies something (a time, or a log that covers it).
     The case ends INCONCLUSIVE with the gap recorded, so the debug follow-up reply asks for it. Distinct from
@@ -662,47 +734,6 @@ def apply_investigation_plan(state: CaseState, result: InvestigationOutput, usag
     if result.hypothesis_proposals:
         updated = _apply_hypotheses(updated, result.hypothesis_proposals)
     return updated
-
-
-def begin_log_analysis(state: CaseState, text: str, *, source_reference: str,
-                       analysis_objective: str) -> tuple[CaseState, LogAnalyzerInput]:
-    state = CaseState.model_validate(state)
-    if state.status != "INVESTIGATING":
-        raise InvalidTransition("log analysis can only be dispatched during investigation")
-    if not isinstance(text, str) or not text.strip() or len(text) > 100_000:
-        raise InvalidTransition("log input must contain 1 to 100000 characters")
-    if not source_reference.strip() or not analysis_objective.strip():
-        raise InvalidTransition("log source and analysis objective are required")
-    if any(item.source_reference == source_reference for item in state.evidence_items):
-        raise InvalidTransition("this log source has already been attached to the case")
-    lines = text.splitlines()
-    request = EvidenceRequest(
-        request_id=f"log-request-{uuid.uuid4().hex}",
-        objective="Analyze the supplied log excerpt within the case scope",
-        requested_fact=analysis_objective, reason="Investigation supplied a scoped log objective",
-        source_types=["LOG_FILE"], priority="HIGH", status="RUNNING", created_by="ORCHESTRATOR",
-    )
-    evidence = EvidenceItem(
-        evidence_id=f"log-evidence-{uuid.uuid4().hex}", request_id=request.request_id,
-        source_type="LOG_FILE", source_reference=source_reference,
-        source_location={"line_start": 1, "line_end": max(1, len(lines))},
-        extracted_fact="User-supplied parsed log excerpt; analysis pending.", raw_excerpt=text,
-        relevance="CONTEXT_ONLY", confidence="UNKNOWN", modality="LOG",
-        integrity_notes="Scoped text excerpt supplied for the configured Log Agent; model analysis is unverified.",
-        content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(), access_scope="case",
-    )
-    next_state = _update(
-        state, status="ANALYZING_LOG",
-        evidence_requests=[*state.evidence_requests, request], evidence_items=[*state.evidence_items, evidence],
-    )
-    handoff = LogAnalyzerInput(
-        schema_version="1", case_id=state.case_id, run_id=state.run_id,
-        handoff_id=f"log-input-{uuid.uuid4().hex}", state_revision=next_state.revision,
-        role="LOG_ANALYZER", evidence_id=evidence.evidence_id, source_reference=source_reference,
-        source_location=evidence.source_location, analysis_objective=analysis_objective,
-        allowed_reference_ids=[evidence.evidence_id],
-    )
-    return next_state, handoff
 
 
 def log_analysis_handoff(state: CaseState, evidence_id: str) -> LogAnalyzerInput:

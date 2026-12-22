@@ -185,7 +185,7 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
                          owner_name: str = "",
                          trial: Optional[bool] = None,
                          case_ctx=None, source: str = "ips",
-                         trigger_update: str = "") -> Optional[dict]:
+                         trigger_update: str = "", since: str = "") -> Optional[dict]:
     """Shared per-case body for check runs and manual single-case runs.
 
     trial: the run's captured trial-mode flag (run_auto_scan fixes it once
@@ -209,7 +209,8 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
     reader_images = ({"reader_sees_images": True}
                      if store.load_config().get("reader_sees_images") else {})
     analysis = runner.analyze_case(
-        case_nbr, case_ctx=case_ctx, trigger_update=trigger_update, **reader_images)
+        case_nbr, case_ctx=case_ctx, trigger_update=trigger_update,
+        **reader_images, **({"since": since} if since else {}))
     _update_case_details(case_nbr, {"source": source})
     if not owner_name and source == "ips":
         # A single-case run knows no owner from a scan: ask IPS, so the draft
@@ -644,7 +645,9 @@ def run_auto_scan(store: HandsfreeStore, owner: str = "", max_cases: int = 10,
                                            owner_name=(case_owner.get(ref.case_nbr) if not list_view else "")
                                                       or owner or getattr(ref, "owner_name", ""),
                                            trial=trial,
-                                           trigger_update=(upd if reason.startswith("customer update") else ""))
+                                           trigger_update=(upd if reason.startswith("customer update") else ""),
+                                           since=(since_iso if list_view else
+                                                  owner_since.get(case_owner.get(ref.case_nbr) or owner, since_iso)))
                 if rec is not None and rec.get("mode") == "error":
                     # The runner could not even fetch the case (IPS/Snowflake
                     # hiccup): the draft only tells the reviewer. The update

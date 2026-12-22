@@ -7,7 +7,13 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from services.handsfree.investigation_contracts import CaseState
+import hashlib
+import uuid
+
+from services.handsfree.investigation_contracts import (
+    CaseState, EvidenceItem, EvidenceRequest, LogAnalyzerInput,
+)
+from services.handsfree.investigation_controller import InvalidTransition, _update
 from services.handsfree.investigation_store import (
     InvalidInvestigationState, InvestigationConflict, InvestigationStore,
 )
@@ -22,6 +28,49 @@ def make_state(case_id="01090001", revision=0):
         "updated_at": "2026-11-30T10:05:00Z",
         "revision": revision,
     })
+
+
+# A test-only way into ANALYZING_LOG with a pasted log text. The investigation itself reaches that state through
+# apply_retrieval (a log candidate) and log_analysis_handoff; this older shortcut had no caller outside the tests.
+def begin_log_analysis(state: CaseState, text: str, *, source_reference: str,
+                       analysis_objective: str) -> tuple[CaseState, LogAnalyzerInput]:
+    state = CaseState.model_validate(state)
+    if state.status != "INVESTIGATING":
+        raise InvalidTransition("log analysis can only be dispatched during investigation")
+    if not isinstance(text, str) or not text.strip() or len(text) > 100_000:
+        raise InvalidTransition("log input must contain 1 to 100000 characters")
+    if not source_reference.strip() or not analysis_objective.strip():
+        raise InvalidTransition("log source and analysis objective are required")
+    if any(item.source_reference == source_reference for item in state.evidence_items):
+        raise InvalidTransition("this log source has already been attached to the case")
+    lines = text.splitlines()
+    request = EvidenceRequest(
+        request_id=f"log-request-{uuid.uuid4().hex}",
+        objective="Analyze the supplied log excerpt within the case scope",
+        requested_fact=analysis_objective, reason="Investigation supplied a scoped log objective",
+        source_types=["LOG_FILE"], priority="HIGH", status="RUNNING", created_by="ORCHESTRATOR",
+    )
+    evidence = EvidenceItem(
+        evidence_id=f"log-evidence-{uuid.uuid4().hex}", request_id=request.request_id,
+        source_type="LOG_FILE", source_reference=source_reference,
+        source_location={"line_start": 1, "line_end": max(1, len(lines))},
+        extracted_fact="User-supplied parsed log excerpt; analysis pending.", raw_excerpt=text,
+        relevance="CONTEXT_ONLY", confidence="UNKNOWN", modality="LOG",
+        integrity_notes="Scoped text excerpt supplied for the configured Log Agent; model analysis is unverified.",
+        content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(), access_scope="case",
+    )
+    next_state = _update(
+        state, status="ANALYZING_LOG",
+        evidence_requests=[*state.evidence_requests, request], evidence_items=[*state.evidence_items, evidence],
+    )
+    handoff = LogAnalyzerInput(
+        schema_version="1", case_id=state.case_id, run_id=state.run_id,
+        handoff_id=f"log-input-{uuid.uuid4().hex}", state_revision=next_state.revision,
+        role="LOG_ANALYZER", evidence_id=evidence.evidence_id, source_reference=source_reference,
+        source_location=evidence.source_location, analysis_objective=analysis_objective,
+        allowed_reference_ids=[evidence.evidence_id],
+    )
+    return next_state, handoff
 
 
 class TestInvestigationStore(unittest.TestCase):

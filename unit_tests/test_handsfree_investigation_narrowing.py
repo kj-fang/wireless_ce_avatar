@@ -106,8 +106,36 @@ class TestFindTriggerTime(unittest.TestCase):
         for text in ("It broke on 11/25/2026", "yesterday morning it stopped", "on June 2nd", "since 2026-09-04"):
             self.assertIsNone(find_trigger_time(text), text)
 
+    def test_a_time_inside_a_file_name_is_not_the_customers_time(self):
+        # Case 01038996: the upload notice names "...25-11-2026_19-38-25_563_12_4222.zip" before the customer's words.
+        notice = ("New Case Attachment uploaded:  Download link     LAPTOP-U9P5I0A6_25-11-2026_19-38-25_563_12_4222.zip"
+                  "     The Wi-Fi didn't work around 11/25/2026 17:02:54:147")
+        self.assertEqual(find_trigger_time(notice), "11/25/2026 17:02:54")
+        self.assertIsNone(find_trigger_time("New Case Attachment uploaded: Download link "
+                                            "LAPTOP-U9P5I0A6_25-11-2026_19-38-25_563_12_4222.zip"))
+        self.assertIsNone(find_trigger_time("see capture 2026-1-14-13-54-47.etl and WiFiLog_16-57-03.LOG"))
+        self.assertEqual(find_trigger_time("Failure at 17:03:24.147 in WiFiLog_miracast.LOG"), "17:03:24.147")
+        self.assertEqual(find_trigger_time("the folder 14-01-2026_13-54-37 shows it"), "14-01-2026_13-54-37")
+
     def test_a_reference_to_an_earlier_comment_is_not_a_time(self):
         self.assertIsNone(find_trigger_time("same time as I said before, logs are attached"))
+
+    def test_a_12_hour_time_keeps_its_am_or_pm(self):
+        cases = {"it disconnected at 3:45 PM yesterday": "15:45", "failed at 11/25/2026 5:03 PM": "11/25/2026 17:03",
+                 "at 12:05 AM it dropped": "00:05", "at 12:30 pm": "12:30", "at 5:03:24 p.m. today": "17:03:24",
+                 "at 9:15 a.m.": "09:15", "Failure at 11/25/2026-5:03:24.147 PM": "11/25/2026-17:03:24.147"}
+        for text, expected in cases.items():
+            self.assertEqual(find_trigger_time(text), expected, text)
+
+    def test_a_marker_that_contradicts_the_clock_or_is_part_of_a_word_is_ignored(self):
+        self.assertEqual(find_trigger_time("at 17:03 PM"), "17:03")          # 24-hour clock plus a stray marker
+        self.assertEqual(find_trigger_time("at 0:30 AM"), "0:30")
+        self.assertEqual(find_trigger_time("around 3:45 PMS"), "3:45")        # not a marker at all
+
+    def test_to_24_hour_leaves_text_without_a_marker_alone(self):
+        from services.handsfree.investigation_narrowing import to_24_hour
+        for value in ("17:03", "11/25/2026-17:03:24", "16:31/12/13/2025", ""):
+            self.assertEqual(to_24_hour(value), value)
 
     def test_the_earliest_time_in_the_text_wins(self):
         self.assertEqual(find_trigger_time("first 10:15 then again 11:20"), "10:15")
@@ -169,7 +197,7 @@ class TestDecideLogScope(unittest.TestCase):
             self.assertTrue(result.customer_actionable)
             self.assertIn("states none", result.reason)
 
-    def test_echos_log_time_hint_wins_over_the_customers_time(self):
+    def test_the_customers_time_is_placed_first_and_echos_time_is_not_used_when_it_fits(self):
         seen = []
         with TempLog(log_lines(600)) as path:
             def align(raw, log_path):
@@ -177,13 +205,47 @@ class TestDecideLogScope(unittest.TestCase):
                 return {"log": datetime(2026, 11, 25, 17, 5, 0), "inside": True}
             result = self.decide(path, log_time_hint="11/25/2026-17:05:00.000", customer_time="09:00", align=align)
             self.assertTrue(result.ok)
-            self.assertEqual(seen, ["11/25/2026-17:05:00.000"])
+            self.assertEqual(seen, ["09:00"])                                   # Echo's time was never even tried
+            self.assertIn("triggering comment", result.center_source)
+            self.assertNotIn("Investigator", result.center_source)
+
+    def test_echos_time_is_the_fallback_when_the_customers_time_cannot_be_used(self):
+        for first in (None, {"log": datetime(2026, 11, 25, 9, 0, 0), "inside": False}):
+            seen = []
+
+            def align(raw, log_path, first=first, seen=seen):
+                seen.append(raw)
+                return first if raw == "09:00" else {"log": datetime(2026, 11, 25, 17, 5, 0), "inside": True}
+
+            with TempLog(log_lines(600)) as path:
+                result = self.decide(path, log_time_hint="11/25/2026-17:05:00.000", customer_time="09:00", align=align)
+            self.assertTrue(result.ok, result.reason)
+            self.assertEqual(seen, ["09:00", "11/25/2026-17:05:00.000"])
             self.assertIn("Investigator", result.center_source)
+            self.assertIn("the customer's time could not be used", result.center_source)
+            self.assertEqual(result.issue_time, "11/25/2026-17:05:00")
+
+    def test_when_neither_time_fits_the_stop_names_both_and_the_customer_can_still_fix_it(self):
+        with TempLog(log_lines(60)) as path:
+            result = self.decide(path, log_time_hint="11/25/2026-17:05:00", customer_time="09:00",
+                                 align=aligner(inside=False))
+        self.assertFalse(result.ok)
+        for expected in ('"09:00"', "triggering comment", '"11/25/2026-17:05:00"', "Investigator",
+                         "Nothing was sent to the log analyzer"):
+            self.assertIn(expected, result.reason)
+        self.assertTrue(result.customer_actionable)
+
+    def test_the_same_time_from_both_sources_is_tried_once(self):
+        seen = []
+        with TempLog(log_lines(60)) as path:
+            self.decide(path, log_time_hint="17:03:24", customer_time="17:03:24",
+                        align=lambda raw, log_path: seen.append(raw))
+        self.assertEqual(seen, ["17:03:24"])
 
     def test_milliseconds_after_a_colon_in_echos_time_are_read_as_a_fraction(self):
         seen = []
         with TempLog(log_lines(60)) as path:
-            self.decide(path, log_time_hint="11/25/2026 17:02:54:147",
+            self.decide(path, log_time_hint="11/25/2026 17:02:54:147", customer_time=None,
                         align=lambda raw, log_path: seen.append(raw))
         self.assertEqual(seen, ["11/25/2026 17:02:54.147"])
 
@@ -200,11 +262,21 @@ class TestDecideLogScope(unittest.TestCase):
             self.assertFalse(result.ok)
             self.assertIn("outside the time this log covers", result.reason)
 
-    def test_echos_own_bad_time_is_not_blamed_on_the_customer(self):
+    def test_an_empty_window_around_echos_fallback_time_is_not_blamed_on_the_customer(self):
+        def align(raw, log_path):
+            if raw == "17:03:24":
+                return None
+            return {"log": datetime(2026, 11, 26, 3, 0, 0), "inside": True}        # the log has no lines there
+
         with TempLog(log_lines(60)) as path:
-            result = self.decide(path, log_time_hint="11/25/2026-17:05:00", align=aligner(inside=False))
-            self.assertFalse(result.ok)
-            self.assertFalse(result.customer_actionable)
+            result = self.decide(path, log_time_hint="11/26/2026-03:00:00", align=align)
+        self.assertFalse(result.ok)
+        self.assertIn("no lines within", result.reason)
+        self.assertFalse(result.customer_actionable)
+        with TempLog(log_lines(60)) as path:                                           # the customer's own time
+            result = self.decide(path, align=lambda raw, log_path: {"log": datetime(2026, 11, 26, 3, 0, 0),
+                                                                    "inside": True})
+        self.assertTrue(result.customer_actionable)
 
     def test_a_window_over_the_limit_stops_and_says_how_big_it_was(self):
         with TempLog(log_lines(2000, per_second=4, hit_every=1)) as path:     # every line matches: ~2640 kept
@@ -249,6 +321,73 @@ class TestDecideLogScope(unittest.TestCase):
             result = self.decide(path, align=aligner(log=datetime(2026, 11, 25, 23, 0, 0)))
             self.assertFalse(result.ok)
             self.assertIn("no lines within", result.reason)
+
+
+def clock_lines(start=(16, 50, 0), count=900, step_s=1, keyword_every=50):
+    """A parsed log with a clock and no date: 0000000001<TAB>16:56:04:083<TAB>[MINIPORT     ][10] [B] ..."""
+    hour, minute, second = start
+    base = hour * 3600 + minute * 60 + second
+    lines = []
+    for number in range(1, count + 1):
+        t = (base + (number - 1) * step_s) % 86400
+        text = "NIC_EVENT_SW_ERROR occured" if number % keyword_every == 0 else f"routine {number}"
+        lines.append(f"{number:010d}\t{t // 3600:02d}:{t % 3600 // 60:02d}:{t % 60:02d}:{(number * 37) % 1000:03d}"
+                     f"\t[MINIPORT     ][10] [B] {text}")
+    return lines
+
+
+class TestLogsWithOnlyAClock(unittest.TestCase):
+    """A parsed log such as WiFiLog_miracast.LOG: a clock on every line and no date anywhere."""
+
+    def test_the_window_is_found_by_the_time_of_day(self):
+        with TempLog(clock_lines()) as path:                       # 16:50:00 .. 17:04:59
+            count = count_window_lines(path, datetime(2026, 12, 14, 16, 57, 3), 5)
+        self.assertIsNotNone(count.first_line)
+        self.assertEqual(count.lines, count.last_line - count.first_line + 1)
+        self.assertTrue(0 < count.lines <= 601)
+
+    def test_a_window_that_crosses_midnight_is_found(self):
+        with TempLog(clock_lines(start=(23, 55, 0), count=600)) as path:       # 23:55:00 .. 00:04:59
+            count = count_window_lines(path, datetime(2026, 12, 14, 0, 1, 0), 3)
+        self.assertGreater(count.lines, 0)
+
+    def test_a_time_the_log_does_not_cover_has_no_window(self):
+        with TempLog(clock_lines()) as path:
+            self.assertEqual(count_window_lines(path, datetime(2026, 12, 14, 9, 0, 0), 5).lines, 0)
+
+    def test_align_clock_only_places_a_clock_or_a_dated_time_and_says_whether_the_log_covers_it(self):
+        from services.handsfree.investigation_narrowing import align_clock_only
+        with TempLog(clock_lines()) as path:
+            for raw in ("16:57:03", "16:57:03.037", "11/25/2026 16:57:03"):
+                placed = align_clock_only(raw, path)
+                self.assertTrue(placed["inside"], raw)
+                self.assertEqual(placed["log"].strftime("%H:%M:%S"), "16:57:03")
+                self.assertTrue(placed["clock_only"])
+            self.assertFalse(align_clock_only("09:00:00", path)["inside"])
+            self.assertIsNone(align_clock_only("not a time", path))
+
+    def test_a_log_with_dates_is_left_to_the_normal_alignment(self):
+        from services.handsfree.investigation_narrowing import align_clock_only
+        with TempLog(log_lines(60)) as path:
+            self.assertIsNone(align_clock_only("17:03:24", path))
+
+    def test_a_clock_only_log_is_narrowed_and_the_analyzer_is_given_the_time_of_day_only(self):
+        from services.handsfree.investigation_narrowing import align_clock_only
+        with TempLog(clock_lines()) as path:
+            result = decide_log_scope(search_hints=["NIC_EVENT_SW_ERROR"], log_time_hint=None,
+                                      customer_time="16:57:03", log_path=path, align=align_clock_only)
+        self.assertTrue(result.ok, result.reason)
+        self.assertEqual(result.issue_time, "16:57:03")            # no invented date for the analyzer
+        self.assertIn("no date", result.reason)
+        self.assertGreater(len(result.keep), 0)
+
+    def test_a_time_outside_a_clock_only_log_stops_and_asks_the_customer(self):
+        from services.handsfree.investigation_narrowing import align_clock_only
+        with TempLog(clock_lines()) as path:
+            result = decide_log_scope(search_hints=["NIC_EVENT_SW_ERROR"], log_time_hint=None,
+                                      customer_time="09:00:00", log_path=path, align=align_clock_only)
+        self.assertFalse(result.ok)
+        self.assertTrue(result.customer_actionable)
 
 
 class TestFilterWindow(unittest.TestCase):
@@ -338,6 +477,52 @@ class TestSelectArchiveForTime(unittest.TestCase):
         self.assertTrue(found, note)
         self.assertEqual(source.active_archive, "A.zip")
         self.assertEqual(self.calls, [("A.zip", "17:03")])     # the time is handed to the loader to pick a capture
+
+    def test_a_restricted_source_checks_only_its_logs_and_names_the_others_that_also_cover(self):
+        source = self.source(["A.zip", "B.zip", "C.zip"], covering={"B.zip", "C.zip"}, formal="F.zip")
+        source.restrict(["B.zip", "C.zip"])
+        found, note = source.select_archive_for_time("17:03")
+        self.assertTrue(found, note)
+        self.assertEqual(source.active_archive, "B.zip")
+        self.assertNotIn("A.zip", [name for name, _ in self.calls])
+        self.assertIn("C.zip also covers this time", note)
+
+    def test_a_restricted_source_with_nothing_to_check_never_falls_back_to_the_formal_log(self):
+        source = self.source(["A.zip"], covering={"F.zip"}, formal="F.zip")
+        source.restrict([])
+        found, note = source.select_archive_for_time("17:03")
+        self.assertFalse(found)
+        self.assertIn("No new log", note)
+
+    def test_a_preferred_archive_is_tried_first_and_the_others_still_follow(self):
+        source = self.source(["A.zip", "B.zip", "C.zip"], covering={"A.zip", "B.zip", "C.zip"})
+        source.prefer("C.zip", pinned=False)
+        found, _ = source.select_archive_for_time("17:03")
+        self.assertTrue(found)
+        self.assertEqual(source.active_archive, "C.zip")
+        self.assertEqual([row["name"] for row in source.attachments], ["C.zip", "A.zip", "B.zip"])
+
+    def test_a_pinned_archive_is_the_only_one_tried_and_a_miss_stops_there(self):
+        source = self.source(["A.zip", "B.zip", "C.zip"], covering={"A.zip", "B.zip"})
+        source.prefer("C.zip", pinned=True)
+        found, note = source.select_archive_for_time("17:03")
+        self.assertFalse(found)
+        self.assertEqual([name for name, _ in self.calls], ["C.zip"])         # never fell back to A or B
+        self.assertIn("C.zip", note)
+
+    def test_a_pinned_archive_that_is_not_in_the_ranking_is_added(self):
+        source = self.source(["A.zip"], covering={"Z.zip"})
+        source.prefer("Z.zip", pinned=True)
+        found, _ = source.select_archive_for_time("17:03")
+        self.assertTrue(found)
+        self.assertEqual(source.active_archive, "Z.zip")
+
+    def test_a_pinned_archive_that_is_the_formal_one_is_not_downloaded_again(self):
+        source = self.source(["A.zip", "B.zip"], covering={"A.zip"}, formal="A.zip")
+        source.prefer("A.zip", pinned=True)
+        found, _ = source.select_archive_for_time("17:03")
+        self.assertTrue(found)
+        self.assertEqual(self.calls, [])
 
     def test_the_next_archive_is_tried_when_the_first_does_not_cover_the_time(self):
         source = self.source(["A.zip", "B.zip", "C.zip"], covering={"C.zip"})

@@ -16,25 +16,20 @@
   </header>
   <main>
     <div class="page-heading"><div><p class="eyebrow">LIVE WORKFLOW</p><h1>Multi-Agent Investigation</h1></div><div class="run-state" id="run-state" role="status">Ready</div></div>
-    <section class="input-section" aria-label="Case input">
-      <form id="case-form">
-        <div class="section-heading"><h2>Customer input</h2></div>
-        <label class="latest">Message<textarea id="comment" maxlength="4000" required placeholder="Enter a question or describe an issue..."></textarea></label>
-        <div class="context-inputs">
-          <label>History <span class="optional">optional</span><textarea id="history" placeholder="Earlier comment..."></textarea><span class="field-note">Separate comments with a blank line</span></label>
-          <label>Description <span class="optional">optional</span><textarea id="description" maxlength="16000" placeholder="Case context..."></textarea></label>
-        </div>
-        <div class="log-input"><label for="log-domain">Log type</label><select id="log-domain"><option value="wifi">Wi-Fi</option><option value="bt">Bluetooth</option></select><label for="log-excerpt">Parsed log excerpt <span class="optional">optional · up to 100,000 characters</span></label><textarea id="log-excerpt" maxlength="100000" placeholder="Paste a scoped, already-decoded Wi-Fi or Bluetooth log excerpt..."></textarea><span class="field-note">Used only for Debug cases. Log Agent may send log content to the configured model; selected lines and its report may be sent to Echo.</span></div>
-        <label class="continue-case" id="continue-label" hidden><input type="checkbox" id="continue-case"> Continue the previous case: treat the message above as a new customer comment</label>
-        <div class="form-footer"><span>Case text is sent to the configured Claude and Echo services.</span><button class="run-button" id="run-button" type="submit"><span aria-hidden="true">&#9654;</span> Run</button></div>
-      </form>
-    </section>
     <section class="replay-section" aria-label="Replay a case run by Handsfree">
       <form id="replay-form">
-        <div class="section-heading"><h2>…or replay a case Handsfree already ran</h2></div>
+        <div class="section-heading"><h2>Replay a case Handsfree already ran</h2></div>
         <label class="latest">Case number<input type="text" id="replay-case-nbr" placeholder="e.g. 01009610"></label>
         <span class="field-note">Needs AVATAR_INVESTIGATION_PARALLEL=1 on the Handsfree server; reads its saved result only, runs no model.</span>
         <div class="form-footer"><button class="run-button" id="replay-button" type="submit"><span aria-hidden="true">&#9654;</span> Replay</button></div>
+        <div class="section-heading"><h2>Comment selection</h2></div>
+        <label class="latest">From (inclusive, UTC or offset)<input type="text" id="selection-start" placeholder="2026-12-14T09:05:00 or 2026-12-14T17:05:00+08:00"></label>
+        <label class="latest">Until (inclusive, optional)<input type="text" id="selection-end" placeholder="Leave empty for all later comments"></label>
+        <div class="form-footer"><button class="run-button" id="selection-save" type="button">Set comment range</button><button class="run-button" id="selection-clear" type="button">Clear range</button></div>
+        <span class="field-note" id="selection-status" role="status">No selected range.</span>
+        <label class="latest">Only comments after (optional)<input type="text" id="purge-since" placeholder="UTC e.g. 2026-12-14T09:05:00, or local 2026-12-14T17:05:00+08:00"></label>
+        <span class="field-note">Test aid: Purge forgets this case's saved investigation so Handsfree can run it again from scratch. Times are UTC, as IPS stores them (Taiwan local time minus 8 hours); or add +08:00 to write local time. Comments written up to the time above are then ignored completely (not read as history either); leave it empty to use the scan's own time and see every comment.</span>
+        <div class="form-footer"><button class="run-button" id="purge-button" type="button">Purge case</button></div>
       </form>
     </section>
     <section class="flow-section" aria-label="Agent workflow">

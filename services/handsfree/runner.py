@@ -25,6 +25,7 @@ Design notes:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import os
@@ -49,6 +50,7 @@ _STEP_CONTENT_CAP = 300
 _MAX_STEPS_KEPT = 60
 # Every archive type attachment_decompose.extract_archive can open.
 _ARCHIVE_EXTS = (".zip", ".rar", ".7z")
+_PARSED_LOG_EXTS = (".log",)       # already parsed: used as it is (see _parsed_log_result)
 
 
 def _parse_attachment_timestamp(raw):
@@ -597,6 +599,30 @@ def _match_kind(found, wanted: str) -> str:
     return "substring"
 
 
+# How long the investigation waits for Handsfree's own runs before it downloads or decodes anything.
+INVESTIGATION_LOCK_WAIT_S = 15 * 60
+
+
+class RunBusy(RuntimeError):
+    """Another Handsfree run kept the downloader and decoders busy for too long."""
+
+
+@contextlib.contextmanager
+def _exclusive_with_runs(what: str, wait_s: float | None = None):
+    """Hold Handsfree's run lock while the investigation downloads or decodes. Those steps use state shared
+    with every analysis (the download module's progress table, the driver manager's cancel events, the decoder's
+    headless switch), and the investigation's thread outlives the run that started it, so without this it could
+    overlap the next case's own download."""
+    from . import orchestrator
+    wait_s = INVESTIGATION_LOCK_WAIT_S if wait_s is None else wait_s
+    if not orchestrator._run_lock.acquire(timeout=wait_s):
+        raise RunBusy(f"another Handsfree run kept the downloader busy for {int(wait_s)} s, so {what} was not started")
+    try:
+        yield
+    finally:
+        orchestrator._run_lock.release()
+
+
 def _describe_captures(paths: list, issue_time_raw: str = "", limit: int = 30) -> list:
     """One row per capture folder among the extracted ETLs: folder name, its
     stamp (DUT clock), the YB error token when the name carries one, and the
@@ -968,7 +994,7 @@ class HandsfreeRunner:
     # ------------------------------------------------------------------
     def analyze_case(self, case_nbr: str, *, max_steps: int = MAX_AGENT_STEPS,
                      max_incidents: int = MAX_INCIDENTS, case_ctx=None,
-                     trigger_update: str = "",
+                     trigger_update: str = "", since: str = "",
                      reader_sees_images: bool = False) -> CaseAnalysis:
         """Run the pipeline for one case. Whatever path the run takes, a
         background archive prefetch it started is waited for before this
@@ -981,7 +1007,7 @@ class HandsfreeRunner:
         text descriptions of them."""
         self._prefetch = None
         self._echo_thread = None
-        self._inv = {"trigger_update": trigger_update}
+        self._inv = {"trigger_update": trigger_update, "since": since}
         try:
             analysis = self._analyze_case(case_nbr, max_steps=max_steps,
                                           max_incidents=max_incidents, case_ctx=case_ctx,
@@ -2816,11 +2842,33 @@ class HandsfreeRunner:
             snapshot = self._investigation_snapshot(analysis, case_ctx)
             worker = HandsfreeRunner(progress_cb=lambda stage, detail: self.progress(
                 "investigation_parallel", f"{stage}: {detail}"))
+            prepare = None
+            if investigation_parallel.investigation_only_enabled(os.environ):
+                # Handsfree's own analysis (and its screenshot reading) was skipped: read the screenshots here,
+                # with the same code and cache, so their text can answer or inform a request.
+                case_id = analysis.case_id
+
+                def prepare(rows, _case_id=case_id):
+                    from .comment_images import annotate_case_comments
+                    from .composer import AI_MARKER
+                    from .ips_client import IpsClient
+                    cache = (Path(app_config.avatarfiles_dir) / "handsfree" / "image_descriptions.json"
+                             if getattr(app_config, "avatarfiles_dir", None) else None)
+                    try:
+                        annotated, _info = annotate_case_comments(
+                            IpsClient(), app_config.llm_helper, _case_id, rows, cache_path=cache,
+                            skip_marker=AI_MARKER,
+                            progress=lambda m: self.progress("investigation_images", m))
+                        return annotated
+                    except Exception as e:
+                        self.progress("investigation_images", f"screenshots not read: {type(e).__name__}")
+                        return rows
             investigation_parallel.start_parallel(
                 analysis.case_nbr, case_ctx.comments, analysis.description, app_config.llm_helper,
                 environ=os.environ, trigger_update=(self._inv or {}).get("trigger_update", ""),
                 progress=lambda message: self.progress("investigation_parallel", message),
-                log_snapshot=snapshot, log_runner=worker)
+                log_snapshot=snapshot, log_runner=worker, since=(self._inv or {}).get("since", ""),
+                **({"prepare_comments": prepare} if prepare else {}))
         except Exception as e:
             print(f"[handsfree.runner] investigation run not started (ignored): {type(e).__name__}: {e}")
 
@@ -2845,9 +2893,19 @@ class HandsfreeRunner:
             "captures": rows, "attachment_list": list(getattr(case_ctx, "attachment_list", None) or []),
             "formal_archive": analysis.chosen_attachment or "", "yb_case": bool(analysis.yb_case),
             "case_download_dir": str(getattr(case_ctx, "case_download_dir", "") or ""),
+            "local_paths": dict(getattr(case_ctx, "local_paths", None) or {}),
         }
 
     def prepare_archive_log(self, archive_name: str, snapshot: dict, issue_time: str = "") -> dict:
+        """See _prepare_archive_log; this holds Handsfree's run lock for the whole download, extraction and
+        decode, so it never overlaps another case's own work."""
+        try:
+            with _exclusive_with_runs("preparing another archive"):
+                return self._prepare_archive_log(archive_name, snapshot, issue_time)
+        except RunBusy as busy:
+            return {"error": str(busy)}
+
+    def _prepare_archive_log(self, archive_name: str, snapshot: dict, issue_time: str = "") -> dict:
         """Download, extract, choose a capture in and decode another archive of the case, the way the analysis
         does for its own (same download, decomposer, capture choice and decoders). Returns {log_path, etl_path,
         domain, captures} or {error}. Without `issue_time` the archive's own time is not known, so the capture is
@@ -2855,25 +2913,33 @@ class HandsfreeRunner:
         whose folder stamp is closest at or after it is chosen. Never touches a CaseAnalysis."""
         from .case_reader import find_attachment
         item = find_attachment(snapshot.get("attachment_list"), archive_name)
-        if item is None or not str(item[0]).lower().endswith(_ARCHIVE_EXTS):
+        if item is None or not str(item[0]).lower().endswith(_ARCHIVE_EXTS + _PARSED_LOG_EXTS):
             return {"error": "that archive is not in the case's attachment list"}
         download_dir = str(snapshot.get("case_download_dir") or "")
         if not download_dir:
             return {"error": "the case has no download folder"}
-        self.progress("investigation_archive", f"downloading {archive_name}")
         downloaded: list = []
+        # A file that came with the mail is already on disk (the analysis does the same): nothing to download.
+        local_path = (snapshot.get("local_paths") or {}).get(str(item[0]))
+        if local_path and Path(local_path).exists():
+            downloaded.append([local_path, str(item[0]), True])
+            self.progress("investigation_archive", f"{archive_name} is already on disk")
+        else:
+            self.progress("investigation_archive", f"downloading {archive_name}")
         from utils.attachment_download import run_dload_threads
         for attempt in (1, 2):
+            if downloaded:
+                break
             try:
                 downloaded.extend(run_dload_threads([item], download_dir, socketio=None))
             except Exception as e:
                 self.progress("investigation_archive", f"download attempt {attempt} failed: {type(e).__name__}")
-            if downloaded:
-                break
         if not downloaded:
             return {"error": "the archive could not be downloaded"}
-        from utils.attachment_decompose import process_single_zip
         file_path, _name, already = downloaded[0]
+        if str(item[0]).lower().endswith(_PARSED_LOG_EXTS):
+            return self._parsed_log_result(str(item[0]), file_path, snapshot)
+        from utils.attachment_decompose import process_single_zip
         wifi_files, ddd_files, _evt, bt_files, _fw = process_single_zip(file_path, download_dir, already)
         domain = "bt" if snapshot.get("domain") == "bt" else "wifi"
         paths = list(bt_files or []) if domain == "bt" else list(wifi_files or []) + list(ddd_files or [])
@@ -2896,14 +2962,41 @@ class HandsfreeRunner:
         from .investigation_logsource import LogCapture
         chosen = LogCapture(capture_id=os.path.basename(os.path.dirname(str(etl_path))) or "capture",
                             etl_path=str(etl_path), kind="bt" if domain == "bt" else "wifi")
-        log_path = self._decode_capture(chosen)
+        log_path = self._decode_capture_now(chosen)
         if not log_path:
             return {"error": "the chosen trace could not be decoded"}
         return {"log_path": log_path, "etl_path": str(etl_path), "domain": domain, "captures": rows}
 
+    @staticmethod
+    def _parsed_log_result(name: str, file_path: str, snapshot: dict) -> dict:
+        """An attachment that is already a parsed log (a `.log` file): it is used as it is, with nothing to
+        extract or decode. The domain comes from the file name when it says Bluetooth or Wi-Fi, otherwise from the
+        case. The capture is named after the file."""
+        try:
+            if not Path(file_path).is_file() or Path(file_path).stat().st_size == 0:
+                return {"error": "the parsed log is missing or empty"}
+        except OSError:
+            return {"error": "the parsed log could not be read"}
+        lowered = name.lower()
+        if re.search(r"(?<![a-z])(bt|bluetooth|hci)(?![a-z])", lowered):
+            domain = "bt"
+        elif re.search(r"(wifi|wi-fi|wlan)", lowered):
+            domain = "wifi"
+        else:
+            domain = "bt" if snapshot.get("domain") == "bt" else "wifi"
+        stem = os.path.splitext(os.path.basename(name))[0] or "parsed_log"
+        row = {"folder": stem, "etl_path": str(file_path), "kind": domain, "stamp": "", "yb_code": ""}
+        return {"log_path": str(file_path), "etl_path": str(file_path), "domain": domain, "captures": [row],
+                "current": stem}
+
     def _decode_capture(self, capture) -> str:
         """Decode one more capture of the archive for the investigation (the same decoders the analysis
-        uses); returns the decoded log's path, or an empty string."""
+        uses); returns the decoded log's path, or an empty string. Holds Handsfree's run lock meanwhile: the
+        decoder switches a process-wide environment flag on and off."""
+        with _exclusive_with_runs("decoding another capture"):
+            return self._decode_capture_now(capture)
+
+    def _decode_capture_now(self, capture) -> str:
         if capture.kind == "bt":
             from services.etl_parser.bt_parser import find_ready_hci
             return find_ready_hci(capture.etl_path) or self._decode_bt(capture.etl_path) or ""

@@ -87,24 +87,65 @@ def build_case_background(description: str, history: list[str] | None, attachmen
 # ----------------------------------------------------------------- the customer's time in the trigger comment
 # Longest forms first matter only for ties; the earliest match in the text wins. The shapes are the ones
 # case_reader.has_minute_precision accepts, with the date kept when it is written next to the clock time.
+# A 12-hour time keeps its AM/PM marker: "3:45 PM" is 15:45, and reading it as 03:45 puts the window 12 hours off.
+_AMPM_SUFFIX = r"(?:\s?[AaPp]\.?[Mm]\.?(?![A-Za-z]))?"
+_AMPM_END = re.compile(r"\s*([AaPp])\.?[Mm]\.?$")
+_CLOCK = re.compile(r"(\d{1,2}):(\d{2})")
+
+
+def to_24_hour(value: str) -> str:
+    """`value` with a trailing AM/PM turned into a 24-hour clock time (12:05 AM -> 00:05, 12:30 PM -> 12:30,
+    3:45 PM -> 15:45). A marker that contradicts the clock ("17:03 PM", "0:30 AM") is dropped and the clock kept
+    as written. Anything without a marker is returned unchanged."""
+    marker = _AMPM_END.search(value)
+    if not marker:
+        return value
+    core = value[:marker.start()]
+    clocks = list(_CLOCK.finditer(core))
+    if not clocks:
+        return core
+    last = clocks[-1]
+    hour = int(last.group(1))
+    if not 1 <= hour <= 12:
+        return core
+    hour = hour % 12 + (12 if marker.group(1).lower() == "p" else 0)
+    return core[:last.start()] + f"{hour:02d}:{last.group(2)}" + core[last.end():]
+
+
 _TIME_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r"\d{4}-\d{1,2}-\d{1,2}-\d{1,2}-\d{2}(?:-\d{2})?",                               # WRT 2026-1-14-13-54-47
     r"\d{1,2}-\d{1,2}-\d{4}[_ T-]\d{1,2}-\d{2}(?:-\d{2})?",                          # 14-01-2026_13-54-37
-    r"(?<!\d)\d{1,4}[/.\-]\d{1,2}[/.\-]\d{1,4}[ T_,\-]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?",  # 09/04/2026-20:58:52
+    r"(?<!\d)\d{1,4}[/.\-]\d{1,2}[/.\-]\d{1,4}[ T_,\-]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?" + _AMPM_SUFFIX,  # 09/04/2026-20:58:52
     r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?/\d{1,2}/\d{1,2}/\d{4}",                          # 16:31/12/13/2025
-    r"(?<!\d)\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?!\d)",                                # 12:14 (clock only)
+    r"(?<!\d)\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?!\d)" + _AMPM_SUFFIX,                # 12:14 (clock only)
 ))
+
+
+# What IPS and the customer add around a comment that says nothing about the case: the system's own upload notice,
+# download links and file names. A capture's name carries the time it was taken ("..._25-11-2026_19-38-25_..."),
+# which is not the time the customer is writing about.
+_UPLOAD_NOTICE = re.compile(r"new case attachment uploaded\s*:?(\s*download link)?", re.IGNORECASE)
+_URL = re.compile(r"https?://\S+", re.IGNORECASE)
+_FILE = re.compile(r"\S+\.(?:zip|rar|7z|log|etl|txt|png|jpe?g|gif|bmp|pdf|docx?|xlsx?|pcap|cap|evtx?|dmp|csv|json|xml)\b",
+                   re.IGNORECASE)
+
+
+def strip_attachment_noise(text: str) -> str:
+    """`text` without the upload notice, links and file names (each replaced by a space)."""
+    return _FILE.sub(" ", _URL.sub(" ", _UPLOAD_NOTICE.sub(" ", str(text or ""))))
 
 
 def find_trigger_time(text: str) -> str | None:
     """The first minute-precise time written in the triggering comment, as written, or None. A bare date,
-    "yesterday" or a reference to an earlier comment ("the time I mentioned") is not a time."""
+    "yesterday" or a reference to an earlier comment ("the time I mentioned") is not a time, and neither is a
+    time that only appears inside a file name."""
     from .case_reader import has_minute_precision
     found = []
     for pattern in _TIME_PATTERNS:
-        for match in pattern.finditer(str(text or "")):
+        for match in pattern.finditer(strip_attachment_noise(text)):
             found.append((match.start(), -len(match.group()), match.group()))
     for _start, _neg_len, value in sorted(found):
+        value = to_24_hour(value)
         if has_minute_precision(value):
             return value.strip(" ,_-")
     return None
@@ -126,6 +167,8 @@ def count_window_lines(log_path: str, center: datetime, minutes: int = WINDOW_MI
     from utils import log_time_format
     try:
         fmt = log_time_format.detect(log_path)
+        if fmt.kind == "time_only":
+            return _count_clock_window(log_path, fmt, center, minutes)
         if not fmt.has_absolute_time:
             return WindowCount(None)
         low, high = center - timedelta(minutes=minutes), center + timedelta(minutes=minutes)
@@ -148,6 +191,55 @@ def count_window_lines(log_path: str, center: datetime, minutes: int = WINDOW_MI
     if first is None:
         return WindowCount(0)
     return WindowCount(last - first + 1, first, last)
+
+
+def _seconds_of_day(stamp: datetime) -> int:
+    return stamp.hour * 3600 + stamp.minute * 60 + stamp.second
+
+
+def _count_clock_window(log_path: str, fmt, center: datetime, minutes: int) -> WindowCount:
+    """The same count for a log whose lines carry a clock and no date (a parsed DDD / miracast / BT HCI log):
+    a line is inside when its time of day is within `minutes` of the center's, across midnight too. The date
+    cannot be checked, so the same clock time on another day would count as well."""
+    target, span = _seconds_of_day(center), minutes * 60
+    first = last = None
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as handle:
+        for number, line in enumerate(handle, 1):
+            stamp = fmt.parse(line)
+            if stamp is None:
+                continue
+            gap = abs(_seconds_of_day(stamp) - target)
+            if min(gap, 86400 - gap) <= span:
+                if first is None:
+                    first = number
+                last = number
+    if first is None:
+        return WindowCount(0)
+    return WindowCount(last - first + 1, first, last)
+
+
+_CLOCK_OF_DAY = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?")
+
+
+def align_clock_only(raw: str, log_path: str) -> "dict | None":
+    """Place a reported time in a log that has a clock and no date. Only the time of day of `raw` is used (a
+    date written next to it cannot be checked against this log). Returns {"log": a datetime holding that time of
+    day, "inside": whether some line of the log lies within the window, "clock_only": True}, or None when the log
+    does carry dates (the normal alignment handles those) or `raw` holds no time of day."""
+    from utils import log_time_format
+    try:
+        if log_time_format.detect(log_path).kind != "time_only":
+            return None
+    except OSError:
+        return None
+    found = _CLOCK_OF_DAY.search(to_24_hour(str(raw or "")))
+    if not found:
+        return None
+    hour, minute, second = int(found.group(1)), int(found.group(2)), int(found.group(3) or 0)
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    center = datetime(1900, 1, 1, hour, minute, second)
+    return {"log": center, "inside": bool(count_window_lines(log_path, center).lines), "clock_only": True}
 
 
 # --------------------------------------------------------------------------------------------- the decision
@@ -237,27 +329,38 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
                      minutes: int = WINDOW_MINUTES) -> ScopeDecision:
     """Can this log request be served from a window small enough to analyze? `align(raw, log_path)` places a
     reported time in the log's clock and says whether the log covers it ({"log": datetime, "inside": bool}).
-    Echo's `log_time_hint` wins over the customer's time; with neither there is nothing to center on."""
+
+    The window is centered on the time the customer wrote in the triggering comment: that is the moment the
+    case is about, and it stays fixed from one round to the next. The Investigator's `log_time_hint` is only a
+    fallback, used when the customer's time cannot be placed in this log (or the comment states none). With
+    neither there is nothing to center on."""
     if not has_keywords(search_hints):
         return ScopeDecision(False, NO_KEYWORDS_REASON)
     hint = (log_time_hint or "").strip()
     # Echo sometimes writes milliseconds after a colon ("17:02:54:147"); the time parser only knows ".147".
     hint = re.sub(r"(\d{1,2}:\d{2}:\d{2}):(\d{1,3})\b", r"\1.\2", hint)
-    if hint:
-        raw, source = hint, "the log time the Investigator named"
-    elif customer_time:
-        raw, source = customer_time, "the time written in the triggering comment"
-    else:
+    customer = str(customer_time or "").strip()
+    attempts = []
+    if customer:
+        attempts.append((customer, "the time written in the triggering comment", True))
+    if hint and hint != customer:
+        attempts.append((hint, "the log time the Investigator named", False))
+    if not attempts:
         return ScopeDecision(False, "No time to place in the log: the Investigator named none and the triggering "
                                     "comment states none. Nothing was sent to the log analyzer.",
                              customer_actionable=True)
-    aligned = align(raw, log_path)
-    if not aligned:
-        return ScopeDecision(False, f"The time \"{raw}\" ({source}) could not be placed in this log. "
-                                    "Nothing was sent to the log analyzer.", customer_actionable=not hint)
-    if not aligned.get("inside"):
-        return ScopeDecision(False, f"The time \"{raw}\" ({source}) lies outside the time this log covers. "
-                                    "Nothing was sent to the log analyzer.", customer_actionable=not hint)
+    aligned, source, from_customer, failures = None, "", False, []
+    for raw, label, is_customer in attempts:
+        placed = align(raw, log_path)
+        if placed and placed.get("inside"):
+            aligned, from_customer = placed, is_customer
+            source = label if not failures else f"{label}; the customer's time could not be used: {failures[0]}"
+            break
+        failures.append(f"\"{raw}\" ({label}) " + ("could not be placed in this log" if not placed
+                                                      else "lies outside the time this log covers"))
+    if aligned is None:
+        return ScopeDecision(False, "The time " + "; the time ".join(failures) + ". "
+                                    "Nothing was sent to the log analyzer.", customer_actionable=True)
     center = aligned["log"]
     count = count_window_lines(log_path, center, minutes)
     if count.lines is None:
@@ -265,8 +368,9 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
                                     "Nothing was sent to the log analyzer.")
     if count.lines == 0:
         return ScopeDecision(False, f"The log has no lines within ±{minutes} minutes of "
-                                    f"{center:%m/%d/%Y %H:%M:%S}. Nothing was sent to the log analyzer.",
-                             customer_actionable=not hint)
+                                    f"{center:%H:%M:%S}" + ("" if aligned.get("clock_only") else f" on {center:%m/%d/%Y}")
+                                    + ". Nothing was sent to the log analyzer.",
+                             customer_actionable=from_customer)
     # Too big for the limit: keep the same keywords but give each matching line less around it (2, then 1, then 0
     # lines) before giving up. The keywords the Investigator chose are never changed.
     result = context = None
@@ -277,7 +381,9 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
                 break
     except OSError:
         return ScopeDecision(False, "The log could not be read to filter it. Nothing was sent to the log analyzer.")
-    where = f"±{minutes} min around {center:%m/%d/%Y %H:%M:%S}"
+    clock_only = bool(aligned.get("clock_only"))
+    where = (f"±{minutes} min around {center:%H:%M:%S} (the log has no date, so only the time of day was matched)"
+             if clock_only else f"±{minutes} min around {center:%m/%d/%Y %H:%M:%S}")
     top = ", ".join(f"{word} {number:,}" for word, number in result.per_keyword[:4])
     if not result.kept:
         return ScopeDecision(False, f"No line of the {where} window ({count.lines:,} lines) contains any of the "
@@ -295,7 +401,8 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
                                f"lines per keyword: {top}; {context} line(s) kept around each match"
                                + (" after reducing it to fit the limit" if context != FILTER_CONTEXT_LINES else "")
                                + ").",
-                         issue_time=center.strftime("%m/%d/%Y-%H:%M:%S"), center_source=source,
+                         issue_time=center.strftime("%H:%M:%S" if clock_only else "%m/%d/%Y-%H:%M:%S"),
+                         center_source=source,
                          window_lines=len(result.kept), est_tokens=result.est_tokens, keep=tuple(result.kept),
                          context_lines=context,
                          time_window_lines=count.lines, matched=result.matched)

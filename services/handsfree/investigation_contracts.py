@@ -275,6 +275,33 @@ class ReviewDraft(ContractModel):
     technical_review_status: Literal["PENDING"] = "PENDING"
 
 
+class HistoryBasis(ContractModel):
+    """One earlier support comment an answer rests on: its time and author type, and the words taken from it
+    (checked to appear in that comment)."""
+    source_reference: NonEmptyString
+    date: str
+    author: str
+    quote: NonEmptyString
+
+
+class HistoryAnswer(ContractModel):
+    """The request was already answered by what the support side said earlier on the case, so no log was
+    analyzed. `usage_call_id` is the model call that judged it."""
+    explanation: NonEmptyString
+    basis: list[HistoryBasis] = Field(min_length=1)
+    usage_call_id: NonEmptyString
+
+
+RUN_SCOPED = ("evidence_items", "log_findings", "hypotheses", "confirmed_facts", "inferences")
+
+
+class EarlierRun(ContractModel):
+    """Where one finished run's items sit in the case lists ([start, end) per list) and the log it used."""
+    archive: str = ""
+    start: dict[str, int] = Field(default_factory=dict)
+    end: dict[str, int] = Field(default_factory=dict)
+
+
 class CaseState(ContractModel):
     schema_version: Literal["1"] = "1"
     case_id: NonEmptyString
@@ -304,16 +331,36 @@ class CaseState(ContractModel):
     echo_advice: list[EchoAdvice] = Field(default_factory=list)
     echo_answers: list[EchoAnswer] = Field(default_factory=list)
     review_draft: ReviewDraft | None = None
+    history_answer: HistoryAnswer | None = None
     current_round: int = Field(default=0, ge=0, strict=True)
     max_rounds: int = Field(default=3, ge=1, strict=True)
     revision: int = Field(default=0, ge=0, strict=True)
     input_revision: int = Field(default=0, ge=0, strict=True)
     run_id: NonEmptyString
     source_snapshot: NonEmptyString | None = None
+    # How many items of each list existed when the current run started (see this_run). {} = the run is the first.
+    run_marks: dict[str, int] = Field(default_factory=dict)
+    run_archive: str = ""            # the log this run's request is pinned to; "" = not pinned
+    earlier_runs: list[EarlierRun] = Field(default_factory=list)
     budgets: InvestigationBudgets = Field(default_factory=InvestigationBudgets)
     stop_reason: NonEmptyString | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
+
+    def this_run(self) -> CaseState:
+        """A read-only view with what the current run gathered plus what earlier runs found in the SAME log (a
+        follow-up question on it). Findings, evidence and facts about another log must not reach this run's
+        analysis, reply or draft. Never validated or saved."""
+        if not self.run_marks:
+            return self
+
+        def kept(name: str) -> list:
+            items = getattr(self, name)
+            same = [item for run in self.earlier_runs if self.run_archive and run.archive == self.run_archive
+                    for item in items[run.start.get(name, 0):run.end.get(name, 0)]]
+            return same + items[self.run_marks.get(name, 0):]
+
+        return self.model_copy(update={name: kept(name) for name in RUN_SCOPED})
 
     @model_validator(mode="after")
     def validate_state(self) -> CaseState:

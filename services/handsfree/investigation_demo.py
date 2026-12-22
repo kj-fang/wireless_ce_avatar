@@ -12,16 +12,20 @@ from pathlib import Path
 from typing import Callable
 
 from .investigation_contracts import (
-    CaseState, CustomerInput, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput, InvestigationOutput,
-    LogAnalyzerOutput,
+    CaseState, CustomerInput, EvidenceItem, EvidenceRequest, EvidenceRetrievalOutput, HistoryAnswer,
+    InvestigationOutput, LogAnalyzerOutput,
 )
 from .investigation_controller import (
     apply_classification, apply_investigation_plan, apply_log_analysis, apply_question_answer,
     apply_retrieval, block_question_answer, finalize_review_draft, log_analysis_handoff,
-    finish_investigation, record_evidence_log_choice, record_log_archive_choice, request_evidence,
-    resume_with_comment, route_case, stop_for_customer,
+    finish_investigation, record_evidence_log_choice, record_history_check, record_log_archive_choice,
+    request_evidence,
+    resume_with_comment, route_case, set_round_budget, stop_for_customer,
 )
 from .investigation_echo import plan_next_step
+from .investigation_history import (
+    ROUNDS_WITH_HISTORY, build_comments, has_support_comment, verify_claim,
+)
 from .investigation_log_analyzer import (
     MAX_WIFI_LOG_CHARS, analyze_with_beacon_agent, analyze_with_formal_agent, load_beacon_skills,
 )
@@ -167,6 +171,16 @@ def run_echo_sample(root: Path, *, ask: Callable[[str], str] | None = None) -> d
     }
 
 
+def _rows_from_history(history: list[str], earlier: list[str]) -> list[dict]:
+    """Comment rows for the history check when the caller gave only the text lines ("Agent: ..." as the parallel
+    run writes them): no times are known, and an earlier input of this case is the customer's."""
+    rows = [{"ts": "", "author": "Customer", "text": text} for text in earlier]
+    for line in history:
+        author, separator, text = str(line).partition(": ")
+        rows.append({"ts": "", "author": author if separator else "", "text": text if separator else str(line)})
+    return rows
+
+
 def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask_investigation=None,
                         history: list[str] | None = None, description: str = "",
                         log_text: str = "", log_domain: str = "wifi", resume: bool = False,
@@ -175,7 +189,8 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                         progress: Callable[[dict], None] | None = None,
                         narrowing: bool | None = None, case_context: bool | None = None,
                         prompt_cache: bool | None = None,
-                        case_background: dict | None = None) -> dict:
+                        case_background: dict | None = None,
+                        history_rows: list[dict] | None = None, history_check: bool | None = None) -> dict:
     """Run one manual case. With resume=True the comment is a new customer comment on the case a
     previous call left in `root` (waiting for the customer or completed): a new audited run that keeps
     the earlier evidence and sees the earlier comments. `case_id`, `trigger` (the exact customer comment) and
@@ -227,13 +242,24 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         state = persist(resume_with_comment(
             state, trigger or CustomerInput(comment_id=f"MANUAL-COMMENT-{number}",
                                             source_reference="manual/comment", text=comment),
-            run_id=f"MANUAL-RUN-{number}", source_snapshot=source_snapshot or f"manual-snapshot-{number}"))
-    sources = [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
-                          source_reference=f"manual/earlier/{index}", text=text)
-               for index, text in enumerate(earlier, 1)]
-    sources += [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
-                           source_reference=f"manual/history/{index}", text=text)
-                for index, text in enumerate(history, 1)]
+            run_id=f"MANUAL-RUN-{number}", source_snapshot=source_snapshot or f"manual-snapshot-{number}",
+            archive=str(getattr(log_source, "pinned_archive", "") or "")))
+    # With the history switch on, every other comment of the case is a text source named with its time and author
+    # type, so what Investigation is shown says who wrote it (see investigation_history). Without it, the
+    # comments are sources as before.
+    history_comments = (build_comments(history_rows if history_rows is not None
+                                       else _rows_from_history(history, earlier)) if history_check else [])
+    history_active = has_support_comment(history_comments)
+    if history_check:
+        sources = [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
+                              source_reference=item.reference, text=item.text) for item in history_comments]
+    else:
+        sources = [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
+                              source_reference=f"manual/earlier/{index}", text=text)
+                   for index, text in enumerate(earlier, 1)]
+        sources += [TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
+                               source_reference=f"manual/history/{index}", text=text)
+                    for index, text in enumerate(history, 1)]
     sources.append(TextSource(case_id=state.case_id, source_type="CUSTOMER_COMMENT",
                               source_reference="manual/comment", text=comment))
     available_types = ["CUSTOMER_COMMENT"]
@@ -285,9 +311,13 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         if narrowing:
             customer_time = find_trigger_time(comment)
             if not customer_time:
-                halt_log_request(request, "The comment that triggered this analysis states no time (to the minute), "
-                                 "so no log was chosen or downloaded. Please provide the exact date and time "
-                                 "the issue occurred, matching the attached logs.", True)
+                about = str(getattr(log_source, "pinned_archive", "") or "")
+                halt_log_request(request, (
+                    f"The comment about {about} states no time (to the minute), so that log was not analyzed. "
+                    f"Please provide the exact date and time the issue occurred in {about}." if about else
+                    "The comment that triggered this analysis states no time (to the minute), so no log was "
+                    "chosen or downloaded. Please provide the exact date and time the issue occurred, matching "
+                    "the attached logs, and tell us which attached log it is about."), True)
                 return
             if not has_keywords(request.search_hints):
                 halt_log_request(request, NO_KEYWORDS_REASON, False)
@@ -324,7 +354,7 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         facts = log_source.facts(capture)
         retrieval = retrieve_log_file_candidate(
             state, request, case_id=state.case_id,
-            source_reference=f"{capture.capture_id} (analysis {state.current_round})", facts=facts)
+            source_reference=f"{capture.capture_id} ({state.run_id} analysis {state.current_round})", facts=facts)
         state = persist(apply_retrieval(state, request.request_id, retrieval))
         candidate = retrieval.log_candidates[0]
         report("EVIDENCE_RETRIEVAL", "completed",
@@ -426,13 +456,64 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
             if "LOG_FILE" in available_types:
                 available_types.remove("LOG_FILE")
                 source_counts.pop("LOG_FILE", None)
+    # When the case already holds comments from the support side, the first step is fixed: search them for an answer
+    # (one evidence round, so the budget grows by one and the log keeps its three). Investigation then reads what
+    # was found and may answer from it; the program checks that claim before it counts.
+    must_search_history, search_retried, claim_retried, history_note = history_active, False, False, ""
+    if history_active and state.status == "INVESTIGATING" and state.max_rounds < ROUNDS_WITH_HISTORY:
+        # Only when it grows: a case that already has the budget (an earlier request of the batch gave it) is
+        # unchanged, and saving an unchanged state at its own revision is a conflict.
+        state = persist(set_round_budget(state, ROUNDS_WITH_HISTORY))
     while state.status == "INVESTIGATING":
         report("INVESTIGATION", "started", "Asking Echo to select the next investigation action")
         plan = plan_next_step(state, ask=ask_investigation, available_source_types=tuple(available_types),
                               available_source_counts=source_counts,
                               log_inventory=log_source.inventory() if log_source is not None else None,
                               **({"case_background": background} if background else {}),
-                              **({"log_narrowing": True} if narrowing else {}))
+                              **({"log_narrowing": True} if narrowing else {}),
+                              **({"history": True, "history_first": must_search_history,
+                                  "history_note": history_note} if history_active else {}))
+        history_note = ""
+        if plan.history_claim is not None:
+            claim = plan.history_claim
+            verdict = verify_claim(state, claim.evidence_ids, claim.quote, claim.reason, history_comments)
+            usage_json = plan.usage.model_dump(mode="json")
+            if verdict.answered:
+                answer = HistoryAnswer(explanation=verdict.explanation, basis=verdict.basis,
+                                       usage_call_id=plan.usage.call_id)
+                state = persist(record_history_check(state, plan.usage, answer))
+                report("INVESTIGATION", "completed",
+                       "Already answered by an earlier support comment, so no log is analyzed: "
+                       + verdict.explanation, step="ANSWERED_FROM_HISTORY", usage=usage_json,
+                       basis=[item.model_dump(mode="json") for item in verdict.basis])
+                continue
+            state = persist(record_history_check(state, plan.usage, None))
+            report("INVESTIGATION", "failed", f"The claim that an earlier comment answers the request was not "
+                   f"accepted: {verdict.reason}", step="HISTORY_CLAIM_REJECTED", usage=usage_json)
+            if not claim_retried:
+                claim_retried = True
+                history_note = (f"Your claim that earlier comments answer the request was not accepted "
+                                f"({verdict.reason}). Choose another step.")
+                continue
+            stop = InvestigationOutput.model_validate({
+                "schema_version": "1", "case_id": state.case_id, "run_id": state.run_id,
+                "handoff_id": f"history-claim-{state.revision}", "state_revision": state.revision,
+                "role": "INVESTIGATION", "status": "INCONCLUSIVE",
+                "reason": f"An earlier comment was claimed to answer the request but this could not be "
+                          f"verified: {verdict.reason}"})
+            state = persist(finish_investigation(state, stop))
+            continue
+        searches_text = (plan.output.status == "NEED_EVIDENCE" and plan.output.request is not None
+                         and plan.output.request.source_types != ["LOG_FILE"])
+        if must_search_history and not searches_text and not search_retried:
+            state = persist(record_history_check(state, plan.usage, None))
+            report("INVESTIGATION", "failed", "The first step must search the earlier comments of the case; "
+                   "Investigation was asked again", step="HISTORY_FIRST", usage=plan.usage.model_dump(mode="json"))
+            search_retried = True
+            history_note = ("The first step must be NEED_EVIDENCE with source_kind TEXT that searches the earlier "
+                            "comments for an answer already given; do not request a log yet.")
+            continue
+        must_search_history = False
         state = persist(apply_investigation_plan(state, plan.output, plan.usage))
         report("INVESTIGATION", "failed" if plan.output.status == "BLOCKED" else "completed",
                plan.output.reason, next_step=plan.output.next_step, usage=plan.usage.model_dump(mode="json"))
@@ -535,6 +616,7 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         "classification_reason": decision.reason if decision else classification.error,
         "final_route": state.route, "events": events, "state": state.model_dump(mode="json"),
         "reviewer_draft": state.review_draft.body, "review_required": state.review_draft.review_required,
+        "customer_reply": reply.text if reply is not None else "",
         "usage_cost": usage_cost(state.model_dump(mode="json").get("usage_calls")),
     }
 

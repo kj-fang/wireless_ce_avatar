@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from services.handsfree import composer
 from services.handsfree.investigation_contracts import (
-    EchoAdvice, InvestigationOutput, ModelCallUsage, QuestionAnswerOutput,
+    EchoAdvice, InvestigationOutput, ModelCallUsage, QuestionAnswerOutput, Statement,
 )
 from services.handsfree.investigation_controller import (
     InvalidTransition, apply_classification, apply_question_answer, finalize_review_draft,
@@ -76,6 +76,13 @@ def debug_state_with_echo_advice(status, stop_reason):
 
 
 class TestCustomerReply(unittest.TestCase):
+    def test_question_answer_also_removes_the_review_handoff(self):
+        llm, _ = make_llm("The device needs BIOS support. We'll pass the findings on for further engineering review.")
+
+        reply = write_customer_reply(answered_state(), llm)
+
+        self.assertEqual(reply.text, "The device needs BIOS support.")
+
     def test_answer_rewrite_reuses_the_handsfree_prompt_and_strips_markdown(self):
         state = answered_state(citations=["Document 1"])
         llm, calls = make_llm("**Answer**\n- Needs BIOS support\nSources:\nDocument 1")
@@ -86,6 +93,22 @@ class TestCustomerReply(unittest.TestCase):
         self.assertEqual(calls[0]["messages"][0], {"role": "system", "content": QUESTION_REWRITE_SYSTEM})
         self.assertEqual((result.usage.role, result.usage.status, result.usage.total_tokens),
                          ("REPLY_WRITER", "SUCCEEDED", 15))
+
+    def test_a_reply_cut_off_at_the_output_limit_is_never_used(self):
+        state = answered_state()
+        llm, calls = make_llm("The investigation has not established:\n1. Why the")
+        create = llm.client.chat.completions.create
+
+        def truncated(**kwargs):
+            response = create(**kwargs)
+            response.choices[0].finish_reason = "length"
+            return response
+
+        llm.client.chat.completions.create = truncated
+        result = write_customer_reply(state, llm)
+        self.assertEqual(result.text, "")
+        self.assertIn("cut off", result.error)
+        self.assertEqual(calls[0]["max_tokens"], 4000)
 
     def test_answer_draft_keeps_echo_in_the_section_handsfree_can_strip(self):
         state = answered_state()
@@ -241,21 +264,70 @@ ASSERT_LINES = [
 
 
 class TestInconclusiveWithLogFindings(unittest.TestCase):
-    def test_what_the_log_showed_is_explained_instead_of_asking_for_what_the_customer_gave(self):
+    def test_customer_reply_removes_the_engineering_review_handoff(self):
         state = inconclusive_with_log_findings(ASSERT_LINES)
-        llm, calls = make_llm("The log shows a firmware error at 17:02:54. The cause is not confirmed yet.")
+        handoff = ("We will pass these findings on for further engineering review, including how the failure "
+                   "relates to the 16:57:03.037 time you mentioned.")
+        llm, calls = make_llm("The peer returned a failed negotiation response. " + handoff)
+
+        reply = write_customer_reply(state, llm)
+
+        self.assertEqual(reply.text, "The peer returned a failed negotiation response.")
+        self.assertIn("Do not add a statement that the findings will be passed on", calls[0]["messages"][-1]["content"])
+        draft = finalize_review_draft(state, customer_reply=reply).review_draft.body
+        self.assertNotIn(handoff, composer.strip_echo_section(draft))
+
+    def test_handoff_only_reply_is_not_accepted_as_an_answer(self):
+        state = inconclusive_with_log_findings(ASSERT_LINES)
+        llm, _ = make_llm("We will pass these findings on for further engineering review.")
+
+        reply = write_customer_reply(state, llm)
+
+        self.assertEqual((reply.text, reply.error), ("", "The rewrite returned an empty reply"))
+
+    def test_log_observations_are_explained_without_telling_the_customer_the_cause_is_unknown(self):
+        state = inconclusive_with_log_findings(ASSERT_LINES)
+        llm, calls = make_llm("The log records a firmware error at 17:02:54.")
         reply = write_customer_reply(state, llm)
         self.assertEqual(reply.kind, "FINDINGS")
         self.assertEqual(len(calls), 1)
         prompt = calls[0]["messages"][-1]["content"]
         for _, text in ASSERT_LINES:
             self.assertIn(text, prompt)                                     # the verified lines are what it is given
-        self.assertIn("A firmware assert and failed reloads were seen", prompt)       # and what was not established
+        self.assertIn("Do not say that the cause is unknown", prompt)
+        self.assertNotIn("they do not show the root cause", prompt)         # internal stop reason stays private
         publishable = composer.strip_echo_section(finalize_review_draft(state, customer_reply=reply).review_draft.body)
-        self.assertIn("The log shows a firmware error at 17:02:54", publishable)
+        self.assertIn("The log records a firmware error at 17:02:54", publishable)
+        self.assertNotIn("cause is not confirmed", publishable)
         self.assertNotIn("To continue", publishable)
         self.assertNotIn(composer._INFO_ASKS["issue_time"], publishable)
         self.assertNotIn("SECRET-NEXT-STEP", publishable)
+
+    def test_a_request_for_information_still_says_what_the_log_showed_when_there_are_findings(self):
+        # Case 01038996, Miracast: the log showed a failed negotiation, yet the customer only got three questions.
+        state = inconclusive_with_log_findings(ASSERT_LINES).model_copy(update={
+            "status": "WAITING_CUSTOMER",
+            "missing_information": ["Miracast receiver model and firmware", "Whether a retry succeeded"]})
+        llm, calls = make_llm("The log shows a firmware error at 17:02:54.\n1. The receiver model\n2. Whether a retry worked")
+        reply = write_customer_reply(state, llm)
+        self.assertEqual(reply.kind, "FINDINGS")
+        prompt = calls[0]["messages"][-1]["content"]
+        for _, text in ASSERT_LINES:
+            self.assertIn(text, prompt)
+        self.assertIn("Miracast receiver model and firmware", prompt)
+        self.assertIn("ask the customer for the items", prompt)
+        self.assertNotIn("they do not show the root cause", prompt)
+        draft = finalize_review_draft(state, customer_reply=reply).review_draft.body
+        self.assertIn("The log shows a firmware error at 17:02:54.", draft)
+        self.assertNotIn("To continue, we need some additional information", draft)
+
+    def test_a_request_without_log_lines_is_written_from_the_items_alone_as_before(self):
+        state = inconclusive_with_log_findings([]).model_copy(update={
+            "status": "WAITING_CUSTOMER", "missing_information": ["The Wi-Fi adapter model"]})
+        llm, calls = make_llm("1. The Wi-Fi adapter model")
+        reply = write_customer_reply(state, llm)
+        self.assertNotEqual(reply.kind, "FINDINGS")
+        self.assertIn("The Wi-Fi adapter model", calls[0]["messages"][-1]["content"])
 
     def test_the_reviewer_is_told_what_kind_of_reply_it_is(self):
         state = inconclusive_with_log_findings(ASSERT_LINES)
@@ -288,6 +360,82 @@ class TestInconclusiveWithLogFindings(unittest.TestCase):
         self.assertEqual(len(picked), MAX_FINDING_LINES)
         self.assertTrue(all(any(f"FATAL_ERROR number {n}" in line for line in picked) for n in range(30)))
         self.assertEqual(picked, sorted(picked, key=lambda line: ([n for n, text in quiet + loud if text == line][0])))
+
+
+class TestConcludedDebugReply(unittest.TestCase):
+    def test_summary_prioritizes_the_finding_referenced_by_the_conclusion(self):
+        from services.handsfree.investigation_reply import build_findings_prompt, findings_lines
+        from services.handsfree.investigation_contracts import LogObservation, SourceLocation
+        state = inconclusive_with_log_findings(ASSERT_LINES)
+        original = state.log_findings[0]
+        target = original.model_copy(update={
+            "finding_id": "F-TARGET",
+            "observations": [LogObservation(text="16:57:03 GO negotiation response status 1",
+                                             source_location=SourceLocation(line_start=5000, line_end=5000))],
+        })
+        conclusion = Statement(statement_id="I-TARGET", kind="INFERENCE",
+                               text="The peer returned a failed negotiation response.",
+                               finding_ids=["F-TARGET"], confidence="MEDIUM", origin="CASE_EVIDENCE")
+        state = state.model_copy(update={"status": "COMPLETED", "log_findings": [original, target],
+                                         "inferences": [conclusion]})
+
+        lines = findings_lines(state)
+        prompt = build_findings_prompt(state, lines)
+
+        self.assertEqual(lines, ["16:57:03 GO negotiation response status 1"])
+        self.assertIn(conclusion.text, prompt)
+        self.assertIn("one short, clear paragraph", prompt)
+        self.assertIn("qualify it as a likely", prompt)
+
+    def test_completed_log_investigation_writes_findings_instead_of_batch_fallback(self):
+        state = inconclusive_with_log_findings(ASSERT_LINES).model_copy(update={"status": "COMPLETED"})
+        self.assertEqual(reply_kind(state), "CONCLUSION")
+        llm, calls = make_llm("The log recorded an LMAC1 assert at 17:02:54.147, followed by firmware-load failures.")
+
+        reply = write_customer_reply(state, llm)
+
+        self.assertEqual(reply.kind, "FINDINGS")
+        self.assertEqual(len(calls), 1)
+        for _, line in ASSERT_LINES:
+            self.assertIn(line, calls[0]["messages"][-1]["content"])
+        self.assertNotIn("they do not show the root cause", calls[0]["messages"][-1]["content"])
+        draft = finalize_review_draft(state, customer_reply=reply).review_draft.body
+        publishable = composer.strip_echo_section(draft)
+        self.assertIn("The log recorded an LMAC1 assert", publishable)
+        self.assertNotIn("We could not complete this analysis yet", publishable)
+
+    def test_completed_text_conclusion_uses_only_its_validated_statement_and_source(self):
+        state = inconclusive_with_log_findings([])
+        source = state.evidence_items[0].model_copy(update={
+            "source_reference": "case-comment/support-note", "raw_excerpt": "Peer response status was unavailable."})
+        inference = Statement(
+            statement_id="I-CONCLUSION", kind="INFERENCE",
+            text="The connection attempt was rejected because the peer reported its status was unavailable.",
+            evidence_ids=[source.evidence_id], confidence="MEDIUM", origin="CASE_EVIDENCE")
+        state = state.model_copy(update={"status": "COMPLETED", "evidence_items": [source],
+                                         "inferences": [inference]})
+        self.assertEqual(reply_kind(state), "CONCLUSION")
+        llm, calls = make_llm("The recorded peer response indicates that the connection attempt was rejected.")
+
+        reply = write_customer_reply(state, llm)
+
+        self.assertEqual(reply.kind, "CONCLUSION")
+        prompt = calls[0]["messages"][-1]["content"]
+        self.assertIn(inference.text, prompt)
+        self.assertIn(source.raw_excerpt, prompt)
+        self.assertNotIn(state.stop_reason, prompt)
+        draft = finalize_review_draft(state, customer_reply=reply).review_draft.body
+        self.assertIn("The recorded peer response indicates", composer.strip_echo_section(draft))
+
+    def test_failed_conclusion_rewrite_uses_manual_review_wording(self):
+        state = inconclusive_with_log_findings(ASSERT_LINES).model_copy(update={"status": "COMPLETED"})
+        llm, _ = make_llm(error=TimeoutError("offline"))
+
+        reply = write_customer_reply(state, llm)
+        draft = finalize_review_draft(state, customer_reply=reply).review_draft.body
+
+        self.assertIn("could not prepare a customer-facing summary", composer.strip_echo_section(draft))
+        self.assertNotIn("We could not complete this analysis yet", composer.strip_echo_section(draft))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 ARCHIVE_EXTS = (".zip", ".rar", ".7z")
+PARSED_LOG_EXTS = (".log",)        # an attachment that is already a parsed (decoded) log: nothing to extract or decode
+LOG_SOURCE_EXTS = ARCHIVE_EXTS + PARSED_LOG_EXTS
 MAX_ATTACHMENTS = 5
 HEAD_LINES = 40
 HEAD_CHARS = 3000
@@ -91,7 +93,7 @@ def rank_archives(attachment_list: Any, trigger_time: Any = None, limit: int = M
     from datetime import datetime
     trigger = trigger_time if isinstance(trigger_time, datetime) else parse_stamp(trigger_time)
     items = [item for item in (attachment_list or [])
-             if item and str(item[0]).lower().endswith(ARCHIVE_EXTS)]
+             if item and str(item[0]).lower().endswith(LOG_SOURCE_EXTS)]
     dated, undated = [], []
     for item in items:
         when = _upload_time(item)
@@ -116,12 +118,6 @@ def rank_archives(attachment_list: Any, trigger_time: Any = None, limit: int = M
     for item in undated:
         rows.append({"name": str(item[0]), "uploaded": "", "delta_s": None, "tier": None})
     return rows[:max(0, limit)]
-
-
-def newest_attachments(attachment_list: Any, limit: int = MAX_ATTACHMENTS) -> list[dict]:
-    """The `limit` archives uploaded most recently, newest first (rank_archives without a trigger)."""
-    return [{"name": row["name"], "uploaded": row["uploaded"]}
-            for row in rank_archives(attachment_list, None, limit)]
 
 
 def describe_distance(delta_s: int | None) -> str:
@@ -237,6 +233,8 @@ class LogSource:
         self._facts: dict[str, FileFacts] = {}
         self._align = align
         self._time_selection: tuple[bool, str] | None = None
+        self.pinned_archive = ""
+        self.restricted = False          # restrict(): only the listed archives may be checked, never the formal one
         # What Handsfree itself decoded, kept so a later archive choice can come back to it.
         self._formal_captures, self._formal_current = list(self.captures), self.current_id
 
@@ -247,7 +245,8 @@ class LogSource:
         if not (rows and log_path and os.path.exists(log_path)):
             return False
         etl_path = str(loaded.get("etl_path") or "")
-        current = os.path.basename(os.path.dirname(etl_path)) or os.path.basename(etl_path)
+        current = (str(loaded.get("current") or "")
+                   or os.path.basename(os.path.dirname(etl_path)) or os.path.basename(etl_path))
         captures = [LogCapture(capture_id=str(row["folder"]), etl_path=str(row["etl_path"]),
                                kind=str(row.get("kind") or self.domain), stamp=str(row.get("stamp") or ""),
                                yb_code=str(row.get("yb_code") or ""),
@@ -268,6 +267,41 @@ class LogSource:
         self.active_archive = self.formal_archive
         self.extra_decodes_used = 0
         self._facts.clear()
+
+    def prefer(self, name: str, *, pinned: bool) -> None:
+        """Put `name` first among the archives. With `pinned` it is also the only one the customer's time is
+        checked against: a request tied to that archive must not be answered from another one."""
+        rows = [row for row in self.attachments if row["name"] == name]
+        row = rows[0] if rows else {"name": name, "uploaded": "", "delta_s": None, "tier": None}
+        self.attachments = [row] + [item for item in self.attachments if item["name"] != name]
+        if pinned:
+            self.pinned_archive = name
+        self._time_selection = None
+
+    def restrict(self, names) -> None:
+        """Only `names` may be checked for the customer's time, in the ranking's order (an archive the ranking cut
+        off is added at the end). A request tied to no log by name or order: the new uploads and the logs earlier
+        runs used. With no names nothing is checked and the customer is asked."""
+        allowed = list(dict.fromkeys(names))
+        ranked = [row for row in self.attachments if row["name"] in allowed]
+        seen = {row["name"] for row in ranked}
+        self.attachments = ranked + [{"name": name, "uploaded": "", "delta_s": None, "tier": None}
+                                     for name in allowed if name not in seen]
+        self.restricted = True
+        self._time_selection = None
+
+    def _loaded_path(self, name: str, customer_time: str) -> str:
+        """The decoded log of archive `name` for `customer_time`, without switching to it; '' when none."""
+        if name == self.formal_archive and self._formal_captures:
+            capture = next((item for item in self._formal_captures if item.capture_id == self._formal_current), None)
+            return capture.log_path if capture is not None and capture.decoded() else ""
+        if self._archive_loader is None:
+            return ""
+        try:
+            path = str((self._archive_loader(name, customer_time) or {}).get("log_path") or "")
+        except Exception:
+            return ""
+        return path if path and os.path.exists(path) else ""
 
     def align_time(self, raw: str, log_path: str) -> "dict | None":
         """A reported time placed in the log's clock ({"log": datetime, "inside": bool}), or None."""
@@ -295,10 +329,12 @@ class LogSource:
             return self._time_selection
         self._ready = True
         tried: list[str] = []
-        candidates = [row["name"] for row in self.attachments[:max_tries]]
-        if self.formal_archive and not candidates and self._formal_captures:
+        candidates = ([self.pinned_archive] if self.pinned_archive
+                      else [row["name"] for row in self.attachments[:max_tries]])
+        candidates = candidates[:max_tries]
+        if self.formal_archive and not candidates and self._formal_captures and not self.restricted:
             candidates = [self.formal_archive]
-        for name in candidates:
+        for index, name in enumerate(candidates):
             if name == self.formal_archive and self._formal_captures:
                 self._restore_formal()
             elif self._archive_loader is not None:
@@ -313,7 +349,8 @@ class LogSource:
                 continue
             if self._covers(customer_time, self.capture(None)):
                 self.selection_note = (f"Using archive {name}: its log covers the time the customer gave "
-                                       f"({customer_time}).")
+                                       f"({customer_time}).") + self._also_covering(customer_time,
+                                                                                    candidates[index + 1:])
                 self._time_selection = (True, self.selection_note)
                 return self._time_selection
             found = False
@@ -324,15 +361,35 @@ class LogSource:
                     break
             if found:
                 self.selection_note = (f"Using archive {name}, capture {self.current_id}: its log covers the time "
-                                       f"the customer gave ({customer_time}).")
+                                       f"the customer gave ({customer_time}).") + self._also_covering(
+                                           customer_time, candidates[index + 1:])
                 self._time_selection = (True, self.selection_note)
                 return self._time_selection
-            tried.append(f"{name}: its log does not cover {customer_time}")
+            capture = self.capture(None)
+            span = log_span(capture.log_path) if capture is not None and capture.decoded() else ""
+            tried.append(f"{name}: its log{f' ({span})' if span else ''} does not cover {customer_time}")
         self.selection_note = (f"No archive of this case holds a log covering the time the customer gave "
                                f"({customer_time}); tried {len(tried)}: " + "; ".join(tried) if tried else
+                               "No new log and no log used earlier is left to check the time the customer gave."
+                               if self.restricted else
                                "No archive of this case could be prepared to check the time the customer gave.")
         self._time_selection = (False, self.selection_note)
         return self._time_selection
+    def _also_covering(self, customer_time: str, others: list[str]) -> str:
+        """' X also covers this time; ...' for the other candidates whose log covers it too (a pinned archive has
+        none). Only for a restricted source (a batch request checked by its time); each costs the loader's download
+        and decode, at most max_tries - 1 of them."""
+        if self.pinned_archive or not self.restricted:
+            return ""
+        hits = []
+        for other in others:
+            path = self._loaded_path(other, customer_time)
+            aligned = self.align_time(customer_time, path) if path else None
+            if aligned and aligned.get("inside"):
+                hits.append(other)
+        return (f" {', '.join(hits)} also cover{'s' if len(hits) == 1 else ''} this time; the one uploaded closest "
+                "to the comment is used." if hits else "")
+
     def ensure_ready(self) -> str:
         """Settle which archive the investigation reads, once. The ranking's first archive wins; it costs a
         download and a decode only when it is not the archive Handsfree already analyzed. A failure never
@@ -426,6 +483,18 @@ class LogSource:
         return self._analyze(log_path=log_path or capture.log_path, domain=self.domain, objective=objective,
                              issue_time=time_hint or self.context.issue_time, context=self.context,
                              client=client, **({"step_callback": step_callback} if step_callback else {}))
+
+
+def log_span(log_path: str) -> str:
+    """'from <first> to <last>' of a decoded log, 'a time of day only' for a log with no dates, '' when unknown."""
+    try:
+        from utils.issue_time_utils import read_log_time_range
+        first, last = read_log_time_range(log_path)
+    except Exception:
+        return ""
+    if first is None or last is None:
+        return "its lines carry a time of day only"
+    return f"from {first:%Y-%m-%d %H:%M:%S} to {last:%Y-%m-%d %H:%M:%S}"
 
 
 def build_log_source(snapshot: dict, *, decode: Callable[[LogCapture], str] | None,

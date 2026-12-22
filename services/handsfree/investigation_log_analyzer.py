@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
-from io import StringIO
 from pathlib import Path
 import tempfile
 import time
@@ -282,19 +280,23 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
     # The tool is offered to this agent only (see raw_log_reader): say when it is the right one to use.
     objective += (". If the objective needs unfiltered text, use read_log_lines for a line range or for the "
                   "end of the log; the lines you read can be cited in the report")
+    failure = ""
     try:
         result = source.run_analysis(capture, objective, client=client,
                                      time_hint=(time_hint if time_hint is not None else request.log_time_hint) or "",
                                      **({"log_path": scoped[0]} if scoped else {}),
                                      **({"step_callback": step_callback} if trace is not None else {}))
-    except Exception:
-        result = None
+    except Exception as error:
+        import traceback
+        traceback.print_exc()                     # the full cause stays in the server log
+        result, failure = None, type(error).__name__
 
     base = dict(schema_version="1", case_id=state.case_id, run_id=state.run_id,
                 handoff_id=f"formal-agent-{uuid.uuid4().hex}", state_revision=state.revision,
                 role="LOG_ANALYZER", usage_call_ids=[item.call_id for item in usage_calls])
     if not isinstance(result, dict) or result.get("type") not in {"report", "partial_report", "text"}:
-        reason = ("The Beacon Log Agent failed or returned an unsupported result."
+        reason = ("The Beacon Log Agent failed or returned an unsupported result"
+                  + (f" ({failure})." if failure else ".")
                   if not spent["stopped"] else
                   f"The log analysis was stopped: it used its {input_token_cap:,}-token input allowance "
                   "without finishing.")
@@ -363,55 +365,3 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
     reason = ("The Beacon Log Agent returned incomplete output or insufficient verified log lines."
               if partial else "")
     return LogAnalyzerOutput(**base, status=status, finding=finding, reason=reason), usage_calls
-
-
-def analyze_wifi_log_text(text: str, handoff: LogAnalyzerInput) -> LogAnalyzerOutput:
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("a non-empty parsed Wi-Fi log excerpt is required")
-    if len(text) > MAX_WIFI_LOG_CHARS:
-        raise ValueError(f"parsed Wi-Fi log excerpt must not exceed {MAX_WIFI_LOG_CHARS} characters")
-    handoff = LogAnalyzerInput.model_validate(handoff)
-
-    from utils.wifi_event_analyzer import analyze_log_file
-
-    lines = text.splitlines()
-    with tempfile.TemporaryDirectory(prefix="beacon_wifi_log_") as temporary:
-        path = Path(temporary) / "scoped_wifi_excerpt.log"
-        path.write_text(text, encoding="utf-8")
-        with redirect_stdout(StringIO()):
-            events = analyze_log_file(str(path), detail=True)
-
-    observations = []
-    locations = []
-    for event in events:
-        event_line = next((index for index, line in enumerate(lines)
-                           if event.timestamp and event.timestamp in line), None)
-        location = SourceLocation(
-            line_start=event_line + 1 if event_line is not None else None,
-            line_end=event_line + 1 if event_line is not None else None,
-        )
-        excerpt = "\n".join(event.context_lines) or (
-            lines[event_line] if event_line is not None else event.timestamp
-        )
-        observations.append(LogObservation(
-            text=(f"Parser detected {event.event_type.value} at {event.timestamp} in "
-                  f"{handoff.source_reference}. Source excerpt:\n{excerpt}"),
-            source_location=location,
-        ))
-        if location.line_start is not None and location not in locations:
-            locations.append(location)
-
-    unknowns = ["Parser event categories are observations only; this adapter does not determine root cause."]
-    if not events:
-        unknowns.append("No supported disconnect or roaming pattern was detected in this excerpt; this does not prove no issue occurred.")
-    finding = LogFinding(
-        finding_id=f"wifi-log-finding-{uuid.uuid4().hex}", evidence_id=handoff.evidence_id,
-        analysis_objective=handoff.analysis_objective, observations=observations,
-        unknowns=unknowns, event_names=list(dict.fromkeys(event.event_type.value for event in events)),
-        source_locations=locations,
-    )
-    return LogAnalyzerOutput(
-        schema_version="1", case_id=handoff.case_id, run_id=handoff.run_id,
-        handoff_id=f"wifi-log-handoff-{uuid.uuid4().hex}", state_revision=handoff.state_revision,
-        role="LOG_ANALYZER", status="COMPLETE", finding=finding,
-    )

@@ -51,7 +51,10 @@ class NarrowingFlow(TempFiles):
             self.loads.append((name, issue_time))
             return {"error": "not used in this test"}
 
+        self.aligned = []
+
         def align(raw, log_path):
+            self.aligned.append(raw)
             return {"log": CENTER, "inside": covers, "customer": CENTER, "anchor": "test"}
 
         rows = [{"name": name, "uploaded": "2026-12-08 09:37:21", "delta_s": -67, "tier": 0} for name in archives]
@@ -123,6 +126,21 @@ class TestTheLogIsNarrowed(NarrowingFlow):
         self.assertEqual(result["state"]["status"], "INCONCLUSIVE")
         self.assertEqual(self.analyses[0]["domain"], "wifi")
 
+    def test_a_later_comment_on_the_same_log_analyzes_it_again_instead_of_failing(self):
+        # Seen on case 01038996: the third request asked about the log the first one had already read, and the
+        # round count restarts on a resumed run, so both runs named the file "capture (analysis 1)".
+        self.execute(self.build(), [log_plan(), STOP])
+        plans = iter([log_plan(requested_fact="What follows it"), STOP])
+        second = run_manual_question(WITH_TIME + " (second question)", self.root / "store", llm=llm(),
+                                     log_source=self.build(), resume=True, narrowing=True, case_context=True,
+                                     ask_investigation=lambda prompt: next(plans), progress=lambda e: None)
+        self.assertEqual(len(self.analyses), 1)                     # build() restarted the list: this run's analysis
+        self.assertNotEqual(second["state"]["status"], "BLOCKED")
+        references = [item["source_reference"] for item in second["state"]["evidence_items"]
+                      if item["source_type"] == "LOG_FILE"]
+        self.assertEqual(len(references), 2)
+        self.assertEqual(len(set(references)), 2)
+
     def test_the_analyzer_reads_a_small_filtered_copy_and_its_citation_points_at_the_original_line(self):
         result, events = self.execute(self.build(), [log_plan(), STOP])
         original = Path(self.original).read_text(encoding="utf-8").splitlines()
@@ -135,8 +153,11 @@ class TestTheLogIsNarrowed(NarrowingFlow):
         self.assertEqual(cited["text"], original[number - 1])                       # an ORIGINAL line number
         self.assertGreater(number, 1)
 
-    def test_echos_time_hint_places_the_window_when_it_gives_one(self):
+    def test_the_customers_time_places_the_window_even_when_echo_names_another(self):
+        from services.handsfree.investigation_narrowing import find_trigger_time
         self.execute(self.build(), [log_plan(log_time_hint="11/25/2026-17:05:00.000"), STOP])
+        self.assertEqual(self.aligned[-1], find_trigger_time(WITH_TIME))            # Echo's time was not needed
+        self.assertNotIn("11/25/2026-17:05:00.000", self.aligned)
         self.assertEqual(self.analyses[0]["issue_time"], "11/25/2026-17:05:00")
 
     def test_the_archive_is_chosen_by_evidence_and_audited_as_such(self):

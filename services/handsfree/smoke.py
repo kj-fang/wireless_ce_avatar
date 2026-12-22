@@ -3548,7 +3548,7 @@ def smoke_email_intake(tmp: Path) -> None:
         ctxs: list = []
 
         def _fake_analyze(store_, case_nbr, case_id="", subject="", owner_name="", trial=None,
-                          case_ctx=None, source="ips", trigger_update=""):
+                          case_ctx=None, source="ips", trigger_update="", since=""):
             ran.append(case_nbr)
             ctxs.append((case_nbr, source, case_ctx))
             rec = store_.enqueue(case_nbr=case_nbr, case_id="", subject=subject or "IPS subject " + case_nbr,
@@ -3966,7 +3966,7 @@ def smoke_server_role(tmp: Path) -> None:
         analyzed: list = []
 
         def _fake_analyze(store_, case_nbr, case_id="", subject="", owner_name="", trial=None,
-                          case_ctx=None, source="ips", trigger_update=""):
+                          case_ctx=None, source="ips", trigger_update="", since=""):
             analyzed.append((case_nbr, owner_name))
             return store_.enqueue(case_nbr=case_nbr, case_id=case_id, subject=subject,
                                   draft_plain="x", draft_html="<p>x</p>", confidence=50,
@@ -5715,7 +5715,7 @@ def smoke_review_fixes(tmp: Path) -> None:
     fail_once = {"01040002"}
 
     def _fake_analyze(store_, case_nbr, case_id="", subject="", owner_name="", trial=None,
-                      case_ctx=None, source="ips", trigger_update=""):
+                      case_ctx=None, source="ips", trigger_update="", since=""):
         ran.append(case_nbr)
         if case_nbr in fail_once:
             fail_once.discard(case_nbr)

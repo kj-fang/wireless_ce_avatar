@@ -281,6 +281,16 @@ class TestFlowWithAnotherArchive(SourceCase):
         self.assertFalse(any(event.get("step") == "ARCHIVE_CHOICE" for event in events))
 
 
+class TestParsedLogsAreRanked(unittest.TestCase):
+    def test_a_plain_log_attachment_is_ranked_like_an_archive_and_a_picture_is_not(self):
+        from services.handsfree.investigation_logsource import rank_archives
+        rows = rank_archives([attachment("WiFiLog_miracast.LOG", "2026-12-14 08:57:03"),
+                              attachment("shot.png", "2026-12-14 08:57:04"),
+                              attachment("notes.txt", "2026-12-14 08:57:05"),
+                              attachment("a.zip", "2026-12-14 08:00:00")], "2026-12-14T08:58:00")
+        self.assertEqual([row["name"] for row in rows], ["WiFiLog_miracast.LOG", "a.zip"])
+
+
 class TestRunnerPreparesAnotherArchive(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -293,7 +303,7 @@ class TestRunnerPreparesAnotherArchive(unittest.TestCase):
         self.snapshot = {"attachment_list": CASE_01038996, "case_download_dir": str(self.root), "domain": "wifi",
                          "yb_case": False}
         self.runner._pick_etl = lambda wifi, ddd, issue_time: (self.etl, "newest_wifi", "")
-        self.runner._decode_capture = lambda capture: str(self.folder / "trace.etl.log")
+        self.runner._decode_capture_now = lambda capture: str(self.folder / "trace.etl.log")
         self.runner._decode_etl = lambda path: None
 
     def patches(self, *, downloaded=True, files=None):
@@ -332,10 +342,50 @@ class TestRunnerPreparesAnotherArchive(unittest.TestCase):
         with download, decompose:
             self.assertIn("no trace could be chosen", self.runner.prepare_archive_log(NEW, self.snapshot)["error"])
         self.runner._pick_etl = lambda wifi, ddd, issue_time: (self.etl, "newest_wifi", "")
-        self.runner._decode_capture = lambda capture: ""
+        self.runner._decode_capture_now = lambda capture: ""
         download, decompose = self.patches()
         with download, decompose:
             self.assertIn("could not be decoded", self.runner.prepare_archive_log(NEW, self.snapshot)["error"])
+
+    PARSED = "WiFiLog_miracast.LOG"
+
+    def parsed_snapshot(self, **extra):
+        return {**self.snapshot, "attachment_list": [attachment(self.PARSED, "2026-12-14 08:57:03")], **extra}
+
+    def test_a_parsed_log_attachment_is_downloaded_and_used_as_it_is(self):
+        log = self.root / self.PARSED
+        log.write_text("0000000001\t16:56:04:083\t[MINIPORT     ][10] [B] x\n", encoding="utf-8")
+        with patch("utils.attachment_download.run_dload_threads",
+                   return_value=[[str(log), self.PARSED, False]]) as download, \
+                patch("utils.attachment_decompose.process_single_zip") as decompose:
+            result = self.runner.prepare_archive_log(self.PARSED, self.parsed_snapshot())
+        decompose.assert_not_called()                              # nothing to extract or decode
+        self.assertEqual(download.call_args.args[0][0][0], self.PARSED)
+        self.assertEqual((result["log_path"], result["domain"]), (str(log), "wifi"))
+        self.assertEqual([row["folder"] for row in result["captures"]], ["WiFiLog_miracast"])
+        self.assertEqual(result["captures"][0]["etl_path"], str(log))
+
+    def test_a_parsed_log_that_is_already_on_disk_is_not_downloaded_again(self):
+        log = self.root / "from_mail.LOG"
+        log.write_text("x\n", encoding="utf-8")
+        snapshot = self.parsed_snapshot(local_paths={self.PARSED: str(log)})
+        with patch("utils.attachment_download.run_dload_threads") as download:
+            result = self.runner.prepare_archive_log(self.PARSED, snapshot)
+        download.assert_not_called()
+        self.assertEqual(result["log_path"], str(log))
+
+    def test_a_parsed_log_is_bluetooth_when_its_name_says_so_and_failures_are_texts(self):
+        log = self.root / "BT_hci.log"
+        log.write_text("x\n", encoding="utf-8")
+        shot = {**self.snapshot, "attachment_list": [attachment("BT_hci.log", "2026-12-14 08:57:03")]}
+        with patch("utils.attachment_download.run_dload_threads", return_value=[[str(log), "BT_hci.log", False]]):
+            self.assertEqual(self.runner.prepare_archive_log("BT_hci.log", shot)["domain"], "bt")
+        with patch("utils.attachment_download.run_dload_threads", return_value=[]):
+            self.assertIn("could not be downloaded", self.runner.prepare_archive_log("BT_hci.log", shot)["error"])
+        empty = self.root / "empty.log"
+        empty.write_text("", encoding="utf-8")
+        with patch("utils.attachment_download.run_dload_threads", return_value=[[str(empty), "BT_hci.log", False]]):
+            self.assertIn("empty", self.runner.prepare_archive_log("BT_hci.log", shot)["error"])
 
     def test_a_yellow_bang_case_uses_the_same_earliest_error_capture_rule(self):
         download, decompose = self.patches()
@@ -361,6 +411,58 @@ class TestRunnerPreparesAnotherArchive(unittest.TestCase):
         snapshot = self.runner._investigation_snapshot(analysis, case_ctx)
         self.assertEqual((snapshot["formal_archive"], snapshot["yb_case"], snapshot["case_download_dir"]),
                          (OLD, True, str(self.root)))
+        self.assertEqual(snapshot["local_paths"], {})
+        case_ctx.local_paths = {OLD: str(self.root / OLD)}                      # a mail-sourced case
+        self.assertEqual(self.runner._investigation_snapshot(analysis, case_ctx)["local_paths"],
+                         {OLD: str(self.root / OLD)})
+
+    def test_the_download_and_the_decode_run_under_handsfrees_run_lock_and_release_it(self):
+        from services.handsfree import orchestrator
+        held = []
+        self.runner._decode_capture_now = lambda capture: (
+            held.append(("decode", orchestrator._run_lock.locked())) or str(self.folder / "trace.etl.log"))
+        files = ([self.etl], [], [], [], [])
+        with patch("utils.attachment_download.run_dload_threads", side_effect=lambda *a, **k: (
+                held.append(("download", orchestrator._run_lock.locked())) or [[str(self.root / NEW), NEW, False]])), \
+                patch("utils.attachment_decompose.process_single_zip", return_value=files):
+            result = self.runner.prepare_archive_log(NEW, self.snapshot)
+        self.assertEqual(held, [("download", True), ("decode", True)])
+        self.assertFalse(orchestrator._run_lock.locked())
+        self.assertIn("log_path", result)
+
+    def test_when_another_run_keeps_the_downloader_busy_nothing_is_downloaded_or_decoded(self):
+        from services.handsfree import orchestrator
+        from services.handsfree.runner import RunBusy
+        capture = LogCapture("CAP_X", self.etl)
+        orchestrator._run_lock.acquire()
+        try:
+            with patch("services.handsfree.runner.INVESTIGATION_LOCK_WAIT_S", 0.05), \
+                    patch("utils.attachment_download.run_dload_threads") as download:
+                result = self.runner.prepare_archive_log(NEW, self.snapshot)
+                self.assertIn("kept the downloader busy", result["error"])
+                download.assert_not_called()
+                with self.assertRaises(RunBusy):
+                    self.runner._decode_capture(capture)
+        finally:
+            orchestrator._run_lock.release()
+        self.assertFalse(orchestrator._run_lock.locked())
+
+    def test_an_archive_that_is_already_on_disk_is_used_without_downloading(self):
+        on_disk = self.root / "from_mail.zip"
+        on_disk.write_bytes(b"zip")
+        snapshot = {**self.snapshot, "local_paths": {NEW: str(on_disk)}}
+        files = ([self.etl], [], [], [], [])
+        with patch("utils.attachment_download.run_dload_threads") as download, \
+                patch("utils.attachment_decompose.process_single_zip", return_value=files) as decompose:
+            result = self.runner.prepare_archive_log(NEW, snapshot)
+        download.assert_not_called()
+        self.assertEqual(decompose.call_args.args, (str(on_disk), str(self.root), True))
+        self.assertIn("log_path", result)
+        gone = {**self.snapshot, "local_paths": {NEW: str(self.root / "deleted.zip")}}      # a stale entry falls back
+        download, decompose = self.patches()
+        with download as fetch, decompose:
+            self.runner.prepare_archive_log(NEW, gone)
+        self.assertEqual(fetch.call_count, 1)
 
 
 class TestParallelPassesTheTriggerAndTheLoader(TempFiles):

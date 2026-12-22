@@ -89,7 +89,9 @@ class TestEchoPrompt(unittest.TestCase):
         self.assertIn("small excerpt", prompt)
         self.assertIn("failure-only terms", prompt)
         self.assertIn("not from the previous excerpt", prompt)
-        self.assertIn("MUST put that time", prompt)
+        self.assertIn("always placed on the time the customer gave", prompt)
+        self.assertIn("log_time_hint is only a fallback", prompt)
+        self.assertNotIn("MUST put that time", prompt)
         self.assertIn("log_time_hint", prompt)
 
 

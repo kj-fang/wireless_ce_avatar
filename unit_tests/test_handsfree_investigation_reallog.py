@@ -3,12 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
 from services.handsfree.investigation_contracts import EvidenceRequest
 from services.handsfree.investigation_controller import (
-    _fingerprint, apply_retrieval, begin_log_analysis, log_analysis_handoff, request_evidence, route_case,
+    _fingerprint, apply_retrieval, log_analysis_handoff, request_evidence, route_case,
 )
 from services.handsfree.investigation_demo import run_manual_question
 from services.handsfree.investigation_echo import plan_next_step
@@ -313,6 +314,20 @@ class TestFormalAgentAnalysis(TempFiles):
         output, usage = analyze_with_formal_agent(source, source.capture("CAP_A"), handoff, state,
                                                   self.llm([]), request=running)
         self.assertEqual((output.status, usage), ("ERROR", []))
+
+    def test_the_error_says_what_kind_of_failure_it_was_without_quoting_it(self):
+        # Case 01038996: "failed or returned an unsupported result" gave nothing to go on.
+        source = self.make_source(analyze=lambda **kw: (_ for _ in ()).throw(
+            RuntimeError("401 for https://gateway.invalid token sk-secret-123")))
+        state, running, handoff = self.analyzing(source)
+        with patch("traceback.print_exc") as printed:
+            output, _ = analyze_with_formal_agent(source, source.capture("CAP_A"), handoff, state, self.llm([]),
+                                                  request=running)
+        self.assertIn("RuntimeError", output.reason)
+        self.assertNotIn("sk-secret-123", output.reason)
+        printed.assert_called()                                   # the full cause stays in the server log
+        output, _, _, _ = self.run_analysis(None)
+        self.assertIn("returned an unsupported result", output.reason)
 
     def test_a_log_that_changed_since_it_was_attached_is_refused(self):
         source = self.make_source()

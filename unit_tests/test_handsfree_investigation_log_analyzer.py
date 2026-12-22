@@ -5,11 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from services.handsfree.investigation_contracts import LogAnalyzerInput
-from services.handsfree.investigation_controller import begin_log_analysis
 from services.handsfree.investigation_log_analyzer import (
-    analyze_wifi_log_text, analyze_with_beacon_agent, build_scoped_wifi_agent, load_beacon_skills,
+    analyze_with_beacon_agent, build_scoped_wifi_agent, load_beacon_skills,
 )
-from unit_tests.test_handsfree_investigation_store import make_state
+from unit_tests.test_handsfree_investigation_store import begin_log_analysis, make_state
 
 
 def make_handoff():
@@ -191,31 +190,6 @@ class TestInvestigationLogAnalyzer(unittest.TestCase):
         self.assertIn("not available", agent._invoke_tool("lookup_assert_code", {}))
         self.assertIn("not available", agent._invoke_tool("softAP_supported_channel", {}))
         self.assertFalse(agent.capabilities.ace_playbooks)
-
-    def test_detects_disconnect_with_source_line_without_promoting_parser_reason(self):
-        log_text = "12:00:00.000 [WDI] [INFO] [1] [func] (42): WDI_TASK_DISCONNECT got task\n"
-        result = analyze_wifi_log_text(log_text, make_handoff())
-
-        self.assertEqual(result.status, "COMPLETE")
-        self.assertEqual(result.finding.event_names, ["DISCONNECT"])
-        self.assertEqual(result.finding.evidence_id, "LOG-EVIDENCE-1")
-        self.assertEqual(result.finding.source_locations[0].line_start, 1)
-        self.assertIn("12:00:00.000", result.finding.observations[0].text)
-        self.assertNotIn("Windows WDI framework sent", result.model_dump_json())
-        self.assertTrue(any("does not determine root cause" in item for item in result.finding.unknowns))
-
-    def test_no_matching_events_is_complete_but_not_proof_of_absence(self):
-        result = analyze_wifi_log_text(
-            "12:00:00.000 [WDI] [INFO] [1] [func] (42): unrelated status\n", make_handoff())
-
-        self.assertEqual(result.status, "COMPLETE")
-        self.assertEqual(result.finding.event_names, [])
-        self.assertTrue(any("does not prove no issue occurred" in item for item in result.finding.unknowns))
-
-    def test_rejects_empty_or_oversized_excerpt(self):
-        for value in ("", " " * 100_001):
-            with self.subTest(length=len(value)), self.assertRaises(ValueError):
-                analyze_wifi_log_text(value, make_handoff())
 
 
 if __name__ == "__main__":

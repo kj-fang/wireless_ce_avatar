@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from services.chatbot.engine.system import AgentCapabilityPolicy
 from services.handsfree import investigation_parallel
@@ -140,6 +140,32 @@ class TestSnapshotAndStart(unittest.TestCase):
         self.assertIsInstance(kwargs["log_runner"], HandsfreeRunner)
         self.assertIsNot(kwargs["log_runner"], self.runner)                       # never shares the run's own state
 
+    def start_with(self, only):
+        ctx = SimpleNamespace(comments=[["2026-12-01 08:00", "Customer", "Wi-Fi drops"]], attachment_list=[])
+        self.runner._inv = {"case_ctx": ctx, "trigger_update": "", "captures": {"wifi": [], "ddd": [], "bt": []}}
+        env = {investigation_parallel.PARALLEL_ENV: "1"}
+        if only:
+            env[investigation_parallel.ONLY_ENV] = "1"
+        with patch.dict(os.environ, env), patch.object(investigation_parallel, "start_parallel") as start:
+            os.environ.pop(investigation_parallel.ONLY_ENV, None) if not only else None
+            self.runner._start_investigation_parallel(self.analysis(case_id="500ABC"))
+        return start.call_args.kwargs.get("prepare_comments")
+
+    def test_screenshots_are_read_by_the_investigation_only_when_handsfrees_own_analysis_was_skipped(self):
+        self.assertIsNone(self.start_with(only=False))                         # Handsfree already described them
+        prepare = self.start_with(only=True)
+        rows = [["2026-12-01 08:00", "Customer", "Wi-Fi drops"]]
+        added = rows + [["2026-12-01 08:00", "Customer", "[Images embedded in the comment of 2026-12-01 08:00 by "
+                                                          "Customer] 1) a screenshot"]]
+        with patch("services.handsfree.comment_images.annotate_case_comments",
+                   return_value=(added, [{"descriptions": ["a screenshot"]}])) as annotate, \
+                patch("services.handsfree.ips_client.IpsClient"):
+            self.assertEqual(prepare(rows), added)
+        self.assertEqual(annotate.call_args.args[2], "500ABC")                 # the Salesforce case id
+        with patch("services.handsfree.comment_images.annotate_case_comments", side_effect=RuntimeError("down")), \
+                patch("services.handsfree.ips_client.IpsClient"):
+            self.assertEqual(prepare(rows), rows)                              # a failure leaves the comments as they were
+
     def test_it_never_raises_and_does_nothing_without_a_fetched_case(self):
         with patch.dict(os.environ, {investigation_parallel.PARALLEL_ENV: "1"}), \
                 patch.object(investigation_parallel, "start_parallel", side_effect=RuntimeError("boom")) as start:
@@ -171,6 +197,38 @@ class TestSnapshotAndStart(unittest.TestCase):
 
 
 class TestRunnerKeepsItsOwnBehavior(unittest.TestCase):
+    def test_analyze_case_keeps_image_setting_and_investigation_since(self):
+        runner = HandsfreeRunner()
+        analysis = CaseAnalysis(case_nbr="01090001")
+        with patch.object(runner, "_analyze_case", return_value=analysis) as analyze, \
+                patch.object(runner, "_join_echo_advice"), patch.object(runner, "_snap_analysis"), \
+                patch.object(runner, "_start_investigation_parallel") as start:
+            result = runner.analyze_case("01090001", trigger_update="2026-12-14T09:00:00",
+                                         since="2026-12-01T00:00:00", reader_sees_images=True)
+
+        self.assertIs(result, analysis)
+        self.assertTrue(analyze.call_args.kwargs["reader_sees_images"])
+        self.assertEqual(runner._inv["since"], "2026-12-01T00:00:00")
+        start.assert_called_once_with(analysis)
+
+    def test_orchestrator_passes_image_setting_and_since_together(self):
+        from services.handsfree import orchestrator
+        store = MagicMock()
+        store.load_config.return_value = {"reader_sees_images": True}
+        analysis = CaseAnalysis(case_nbr="01090001", mode="unsupported")
+        runner = MagicMock()
+        runner.analyze_case.return_value = analysis
+        with patch.object(orchestrator, "HandsfreeRunner", return_value=runner), \
+                patch.object(orchestrator, "_update_case_details"), patch.object(orchestrator, "_log_event"), \
+                patch.object(orchestrator, "_track_processed"):
+            orchestrator._analyze_and_enqueue(store, "01090001", owner_name="test",
+                                               trigger_update="2026-12-14T09:00:00",
+                                               since="2026-12-01T00:00:00")
+
+        self.assertEqual(runner.analyze_case.call_args.kwargs["since"], "2026-12-01T00:00:00")
+        self.assertTrue(runner.analyze_case.call_args.kwargs["reader_sees_images"])
+        self.assertEqual(runner.analyze_case.call_args.kwargs["trigger_update"], "2026-12-14T09:00:00")
+
     def test_analyze_case_starts_the_investigation_only_after_the_analysis_and_resets_per_run(self):
         runner = HandsfreeRunner()
         order = []

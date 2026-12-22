@@ -2243,6 +2243,15 @@ def os_activity_html(advice: dict) -> str:
                       f'<p><b>Note:</b> {esc(advice["note"])}</p>', "</div>"])
 
 
+def os_activity_md(advice: dict) -> str:
+    """os_activity_html() as plain Markdown, for report.md."""
+    command = "start /wait rundll32.exe advapi32.dll,ProcessIdleTasks"
+    actions = [a.replace(command, f"`{command}`").replace(
+        "one-step script", f"one-step script ({advice['reference']})") for a in advice["actions"]]
+    return "\n".join(["**Suggested next steps**", "", advice["summary"], ""]
+                     + [f"{i}. {a}" for i, a in enumerate(actions, 1)] + ["", f"**Note:** {advice['note']}"])
+
+
 def session_utc_offset(raw: Optional[dict], report_offset=None) -> Optional[int]:
     """
     A session's local time minus UTC, in minutes. The report stamps every
@@ -3095,8 +3104,9 @@ def run_pipeline(
         yield {"type": "error", "content": f"{type(exc).__name__}: {exc}"}
 
 
-def render_point_markdown(p: dict) -> str:
-    """One time point: its window, outcome, Sleep Study evidence and analysis."""
+def render_point_markdown(p: dict, plain: bool = False) -> str:
+    """One time point: its window, outcome, Sleep Study evidence and analysis.
+    `plain`: no HTML (report.md, for viewers without the page's CSS)."""
     out = [f"## #{p['index']} Session {p['session_id']} — {p['device_label']}",
            f"_Issue time {', '.join(p.get('issue_times') or []) or p['issue_time']} · "
            f"window {p['window_start']} → {p['window_end']} · **{p['status']}**_"]
@@ -3110,19 +3120,20 @@ def render_point_markdown(p: dict) -> str:
     if p["message"]:
         out.append(f"\n> {p['message']}")
     if p.get("standby_context"):
-        out += ["", sleepstudy_context.context_html(p["standby_context"])]
-    out += ["", "<details><summary>Sleep Study evidence</summary>", "",
-            "```", p["sleep_summary"], "```", "</details>"]
+        out += ["", (sleepstudy_context.context_md if plain else sleepstudy_context.context_html)(p["standby_context"])]
+    fold = ((lambda title: ["", f"**{title}**", ""], [])
+            if plain else (lambda title: ["", f"<details><summary>{title}</summary>", ""], ["</details>"]))
+    out += fold[0]("Sleep Study evidence") + ["```", p["sleep_summary"], "```"] + fold[1]
     if p.get("log_stats"):
         from services import driver_log_stats
-        out += ["", "<details><summary>Driver log counts (whole excerpt)</summary>", "",
-                "```", driver_log_stats.to_text(p["log_stats"]), "```", "</details>"]
+        out += fold[0]("Driver log counts (whole excerpt)") + [
+            "```", driver_log_stats.to_text(p["log_stats"]), "```"] + fold[1]
     if p["agent_report"]:
         out += ["", "### Driver log analysis", "", p["agent_report"]]
     return "\n".join(out)
 
 
-def render_markdown(result: dict) -> str:
+def render_markdown(result: dict, plain: bool = False) -> str:
     c = result["criteria"]
     out = [
         "# Sleep Study × Driver Log Analysis",
@@ -3155,7 +3166,7 @@ def render_markdown(result: dict) -> str:
             f"{p['device_label']}: {top} | {lines} | {p['status']} |")
 
     for p in result["points"]:
-        out += ["", "---", "", render_point_markdown(p)]
+        out += ["", "---", "", render_point_markdown(p, plain)]
     return "\n".join(out)
 
 
@@ -3338,7 +3349,7 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                   llm_call: Optional[Callable[[str, str], str]] = None,
                   system_prompt: Optional[str] = None,
                   sessions: Optional[dict] = None,
-                  reports: Optional[dict] = None) -> str:
+                  reports: Optional[dict] = None, fmt: str = "html"):
     """
     The run's report: what the driver logs found across sessions, not a
     second copy of the session cards above it.
@@ -3355,6 +3366,9 @@ def summarize_run(source: str, points: list[dict], findings: dict,
     maps the index of each checked one to its agent's root-cause summary,
     `reports` (optional) to its full driver analysis, and `sessions` is
     system_sessions().
+    `fmt`: "html" (the page's styled fragment, the default), "md" (plain
+    Markdown with the same content, for report.md and viewers without the
+    page's CSS) or "both" -> (html, md), from one LLM call.
     """
     from services.chatbot.engine.speclet_defaults import default_speclet
 
@@ -3559,6 +3573,14 @@ def summarize_run(source: str, points: list[dict], findings: dict,
                     + (f" · {unflagged} caller-selected session{'s' if unflagged != 1 else ''}"
                        if unflagged else "")
                     + f" · {sessions['system']} system")
+    markdown = _summary_markdown(
+        subtitle=subtitle, stats=stats, conclusion=conclusion, checked=checked, points=points,
+        n_checked=n_checked, factor_rank=factor_rank, ranked=ranked, ident=ident, evidence=evidence,
+        hypotheses=hypotheses, findings=findings, fact_hits=fact_hits, agree_of=agree_of,
+        factors_of=factors_of, cause_of=cause_of, actions=actions, logs_ranked=logs_ranked,
+        recs_by=recs_by, sessions=sessions, ids_of=ids_of)
+    if fmt == "md":
+        return markdown
     out = ['<section class="ss-report">',
            '  <header class="ss-report-hero">',
            f'    <div class="ss-report-kicker">{kicker}</div>',
@@ -3740,4 +3762,122 @@ def summarize_run(source: str, points: list[dict], findings: dict,
             out.append(os_activity_html(advice))
         out.append('  </section>')
     out.append('</section>')
+    return ("\n".join(out), markdown) if fmt == "both" else "\n".join(out)
+
+
+def _md_cell(value) -> str:
+    return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ")
+
+
+def _summary_markdown(*, subtitle, stats, conclusion, checked, points, n_checked, factor_rank, ranked,
+                      ident, evidence, hypotheses, findings, fact_hits, agree_of, factors_of, cause_of,
+                      actions, logs_ranked, recs_by, sessions, ids_of) -> str:
+    """summarize_run()'s report as plain Markdown, from the same numbers the
+    HTML is built from: headline, the stats as a table, the overall finding,
+    root causes ranked by session, Sleep Study vs driver log, actions merged
+    across sessions, one row per session, and the system blockers."""
+    c = _md_cell
+    out = ["### Sleep Study report", "", f"_{subtitle}_", ""] + [f"- **{v}** · {label}" for v, label in stats]
+    if conclusion:
+        out += ["", f"**Overall finding:** {conclusion}"]
+
+    if factor_rank:
+        out += ["", f"#### Root causes, ranked ({n_checked} session(s) checked)", "",
+                "| Root cause | Share | " + " | ".join(c(p["session_id"]) for p in checked) + " |",
+                "|---|---|" + "---|" * len(checked)]
+        for name, ps in factor_rank:
+            label = c(name) + (f" ({c(ident[name])})" if ident[name] else "")
+            out.append(f"| {label} | {len(ps)}/{n_checked} | "
+                       + " | ".join("●" if p in ps else "" for p in checked) + " |")
+        ev = [(name, [(p, evidence[name][p["index"]]) for p in ps if evidence[name][p["index"]]])
+              for name, ps in factor_rank]
+        if any(items for _, items in ev):
+            out += ["", "**Evidence by root cause**"]
+            for name, items in ev:
+                if items:
+                    out += ["", f"*{name}*", ""] + [f"- **{p['session_id']}** · {text}" for p, text in items]
+    elif ranked:
+        out += ["", f"#### Root causes, ranked ({n_checked} session(s) checked)", "",
+                "| Cause | Share | Sessions |", "|---|---|---|"]
+        out += [f"| {c(name)} | {100 * len(ps) / n_checked:.0f}% · {len(ps)}/{n_checked} | {c(ids_of(ps))} |"
+                for name, ps in ranked]
+
+    if points:
+        out += ["", "#### Sleep Study vs driver log"]
+        for hyp, ps in sorted(hypotheses.items(), key=lambda kv: -len(kv[1])):
+            saw = ([f"**Did not flag** {len(ps)}/{len(points)} session(s): the caller asked for them, so there "
+                    "is no Sleep Study cause to check"] if hyp == NOT_FLAGGED else
+                   [f"Suspected **{hyp or 'no clear cause'}** in {len(ps)}/{len(points)} session(s)"])
+            shares = [m for m in (re.search(r"(\d+)% of ([a-z ]+)\)", str(p.get("html_verdict") or "")) for p in ps) if m]
+            app = re.search(r"\(([^)]+)\)", hyp or "")
+            if shares and app:
+                lo, hi = min(int(m.group(1)) for m in shares), max(int(m.group(1)) for m in shares)
+                saw.append(f"{app.group(1)}: {lo}%" + (f"–{hi}%" if hi != lo else "") + f" of {shares[0].group(2)}")
+            jobs = {}
+            for p in ps:
+                for k, v in os_jobs(p.get("wake_evidence") or {}).items():
+                    jobs[k] = jobs.get(k, 0) + v
+            if jobs:
+                saw.append("OS jobs in its wakes: " + ", ".join(
+                    f"{k} ×{v}" for k, v in sorted(jobs.items(), key=lambda kv: -kv[1])[:4]))
+            saw.append(f"Short device wakes: {sum(short_device_wakes(p.get('wake_evidence') or {}) for p in ps)}")
+            out += ["", "**Sleep Study saw**", ""] + [f"- {s}" for s in saw]
+            judged = [p for p in ps if p["index"] in findings]
+            if judged:
+                adds = []
+                for name, hits in factor_rank:
+                    here = [p for p in hits if p in judged]
+                    if here:
+                        adds.append(f"**{name}**" + (f" ({ident[name]})" if ident[name] else "")
+                                    + f" · {len(here)}/{len(judged)}")
+                for label, hits in fact_hits:
+                    here = [p for p in hits if p in judged]
+                    if here:
+                        adds.append(f"{label} · {len(here)}/{len(judged)}")
+                counts = [(lab, sum(1 for p in judged if agree_of[p["index"]] == key))
+                          for lab, key in (("Confirmed", "confirmed"), ("Partly", "partly"), ("Refuted", "refuted"),
+                                           ("Unclear", "unclear"), ("Not flagged", NOT_FLAGGED))]
+                out += ["", "**Driver log adds**", ""] + ([f"- {a}" for a in adds] or ["- No driver-level cause isolated."])
+                verdict = " · ".join(f"{lab} {n}" for lab, n in counts if n)
+                if verdict:
+                    out += ["", f"Sleep Study verdict: {verdict}"]
+            else:
+                out += ["", "**Driver log adds**", "", "- Not checked against a driver log."]
+
+    if actions or logs_ranked:
+        out += ["", "#### Actions (merged across sessions)", "", "| Priority | Action | Sessions |", "|---|---|---|"]
+        out += [f"| {prio} | {c(text)} | {len(ps)}/{n_checked} · {c(ids_of(ps))} |" for prio, text, name, ps in actions]
+        if logs_ranked:
+            line, ps = logs_ranked[0]
+            out.append(f"| LOGS | {c(line)} | {len(ps)}/{n_checked} · {c(ids_of(ps))} |")
+        recs = [(name, recs_by[name]) for name in ([n for n, _ in factor_rank] + [t[0] for t in FOLLOW_UP_TOPICS]
+                                                   + ["Other"]) if recs_by.get(name)]
+        if recs or logs_ranked:
+            out += ["", "**Each session's recommendations and logs needed**"]
+            for name, items in recs:
+                out += ["", f"*{name}*", ""] + [f"- **{p['session_id']}** · {prio} · {text}" for p, prio, text in items]
+            if logs_ranked:
+                out += ["", "*Logs needed*", ""] + [f"- {line} ({ids_of(ps)})" for line, ps in logs_ranked[:6]]
+
+    if points:
+        out += ["", "#### Per session", "", "| Session | SW DRIPS | Driver log root cause | vs Sleep Study |",
+                "|---|---|---|---|"]
+        for p in points:
+            if p["index"] in findings:
+                agree = agree_of[p["index"]]
+                agree = "not flagged (asked for)" if agree == NOT_FLAGGED else agree
+                named = factors_of[p["index"]] or [cause_of[p["index"]]]
+                cause = ", ".join(named[:3])
+            else:
+                cause, agree = "not checked", ""
+            out.append(f"| {c(p['session_id'])} {c(p.get('device_label') or '')} | "
+                       f"{c(_pct(p.get('sw_drip_pct')))}{_on_ac_tag(p)} | {c(cause)} | {c(agree)} |")
+
+    if sessions["groups"]:
+        out += ["", f"#### System blockers ({sessions['system']}): not a wireless driver issue", ""]
+        out += [f"- **{g['blocker']}** · {len(g['sessions'])} session(s) · lowest SW DRIPS {_pct(g['worst_sw'])}"
+                for g in sessions["groups"]]
+        advice = os_activity_advice(sessions)
+        if advice:
+            out += ["", os_activity_md(advice)]
     return "\n".join(out)

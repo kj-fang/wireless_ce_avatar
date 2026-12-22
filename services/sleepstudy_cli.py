@@ -743,14 +743,20 @@ def _summary_css() -> str:
                    if ".ss-" in sel)
 
 
-def write_outputs(out_dir: str, result: dict, markdown: str) -> None:
+def write_outputs(out_dir: str, result: dict, markdown: str, plain: Optional[str] = None) -> None:
+    """result.json; report.html from `markdown` (styled); report.md from
+    `plain` (no HTML), or from `markdown` with its HTML converted."""
     os.makedirs(out_dir, exist_ok=True)
     tmp = os.path.join(out_dir, "result.json.partial")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(result, fh, ensure_ascii=False, indent=2, default=str)
     os.replace(tmp, os.path.join(out_dir, "result.json"))
+    # report.md reads in any Markdown viewer (an MCP front end, a chat window).
+    # Its blocks are written as Markdown from their data; plain_markdown()
+    # only converts HTML that is still left (e.g. inside an agent's report).
+    from services.report_markdown import plain_markdown
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fh:
-        fh.write(markdown)
+        fh.write(plain_markdown(plain if plain is not None else markdown))
     with open(os.path.join(out_dir, "report.html"), "w", encoding="utf-8") as fh:
         fh.write(_report_html(markdown))
     _save_noise(out_dir)
@@ -834,10 +840,11 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                              else "not_found", "code": code, "message": reason, "finding": None})
     system = (sp.system_sessions(job["report"], include_ac=include_ac) if job["report"] else
               {"bad_total": 0, "wireless": 0, "system": 0, "groups": []})
-    overall = overall_summary(job, points, system, summary_llm, log) if summary_llm is not None else ""
+    overall, overall_md = (overall_summary(job, points, system, summary_llm, log)
+                           if summary_llm is not None else ("", ""))
     # The machine the report describes, and whether the driver log is from it.
     from services import sleepstudy_context as sc
-    machine, system_card, machine_warnings = None, "", []
+    machine, system_card, system_card_md, machine_warnings = None, "", "", []
     if payload:
         identity = sc.system_identity(payload)
         # The captures the excerpts were cut from say which computers the
@@ -856,6 +863,7 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         fmt = str((payload.get("ReportInformation") or {}).get("SourceFormat") or "html")
         machine = {**identity, "report_format": fmt, "machine_check": check}
         system_card = sc.system_card_html(identity, check, fmt)
+        system_card_md = sc.system_card_md(identity, check, fmt)
         if check["status"] == "mismatch":
             # In result.json's warnings; report.html shows it on the System card.
             machine_warnings = [check["message"]]
@@ -905,6 +913,8 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         # closing report). "" for a dry run or when nothing was analysed.
         "overall_summary": overall,
         "overall_conclusion": overall_conclusion(overall),
+        # The same summary as plain Markdown, for viewers without the page's CSS.
+        "overall_summary_md": overall_md,
         "_markdown": ((f"{system_card}\n\n" if system_card else "")
                       + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
                       + (f"## Overall summary (all sessions)\n\n{overall}\n\n---\n\n" if overall else "")
@@ -912,6 +922,14 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                       + (f"## Platform (system) sessions\n\n{sp.os_activity_html(advice)}\n\n"
                          if advice and not overall else "")
                       + reach_md + (final or {}).get("markdown", "")),
+        # report.md: the same report with no HTML, each block written as plain
+        # Markdown from its data (viewers without the page's CSS: MCP, chat).
+        "_markdown_plain": ((f"{system_card_md}\n\n" if system_card_md else "")
+                            + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
+                            + (f"## Overall summary (all sessions)\n\n{overall_md}\n\n---\n\n" if overall_md else "")
+                            + (f"## Platform (system) sessions\n\n{sp.os_activity_md(advice)}\n\n"
+                               if advice and not overall_md else "")
+                            + reach_md + (sp.render_markdown(final, plain=True) if final else "")),
     }
     result["highlights"], result["key_facts"] = brief(result)
     return result
@@ -1066,11 +1084,13 @@ def load_summary_llm(max_tokens: int = 2500):
     return llm_call, (conversation_speclet(agent, "sleepstudy_summary") if agent is not None else None)
 
 
-def overall_summary(job: dict, points: list, system: dict, summary_llm, log=print) -> str:
+def overall_summary(job: dict, points: list, system: dict, summary_llm, log=print) -> tuple[str, str]:
     """The NW page's closing report (sleepstudy_pipeline.summarize_run) over
-    this run's sessions: one LLM call for the conclusion when a session was
-    analysed. "" when no session was analysed and no system session needs
-    reporting, or when it fails (a warning is logged; the run still succeeds)."""
+    this run's sessions, as (HTML for report.html, plain Markdown for
+    report.md) from one LLM call for the conclusion when a session was
+    analysed. ("", "") when no session was analysed and no system session
+    needs reporting, or when it fails (a warning is logged; the run still
+    succeeds)."""
     from services import sleepstudy_pipeline as sp
 
     findings, reports = {}, {}
@@ -1082,15 +1102,16 @@ def overall_summary(job: dict, points: list, system: dict, summary_llm, log=prin
         findings[int(p["index"])] = summary or str(p.get("agent_report") or "")[:3000]
         reports[int(p["index"])] = str(p.get("agent_report") or "")
     if not findings and not system.get("system"):
-        return ""
+        return "", ""
     llm_call, prompt = summary_llm
     log(f"Writing the overall summary across {len(findings)} analysed session(s)…")
     try:
-        return sp.summarize_run(job["report"], points, findings, llm_call if findings else None,
-                                system_prompt=prompt, sessions=system, reports=reports).strip()
+        html, md = sp.summarize_run(job["report"], points, findings, llm_call if findings else None,
+                                    system_prompt=prompt, sessions=system, reports=reports, fmt="both")
+        return html.strip(), md.strip()
     except Exception as exc:          # noqa: BLE001 -- the sessions' results still stand
         log(f"⚠ The overall summary could not be written: {type(exc).__name__}: {exc}")
-        return ""
+        return "", ""
 
 
 MAX_LISTED_IDS = 12
@@ -1448,11 +1469,12 @@ def _main(argv, out) -> int:
             summary_llm = load_summary_llm()
         result = run(job, out_dir, agent_factory=factory, point_template=template, log=_progress,
                      summary_llm=summary_llm)
-        markdown = (f"# Sleep Study driver analysis\n\n"
-                    f"_sleepstudy-analyze {TOOL_VERSION} · schema {SCHEMA_VERSION}"
-                    + (f" · case {case_id}" if case_id else "") + "_\n\n"
-                    + result.pop("_markdown", ""))
-        write_outputs(out_dir, result, markdown)
+        header = (f"# Sleep Study driver analysis\n\n"
+                  f"_sleepstudy-analyze {TOOL_VERSION} · schema {SCHEMA_VERSION}"
+                  + (f" · case {case_id}" if case_id else "") + "_\n\n")
+        markdown = header + result.pop("_markdown", "")
+        plain = header + result.pop("_markdown_plain", "")
+        write_outputs(out_dir, result, markdown, plain)
         _print_summary(result, out_dir)
         counts = {}
         for s in result["sessions"]:

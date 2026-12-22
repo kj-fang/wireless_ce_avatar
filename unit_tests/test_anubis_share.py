@@ -51,6 +51,13 @@ class AnubisShareTests(unittest.TestCase):
         self.set_key(mock.MagicMock())
         assert anubis_share.connect() is False and self.calls == []
 
+    def test_a_missing_password_is_ignored_but_an_empty_one_is_used(self):
+        self.set_key(SimpleNamespace(anubis_share_user="svc"))
+        assert anubis_share.connect() is False and self.calls == []
+        self.set_key(SimpleNamespace(anubis_share_user="svc", anubis_share_passwd=""))
+        assert anubis_share.connect() is True
+        assert self.calls == [(anubis_share.ANUBIS_SHARE, "", "svc", 0)]
+
     def test_signs_in_for_this_session_only_and_remembers_it(self):
         assert anubis_share.connect() is True
         assert anubis_share.connect() is True

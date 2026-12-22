@@ -14,7 +14,7 @@ ANUBIS_SHARE = r"\\DESKTOP-SRO0TH3.itwn.intel.com\Shares"
 
 _SESSION_CONFLICT = 1219  # already signed in to this host as someone else: keep that session
 # Retrying a wrong password can lock the service account for everyone, so these are tried once per process.
-_AUTH_REFUSED = {5, 86, 1326, 1331, 1909, 1330}
+_AUTH_REFUSED = {5, 86, 1326, 1327, 1331, 1909, 1330}
 
 _lock = threading.Lock()
 _connected = False
@@ -25,7 +25,7 @@ def _credentials():
     key = getattr(app_config, "key", None)
     user = getattr(key, "anubis_share_user", None)
     password = getattr(key, "anubis_share_passwd", None)
-    return (user, password) if isinstance(user, str) and isinstance(password, str) and user and password else None
+    return (user, password) if isinstance(user, str) and user and isinstance(password, str) else None
 
 
 def connect():

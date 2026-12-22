@@ -105,7 +105,8 @@ ANUBIS_SYMBOL_STORE = os.environ.get("ANUBIS_SYMBOL_STORE") or os.path.join(ANUB
 ANUBIS_ONLY = os.environ.get("ANUBIS_ONLY", "").lower() in ("1", "true", "yes")
 # comp_type (PF Driver/<comp_type>/... folder) -> (Anubis product, build-id match mode).
 # "contains": Anubis build version is the whole ZIP name, which embeds the Jenkins build ID.
-# "exact":    Anubis build version is the bare Jenkins build ID.
+# "exact":    Anubis build version is "<Jenkins build ID>_<WinA|WinT|...>"; WinA and WinT players share a file name, so the variant must match.
+# Registrations made before the variant was recorded (bare build ID) are never used.
 ANUBIS_PRODUCT_BY_COMP_TYPE = {
     "fre": ("WiFiDriver", "contains"),
     "ddd_free_logs": ("DDDPlayer", "exact"),
@@ -133,7 +134,7 @@ def _ensure_tool(name: str, share_path: str):
     return ensure_tool(name, share_path, _tools_cache_dir(), _BUNDLED_TOOLS_DIR, emit_and_log)
 
 
-def _symstore_find(store: str, product: str, match_mode: str, build_id, file_name: str):
+def _symstore_find(store: str, product: str, match_mode: str, build_id, file_name: str, variant: str = None):
     """(path, transaction id) of file_name for a build in a symstore, newest registration first, or None.
 
     000Admin\\history.txt maps product + build version to a transaction; that transaction's file lists
@@ -142,7 +143,8 @@ def _symstore_find(store: str, product: str, match_mode: str, build_id, file_nam
     admin = os.path.join(store, "000Admin")
     build_id = str(build_id)
     if match_mode == "exact":
-        matches = lambda version: version == build_id
+        wanted = f"{build_id}_{variant}".lower() if variant else build_id
+        matches = lambda version: version.lower() == wanted
     else:
         build_re = re.compile(rf"(?<!\d){re.escape(build_id)}(?!\d)")
         matches = lambda version: bool(build_re.search(version))
@@ -478,7 +480,7 @@ class Parser:
         # calculate the number of days in time delta
         return (datetime.datetime.now() - datetime_object).days
 
-    def __anubis_lookup(self, jenkins_build_id: int, file_name: str, comp_type: str):
+    def __anubis_lookup(self, jenkins_build_id: int, file_name: str, comp_type: str, os_type: str):
         """
         path of this build's file in Anubis's Symbol Store (read-only lookup), or None.
         Never raises: a miss just means "try the next fallback".
@@ -487,9 +489,10 @@ class Parser:
             return None
 
         product, match_mode = ANUBIS_PRODUCT_BY_COMP_TYPE[comp_type]
+        variant = os_type if match_mode == "exact" else None
         for attempt in (1, 2):
             try:
-                found = _symstore_find(ANUBIS_SYMBOL_STORE, product, match_mode, jenkins_build_id, file_name)
+                found = _symstore_find(ANUBIS_SYMBOL_STORE, product, match_mode, jenkins_build_id, file_name, variant)
                 break
             except OSError as exc:
                 if attempt == 1 and anubis_share.connect():
@@ -498,7 +501,7 @@ class Parser:
                 return None
 
         if not found:
-            log.warning(f"Anubis has no record of {file_name} for build {jenkins_build_id}")
+            log.warning(f"Anubis has no record of {file_name} for build {jenkins_build_id}{' ' + variant if variant else ''}")
             return None
 
         store_path, transaction_id = found
@@ -572,7 +575,7 @@ class Parser:
 
             if not file_path:
                 # PF no longer has it: ask Anubis's long-term archive before falling back
-                file_path = self.__anubis_lookup(jenkins_build_id, file_name, comp_type)
+                file_path = self.__anubis_lookup(jenkins_build_id, file_name, comp_type, os_type)
 
             if not file_path and not ANUBIS_ONLY:
                 # try to see if orig folder has file

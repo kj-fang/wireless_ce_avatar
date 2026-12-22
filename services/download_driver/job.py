@@ -93,7 +93,7 @@ def _prepare_archive(archive_input: ArchiveFields, driver_type, win_type, target
         )
     ticket = {
         "target_path": os.path.abspath(ddd_search_path),
-        "build_version": build_id,
+        "build_version": f"{build_id}_{win_type}",  # WinA/WinT players share a file name; Anubis tells them apart by version
         "artifact_type": "exe",
         "product": config.DDDPLAYER_PRODUCT,
         **fields,

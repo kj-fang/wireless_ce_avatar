@@ -263,7 +263,7 @@ class DddTests(CoreTestCase):
         arch_dir = os.path.join(target, "a64")
         assert job.archive_kind == "DDDPlayer"
         assert job.archive_ticket["target_path"] == os.path.abspath(arch_dir)
-        assert job.archive_ticket["build_version"] == "111"
+        assert job.archive_ticket["build_version"] == "111_WinA"
         assert job.archive_ticket["artifact_type"] == "exe" and job.archive_ticket["product"] == "DDDPlayer"
         assert job.staged_files == [(os.path.join(arch_dir, "DDDPlayer.exe"), "DDDPlayer.exe")]
         assert job.target_path == target
@@ -316,7 +316,7 @@ class DddTests(CoreTestCase):
                 base, _ = self.build_layout(
                     "DDD", "WinA", {"a64/DDDPlayer.exe": b"MZ" + pdb + b"\x00 WIFI_DRV_TO_ICPS_MSG x"})
                 job = core.validate(request(base, "DDD", archive=ArchiveFields("Dell")))
-                assert job.archive_ticket["build_version"] == "98011"
+                assert job.archive_ticket["build_version"] == "98011_WinA"
 
     def test_exe_without_readable_build_id_is_reported_as_such(self):
         self.make_inbox()

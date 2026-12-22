@@ -13,6 +13,7 @@ import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,6 +54,8 @@ _CASE_KEY_PREFIX = "case:"
 CASE_LOOKUP_KEY = "lookup"
 ORGANIZED_KEY = "organized"
 _LOOKUP_FIELDS = ("subject", "description", "issue_type", "subcategory")
+#: Attachment name -> the issue time its IPS note states, "" when it has none.
+ATTACHMENT_TIMES_KEY = "attachment_times"
 
 _answer_lock = threading.Lock()
 
@@ -630,18 +633,29 @@ def _write_case_holder(canonical: str, field: str, value) -> bool:
 
 
 def remember_case_lookup(case_nbr, subject: str, description: str,
-                         issue_type: str, subcategory: str = "") -> None:
-    """Keep what IPS said about a case, so the next conversation need not ask."""
+                         issue_type: str, subcategory: str = "",
+                         attachment_times: Optional[dict] = None) -> None:
+    """Keep what IPS said about a case, so the next conversation need not ask.
+
+    ``attachment_times`` is None when the notes could not be read: they are then
+    left out, which is what makes the next conversation look them up again.
+    """
     canonical = check_ips_utils.normalise_ips(case_nbr)
     if not canonical or not (subject or description):
         return
-    if _write_case_holder(canonical, CASE_LOOKUP_KEY, {
-            "subject": subject or "",
-            "description": description or "",
-            "issue_type": issue_type or "",
-            # Kept because it is what says which radio the case is about: a
-            # cache hit without it leaves the other-radio guards blind.
-            "subcategory": subcategory or ""}):
+    lookup = {
+        "subject": subject or "",
+        "description": description or "",
+        "issue_type": issue_type or "",
+        # Kept because it is what says which radio the case is about: a
+        # cache hit without it leaves the other-radio guards blind.
+        "subcategory": subcategory or "",
+    }
+    if attachment_times is None:
+        attachment_times = _remembered_attachment_times(canonical)
+    if attachment_times is not None:
+        lookup[ATTACHMENT_TIMES_KEY] = attachment_times
+    if _write_case_holder(canonical, CASE_LOOKUP_KEY, lookup):
         print(f"[ips] kept what IPS said about {canonical}; the next "
               f"conversation about it opens without a lookup")
 
@@ -652,6 +666,68 @@ def remembered_case_lookup(case_nbr) -> dict:
     if not isinstance(found, dict):
         return {}
     return {name: found.get(name) or "" for name in _LOOKUP_FIELDS}
+
+
+def _remembered_attachment_times(case_nbr) -> Optional[dict]:
+    """Attachment name -> issue time for this case; None when never read."""
+    lookup = _case_holder(_load_answers(), case_nbr).get(CASE_LOOKUP_KEY)
+    times = lookup.get(ATTACHMENT_TIMES_KEY) if isinstance(lookup, dict) else None
+    return times if isinstance(times, dict) else None
+
+
+def _folder_spelling(name: str) -> str:
+    """An archive's name the way its extraction folder is spelled."""
+    return str(name or "").strip().replace(" ", "_").lower()
+
+
+def _folders_to_match(log_path, case_nbr) -> List[str]:
+    """The log's folders that may be named after its attachment, best first.
+
+    Below the archive that was sent, or below the case's download folder, the
+    outermost folder comes first: what is inside an archive can share a name
+    with another attachment. When neither is known, the nearest folder comes
+    first, so a general folder higher up ("Logs") cannot win over the capture's.
+    """
+    def parts(path: str) -> List[str]:
+        return [part for part in re.split(r"[\\/]+", path) if part]
+
+    folders = parts(_log_key(log_path))[:-1]
+    archive = _archive_answer_key(log_path)
+    if archive:
+        return folders[len(parts(archive)) - 1:]
+    case_folder = check_ips_utils.normalise_ips(case_nbr)
+    if case_folder in folders:
+        return folders[folders.index(case_folder) + 1:]
+    return folders[::-1]
+
+
+def attachment_time_for(log_path, case_nbr) -> str:
+    """The issue time in the note of the attachment this log came out of, or "".
+
+    An archive is extracted into a folder named after it, so one of the log's
+    folders carries the attachment's name -- also when the archive was re-zipped
+    under another name, because the original folder is then inside it. The first
+    match decides even when its note states no time; another attachment's time
+    is about another capture.
+    """
+    times = _remembered_attachment_times(case_nbr)
+    if not times or not log_path:
+        return ""
+    by_folder = {}
+    for name, stated in times.items():
+        stem, ext = os.path.splitext(str(name))
+        if ext.lower() in _ARCHIVE_EXTS:
+            by_folder[_folder_spelling(stem)] = (name, stated)
+    for folder in _folders_to_match(log_path, case_nbr):
+        folder = _folder_spelling(folder)
+        # "log (2).zip" is how a browser names a second download of log.zip.
+        match = by_folder.get(folder) or by_folder.get(re.sub(r"_?\(\d+\)$", "", folder))
+        if match:
+            name, stated = match
+            print(f"[ips] this log came from attachment '{name}' of "
+                  f"{case_nbr}; its note says {stated or 'no time'}")
+            return stated or ""
+    return ""
 
 
 def _organize_digest(raw_desc: str, first_ts=None, last_ts=None) -> str:
@@ -1025,6 +1101,16 @@ _ENRICH_TIMEOUT_SEC = 20
 # the backend call really finishes, not when the caller stops waiting.
 _case_lookup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ips-case-lookup")
 _case_lookup_slot = threading.BoundedSemaphore(1)
+# The attachment notes are a second, optional query. On its own worker, so one
+# that hangs costs the notes and not the case row already in hand.
+_attachment_notes_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ips-attachment-notes")
+_ATTACHMENT_NOTES_WAIT_SEC = 8
+#: Kept free at the end of _ENRICH_TIMEOUT_SEC, so that waiting for the notes
+#: never makes the caller give up on the case row.
+_LOOKUP_RETURN_MARGIN_SEC = 2
+#: How long the first read of a case stored without its notes waits for them.
+#: The page reads the issue time once, so notes that arrive later are not shown.
+_MISSING_NOTES_WAIT_SEC = 6
 #: How long to queue behind a lookup that is already running. Shorter than
 #: _ENRICH_TIMEOUT_SEC so waiting for the slot and then doing the work still
 #: cannot outlast the patience a lookup of its own would have been given.
@@ -1041,11 +1127,50 @@ class CaseLookupUnavailable(Exception):
     """
 
 
-def _lookup_case_facts(canonical: str) -> Optional[dict]:
-    """Snowflake row + classification for a case, cached per process."""
+def _read_attachment_times(case_id, passwd) -> dict:
+    """Attachment name -> the issue time its note in the case comments states."""
+    from services.case_info_service import CaseService
+    from services.chatbot.issue_context import issue_time_text_from_description
+
+    _comments, attachment_info = CaseService._get_case_comments_from_snowflake(case_id, passwd)
+    return {name: issue_time_text_from_description(info[1])
+            for name, info in attachment_info.items()}
+
+
+def _await_attachment_times(notes, canonical: str, wait_sec: float) -> Optional[dict]:
+    """The notes query's answer, or None when it fails or takes too long."""
+    try:
+        return notes.result(timeout=max(0, wait_sec))
+    except Exception as e:
+        notes.cancel()
+        print(f"[ips] attachment notes for {canonical} unavailable: "
+              f"{type(e).__name__} {e}")
+        return None
+
+
+def _retry_attachment_times(canonical: str, facts: dict) -> dict:
+    """Read the notes again for a cached case whose notes query had failed."""
+    passwd = getattr(getattr(app_config, "key", None), "snowflake_passwd", None)
+    if not passwd:
+        return facts
+    notes = _attachment_notes_pool.submit(_read_attachment_times, facts["fields"][0], passwd)
+    times = _await_attachment_times(notes, canonical, _ATTACHMENT_NOTES_WAIT_SEC)
+    if times is None:
+        return facts
+    facts = {**facts, "attachment_times": times}
     with _case_facts_lock:
-        if canonical in _case_facts:
-            return _case_facts[canonical]
+        _case_facts[canonical] = facts
+    return facts
+
+
+def _lookup_case_facts(canonical: str) -> Optional[dict]:
+    """Snowflake row, attachment note times and classification, cached per process."""
+    with _case_facts_lock:
+        cached = _case_facts.get(canonical)
+    if cached:
+        if cached.get("attachment_times") is None:
+            return _retry_attachment_times(canonical, cached)
+        return cached
     key = getattr(app_config, "key", None)
     passwd = getattr(key, "snowflake_passwd", None)
     if not passwd:
@@ -1068,13 +1193,22 @@ def _lookup_case_facts(canonical: str) -> Optional[dict]:
               f"another lookup held the slot for {_LOOKUP_SLOT_WAIT_SEC}s")
         raise CaseLookupUnavailable(canonical)
 
+    # The lookup that held the slot may have been for this same case.
+    with _case_facts_lock:
+        cached = _case_facts.get(canonical)
+    if cached:
+        _case_lookup_slot.release()
+        return cached
+
     def work():
+        started = time.monotonic()
         try:
             from services.case_info_service import CaseService
             fields = CaseService._get_case_info_from_snowflake(canonical, passwd)
             if not fields:
                 return None
-            _case_id, subject, _env, description, _backend, subcategory = fields
+            case_id, subject, _env, description, _backend, subcategory = fields
+            notes = _attachment_notes_pool.submit(_read_attachment_times, case_id, passwd)
             usage = llm.empty_usage() if llm is not None else None
             classification = None
             if llm is not None:
@@ -1087,7 +1221,12 @@ def _lookup_case_facts(canonical: str) -> Optional[dict]:
                     # Classification is optional. Do not throw away a valid
                     # IPS row just because the second, LLM-based step failed.
                     print(f"[ips] classification for {canonical} unavailable: {e}")
+            time_left = (_ENRICH_TIMEOUT_SEC - _LOOKUP_RETURN_MARGIN_SEC
+                         - (time.monotonic() - started))
+            attachment_times = _await_attachment_times(
+                notes, canonical, min(_ATTACHMENT_NOTES_WAIT_SEC, time_left))
             return {"fields": fields, "classification": classification,
+                    "attachment_times": attachment_times,
                     "usage": usage, "model": getattr(llm, "model", "") if llm else ""}
         finally:
             _case_lookup_slot.release()
@@ -1193,7 +1332,7 @@ def enrich_attached_case(case_nbr) -> bool:
     remember_case_lookup(canonical, subject, description,
                          (classification or {}).get("issue_type", "")
                          if isinstance(classification, dict) else "",
-                         subcategory)
+                         subcategory, facts.get("attachment_times"))
 
     # The agent reads issue_context on every answer, so updating it is enough;
     # no re-priming, which would reset the conversation.
@@ -1224,23 +1363,26 @@ def enrich_attached_case(case_nbr) -> bool:
     return True
 
 
-def prefetch_case_facts(case_nbr) -> None:
+def prefetch_case_facts(case_nbr) -> Optional[threading.Thread]:
     """Warm the lookup cache for a case attached without anybody being asked.
 
     The analysis that follows takes far longer than the lookup, so the wait is
     free here and the chatbot's first read finds the answer already made.
+    Returns the thread doing the lookup, or None when there is nothing to do.
     """
     canonical = check_ips_utils.normalise_ips(case_nbr)
     if not canonical:
-        return
+        return None
     with _case_facts_lock:
-        if canonical in _case_facts:
+        cached = _case_facts.get(canonical)
+        if cached and cached.get("attachment_times") is not None:
             print(f"[ips] prefetch for {canonical} not needed, already looked up")
-            return
-    if remembered_case_lookup(canonical).get("description"):
+            return None
+    if remembered_case_lookup(canonical).get("description") \
+            and _remembered_attachment_times(canonical) is not None:
         print(f"[ips] prefetch for {canonical} not needed, on file from an "
               f"earlier run")
-        return
+        return None
 
     def warm():
         print(f"[ips] prefetch for {canonical} started")
@@ -1256,13 +1398,15 @@ def prefetch_case_facts(case_nbr) -> None:
                     canonical, subject, description,
                     (classification or {}).get("issue_type", "")
                     if isinstance(classification, dict) else "",
-                    subcategory)
+                    subcategory, facts.get("attachment_times"))
             print(f"[ips] prefetch for {canonical} done: "
                   f"{'IPS returned a row' if facts else 'IPS had no row for it'}")
         except Exception as e:
             print(f"[ips] prefetch for {canonical} skipped: {e}")
 
-    threading.Thread(target=warm, name=f"ips-prefetch-{canonical}", daemon=True).start()
+    thread = threading.Thread(target=warm, name=f"ips-prefetch-{canonical}", daemon=True)
+    thread.start()
+    return thread
 
 
 def enrich_attached_case_if_needed() -> bool:
@@ -1307,6 +1451,11 @@ def enrich_attached_case_if_needed() -> bool:
                                      remembered.get("issue_type", ""))
         print(f"[ips] {canonical} was looked up in an earlier conversation; "
               f"using what is on file instead of asking IPS again")
+        # A case filed before its attachment notes were read: fetch them now.
+        # Does nothing when they are already on file.
+        lookup = prefetch_case_facts(canonical)
+        if lookup is not None:
+            lookup.join(_MISSING_NOTES_WAIT_SEC)
         return True
     print(f"[ips] {canonical} is on the session with nothing filled in; "
           f"looking it up now")

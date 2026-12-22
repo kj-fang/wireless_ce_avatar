@@ -1,5 +1,7 @@
 import os
 
+from services import anubis_share
+
 from . import archive, compression, config
 from .models import ArchiveFields, JobRequest, JobResult, PreparedJob, Progress, ValidationError
 
@@ -54,7 +56,7 @@ def _prepare_archive(archive_input: ArchiveFields, driver_type, win_type, target
         raise ValidationError(label, error, "warning")
     if config.ANUBIS_INBOX is None:
         raise ValidationError(label, "Archive inbox location is unknown (shared config unreachable). Cannot archive right now.")
-    if not os.path.isdir(config.ANUBIS_INBOX):
+    if not os.path.isdir(config.ANUBIS_INBOX) and not (anubis_share.connect() and os.path.isdir(config.ANUBIS_INBOX)):
         raise ValidationError(label, f"Archive inbox is not reachable:\n{config.ANUBIS_INBOX}")
 
     if driver_type != "DDD":

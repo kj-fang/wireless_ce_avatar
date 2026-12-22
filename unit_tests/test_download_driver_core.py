@@ -370,6 +370,21 @@ class InboxConfigTests(DDTestCase):
             started = time.monotonic()
             assert config._load_share_config(timeout=0.1) == {}
             assert time.monotonic() - started < 0.8
+
+    def test_a_refused_share_is_read_again_after_signing_in(self):
+        reads = mock.Mock(side_effect=[{}, {"anubis_inbox": r"\\server\in"}])
+        with mock.patch.object(config, "_read_all_dirs", reads), \
+                mock.patch.object(config.anubis_share, "connect", return_value=True) as connect:
+            assert config._load_share_config() == {"anubis_inbox": r"\\server\in"}
+        connect.assert_called_once_with()
+
+    def test_the_share_is_read_once_when_signing_in_is_not_possible(self):
+        reads = mock.Mock(return_value={})
+        with mock.patch.object(config, "_read_all_dirs", reads), \
+                mock.patch.object(config.anubis_share, "connect", return_value=False):
+            assert config._load_share_config() == {}
+        assert reads.call_count == 1
+
     def test_inbox_comes_from_env_without_touching_the_share(self):
         self.patch(config, "ANUBIS_INBOX", None)  # restored on cleanup
         del vars(config)["ANUBIS_INBOX"]

@@ -4,6 +4,8 @@ import re
 import threading
 import time
 
+from services import anubis_share
+
 VERSION = "1.3.1"
 ZIP_COMPRESSLEVEL = 1
 
@@ -36,7 +38,7 @@ def _read_config_file(directory):
     return data if isinstance(data, dict) else None
 
 
-def _load_share_config(timeout: float = SHARE_CONFIG_TIMEOUT) -> dict:
+def _read_all_dirs(timeout):
     """Read every config folder at once, giving up after `timeout` s in total so an unreachable share cannot hang the host app."""
     dirs = config_dirs()
     results = [None] * len(dirs)
@@ -51,6 +53,13 @@ def _load_share_config(timeout: float = SHARE_CONFIG_TIMEOUT) -> dict:
     for t in threads:
         t.join(max(0.0, deadline - time.monotonic()))
     return next((dict(r) for r in results if r), {})
+
+
+def _load_share_config(timeout: float = SHARE_CONFIG_TIMEOUT) -> dict:
+    found = _read_all_dirs(timeout)
+    if not found and anubis_share.connect():
+        found = _read_all_dirs(timeout)
+    return found
 
 
 # Precedence: env var (per-machine override) > shared config file (team-wide,

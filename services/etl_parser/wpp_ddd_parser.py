@@ -28,6 +28,7 @@ import requests
 import urllib3
 
 from configs.global_configs import app_config
+from services import anubis_share
 from services.etl_parser.tool_cache import ensure_tool
 
 
@@ -486,11 +487,15 @@ class Parser:
             return None
 
         product, match_mode = ANUBIS_PRODUCT_BY_COMP_TYPE[comp_type]
-        try:
-            found = _symstore_find(ANUBIS_SYMBOL_STORE, product, match_mode, jenkins_build_id, file_name)
-        except OSError as exc:
-            log.warning(f"Anubis symbol store is not readable ({exc!r}); skipping Anubis")
-            return None
+        for attempt in (1, 2):
+            try:
+                found = _symstore_find(ANUBIS_SYMBOL_STORE, product, match_mode, jenkins_build_id, file_name)
+                break
+            except OSError as exc:
+                if attempt == 1 and anubis_share.connect():
+                    continue
+                log.warning(f"Anubis symbol store is not readable ({exc!r}); skipping Anubis")
+                return None
 
         if not found:
             log.warning(f"Anubis has no record of {file_name} for build {jenkins_build_id}")

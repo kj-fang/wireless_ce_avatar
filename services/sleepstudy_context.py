@@ -375,6 +375,68 @@ def system_card_html(identity: dict, check: dict, source_format: str) -> str:
     return f"<div class='ssx-system'><div class='ssx-title'>System</div><div class='ssx-grid'>{grid}</div>{banner}</div>"
 
 
+
+def _md_cell(value) -> str:
+    return str(value).replace("|", "\\|").replace("\n", " ")
+
+
+def system_card_md(identity: dict, check: dict, source_format: str) -> str:
+    """The System card as plain Markdown, for report.md: the same fields as
+    system_card_html(), one "- **Label:** value" item each."""
+    bat = identity.get("battery")
+    if not bat:
+        battery = "not in the report"
+    elif bat["simulated"] or bat["relative"]:
+        battery = f"{bat['name']} · simulated or relative-capacity battery: no health or mWh"
+    else:
+        battery = (f"{bat['name']} · health **{bat['health_pct']}%** "
+                   f"({bat['full_mwh']:,} of {bat['design_mwh']:,} mWh)"
+                   + (f" · {bat['cycles']} cycles" if bat.get("cycles") else ""))
+    fields = [("Computer", identity.get("computer") or "not in the report"),
+              ("Model", " ".join(x for x in (identity.get("manufacturer"), identity.get("model")) if x)
+               or "not in the report"),
+              ("BIOS", identity.get("bios") or "not in the report"),
+              ("OS", identity.get("os") or "not in the report"),
+              ("Battery", battery),
+              ("Report format", source_format.upper() or "HTML")]
+    status = (check or {}).get("status", "unknown")
+    if status == "match":
+        banner = f"✔ {check['message']}"
+    elif status == "mismatch":
+        banner = (f"⚠ **Different machines**: report from {check['report_computer']}, driver log from "
+                  f"{', '.join(check['log_computers'])}: the log cannot explain this report.")
+    else:
+        banner = (check or {}).get("message") or "Machine not checked."
+    return "\n".join(["#### System", ""] + [f"- **{k}:** {v}" for k, v in fields] + ["", banner])
+
+
+def context_md(ctx: dict) -> str:
+    """The "Standby context" block as a Markdown table (Item | Value), for
+    report.md: the same rows as context_html()."""
+    if not ctx:
+        return ""
+    rows = [("Ended by", (ctx["exit_reason"] or "not recorded")
+             + (f" ({ctx['exit_detail']})" if ctx["exit_detail"] else ""))]
+    drain = ctx["drain"]
+    rows.append(("Drain per hour", f"**{drain['text']}**" if drain["status"] == "ok" else drain["text"]))
+    ph = ctx["phases"]
+    if ph["status"] == "ok":
+        rows.append(("Time per PDC phase", ", ".join(f"{p['phase']} {p['pct']}%" for p in ph["items"])))
+    if ctx["phase_offenders"]:
+        rows.append(("Phase offenders", "; ".join(
+            f"{g['group']}: " + ", ".join(
+                f"**{o['name']}** {o['pct']}%" + (f" ({', '.join(o['under'])})" if o["under"] else "")
+                for o in g["offenders"]) for g in ctx["phase_offenders"])))
+    rows.append(("Top activators", ", ".join(f"**{a['name']}** {a['seconds']} s ({a['pct']}%)"
+                                             for a in ctx["activators"]) or "none with active time"))
+    rows.append(("HW DRIPS (SoC) blockers", ", ".join(f"{b['name']} {b['seconds']} s" for b in ctx["hw_drips_blockers"])
+                 or "none holding 1 s or more"))
+    if ctx["settings"]:
+        rows.append(("Settings", " · ".join(settings_text(ctx["settings"]))))
+    return "\n".join(["**Standby context** (from the Sleep Study report)", "", "| Item | Value |", "|---|---|"]
+                     + [f"| {k} | {_md_cell(v)} |" for k, v in rows])
+
+
 CSS = (
     ".ssx-system,.ssx-context{background:#fff;border:1px solid #dbe3ef;border-radius:12px;padding:12px 16px;margin:14px 0}"
     ".ssx-context{background:#f8fafc;border-radius:10px;padding:10px 14px}"

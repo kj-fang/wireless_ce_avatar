@@ -201,6 +201,8 @@ def job_from_args(args) -> dict:
             job.setdefault("options", {})["no_elevate"] = True
         if args.include_ac:
             job.setdefault("options", {})["include_ac"] = True
+        if args.parallel is not None:
+            job.setdefault("options", {})["parallel"] = args.parallel
         return job
     if not (args.report or args.collect or args.logs):
         raise JobError("E_INPUT_INVALID",
@@ -239,7 +241,8 @@ def job_from_args(args) -> dict:
     return {"schema_version": SCHEMA_VERSION, "case_id": args.case_id or "", "report": args.report or "",
             "driver_logs": [args.logs] if args.logs else [], "sessions": sessions,
             "options": {"dry_run": bool(args.dry_run), "collect": bool(args.collect),
-                        "no_elevate": bool(args.no_elevate), "include_ac": bool(args.include_ac)}}
+                        "no_elevate": bool(args.no_elevate), "include_ac": bool(args.include_ac),
+                        **({"parallel": args.parallel} if args.parallel is not None else {})}}
 
 
 DEVICE_NAMES = {"wifi": "wifi", "wi-fi": "wifi", "wlan": "wifi", "bt": "bt", "bluetooth": "bt"}
@@ -345,6 +348,24 @@ def merge_issue_times(sessions: list, warnings: list) -> list:
     return [s for _, s in sorted(kept, key=lambda item: item[0])]
 
 
+# Sessions whose agents run at once (--parallel, options.parallel). Each waits
+# on its own LLM calls, so 3 at a time takes a run of N sessions from N to
+# about N/3 agent times; the tokens spent are the same.
+DEFAULT_PARALLEL, MAX_PARALLEL = 3, 8
+
+
+def _parallel(value) -> int:
+    if value in (None, ""):
+        return DEFAULT_PARALLEL
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise JobError("E_INPUT_INVALID", f"options.parallel: {value!r} is not a number", EXIT_INPUT)
+    if not 1 <= n <= MAX_PARALLEL:
+        raise JobError("E_INPUT_INVALID", f"options.parallel: {n} is not between 1 and {MAX_PARALLEL}", EXIT_INPUT)
+    return n
+
+
 def validate(job: dict) -> dict:
     """The job checked and normalised; raises JobError (E_INPUT_INVALID)."""
     version = str(job.get("schema_version") or SCHEMA_VERSION)
@@ -427,7 +448,8 @@ def validate(job: dict) -> dict:
             "driver_log": logs[0] if logs else "", "sessions": sessions,
             "dry_run": bool(options.get("dry_run")), "collect": collect,
             "no_elevate": bool(options.get("no_elevate")), "collection": None, "warnings": warnings,
-            "missing_driver_log": missing_driver_log, "include_ac": bool(options.get("include_ac"))}
+            "missing_driver_log": missing_driver_log, "include_ac": bool(options.get("include_ac")),
+            "parallel": _parallel(options.get("parallel"))}
 
 
 COLLECTION_FILE = "collection.json"
@@ -654,6 +676,8 @@ def session_entry(p: dict) -> dict:
             "stats": p.get("log_stats") or {},
         },
         "finding": finding,
+        # Tokens this session's agent spent (llm_calls, input / cache / output tokens).
+        "usage": p.get("agent_usage") or {},
     }
 
 
@@ -743,14 +767,20 @@ def _summary_css() -> str:
                    if ".ss-" in sel)
 
 
-def write_outputs(out_dir: str, result: dict, markdown: str) -> None:
+def write_outputs(out_dir: str, result: dict, markdown: str, plain: Optional[str] = None) -> None:
+    """result.json; report.html from `markdown` (styled); report.md from
+    `plain` (no HTML), or from `markdown` with its HTML converted."""
     os.makedirs(out_dir, exist_ok=True)
     tmp = os.path.join(out_dir, "result.json.partial")
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(result, fh, ensure_ascii=False, indent=2, default=str)
     os.replace(tmp, os.path.join(out_dir, "result.json"))
+    # report.md reads in any Markdown viewer (an MCP front end, a chat window).
+    # Its blocks are written as Markdown from their data; plain_markdown()
+    # only converts HTML that is still left (e.g. inside an agent's report).
+    from services.report_markdown import plain_markdown
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as fh:
-        fh.write(markdown)
+        fh.write(plain_markdown(plain if plain is not None else markdown))
     with open(os.path.join(out_dir, "report.html"), "w", encoding="utf-8") as fh:
         fh.write(_report_html(markdown))
     _save_noise(out_dir)
@@ -810,7 +840,7 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                                  session_ids=([(s["session_id"], s["device"]) for s in job["sessions"]
                                                if s["session_id"]] if job["sessions"] else None),
                                  overrides=overrides, caller_points=caller_points,
-                                 include_ac=include_ac):
+                                 include_ac=include_ac, parallel=job.get("parallel") or DEFAULT_PARALLEL):
         kind = event["type"]
         if kind == "step":
             log(event["content"])
@@ -820,6 +850,8 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
             final = event["data"]
         elif kind == "error":
             failure = event["content"]
+    # Sessions run in parallel finish in any order: report them in the report's.
+    points.sort(key=lambda p: p.get("index") or 0)
     if failure is not None:
         if failure.startswith("ValueError:"):
             raise JobError("E_INPUT_INVALID", failure.split(":", 1)[1].strip(), EXIT_INPUT)
@@ -834,10 +866,11 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                              else "not_found", "code": code, "message": reason, "finding": None})
     system = (sp.system_sessions(job["report"], include_ac=include_ac) if job["report"] else
               {"bad_total": 0, "wireless": 0, "system": 0, "groups": []})
-    overall = overall_summary(job, points, system, summary_llm, log) if summary_llm is not None else ""
+    overall, overall_md = (overall_summary(job, points, system, summary_llm, log)
+                           if summary_llm is not None else ("", ""))
     # The machine the report describes, and whether the driver log is from it.
     from services import sleepstudy_context as sc
-    machine, system_card, machine_warnings = None, "", []
+    machine, system_card, system_card_md, machine_warnings = None, "", "", []
     if payload:
         identity = sc.system_identity(payload)
         # The captures the excerpts were cut from say which computers the
@@ -856,6 +889,7 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         fmt = str((payload.get("ReportInformation") or {}).get("SourceFormat") or "html")
         machine = {**identity, "report_format": fmt, "machine_check": check}
         system_card = sc.system_card_html(identity, check, fmt)
+        system_card_md = sc.system_card_md(identity, check, fmt)
         if check["status"] == "mismatch":
             # In result.json's warnings; report.html shows it on the System card.
             machine_warnings = [check["message"]]
@@ -905,6 +939,10 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
         # closing report). "" for a dry run or when nothing was analysed.
         "overall_summary": overall,
         "overall_conclusion": overall_conclusion(overall),
+        # The same summary as plain Markdown, for viewers without the page's CSS.
+        "overall_summary_md": overall_md,
+        # Tokens the run spent: the agents' calls per session plus the summary.
+        "usage": run_usage(points, summary_llm),
         "_markdown": ((f"{system_card}\n\n" if system_card else "")
                       + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
                       + (f"## Overall summary (all sessions)\n\n{overall}\n\n---\n\n" if overall else "")
@@ -912,6 +950,14 @@ def run(job: dict, out_dir: str, *, agent_factory=None, point_template=None, log
                       + (f"## Platform (system) sessions\n\n{sp.os_activity_html(advice)}\n\n"
                          if advice and not overall else "")
                       + reach_md + (final or {}).get("markdown", "")),
+        # report.md: the same report with no HTML, each block written as plain
+        # Markdown from its data (viewers without the page's CSS: MCP, chat).
+        "_markdown_plain": ((f"{system_card_md}\n\n" if system_card_md else "")
+                            + "".join(f"> ⚠️ {w}\n" for w in job_warnings) + ("\n" if job_warnings else "")
+                            + (f"## Overall summary (all sessions)\n\n{overall_md}\n\n---\n\n" if overall_md else "")
+                            + (f"## Platform (system) sessions\n\n{sp.os_activity_md(advice)}\n\n"
+                               if advice and not overall_md else "")
+                            + reach_md + (sp.render_markdown(final, plain=True) if final else "")),
     }
     result["highlights"], result["key_facts"] = brief(result)
     return result
@@ -1043,6 +1089,29 @@ def brief(result: dict) -> tuple[list, dict]:
     return lines, facts
 
 
+_USAGE_KEYS = ("llm_calls", "input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens",
+               "total_tokens")
+
+
+def run_usage(points: list, summary_llm) -> dict:
+    """Tokens the run spent: per session (its agent's calls), the overall
+    summary's call, and the total. Zeros for a dry run."""
+    def add(total, part):
+        for k in _USAGE_KEYS:
+            total[k] = total.get(k, 0) + int((part or {}).get(k) or 0)
+    # Several points can share a session id (its Wi-Fi and BT, or several
+    # windows): their usage adds up in that session's bucket.
+    sessions: dict = {}
+    for p in points:
+        if p.get("agent_usage"):
+            add(sessions.setdefault(str(p.get("session_id")), {}), p["agent_usage"])
+    summary = dict(getattr(summary_llm[0], "usage", {}) or {}) if summary_llm else {}
+    total = {k: 0 for k in _USAGE_KEYS}
+    for part in list(sessions.values()) + [summary]:
+        add(total, part)
+    return {**total, "sessions": sessions, "summary": summary}
+
+
 def load_summary_llm(max_tokens: int = 2500):
     """(llm_call, system prompt) for the closing report across sessions, as
     the NW page makes it (sleepstudy_summary speclet); None without an LLM.
@@ -1061,16 +1130,32 @@ def load_summary_llm(max_tokens: int = 2500):
             model=model, temperature=0.2, max_tokens=max_tokens,
             messages=[{"role": "system", "content": system_prompt},
                       {"role": "user", "content": user_message}])
+        u = getattr(resp, "usage", None)
+        if u is not None:
+            def n(name):
+                try:
+                    return max(0, int(getattr(u, name, 0) or 0))
+                except (TypeError, ValueError):
+                    return 0
+            counted = {"llm_calls": 1, "input_tokens": n("prompt_tokens"), "output_tokens": n("completion_tokens"),
+                       "cache_read_tokens": n("cache_read_input_tokens"),
+                       "cache_write_tokens": n("cache_creation_input_tokens")}
+            counted["total_tokens"] = sum(v for k, v in counted.items() if k.endswith("_tokens"))
+            for k, v in counted.items():
+                llm_call.usage[k] = llm_call.usage.get(k, 0) + v
         return resp.choices[0].message.content or ""
+    llm_call.usage = {}
     agent = app_config.nw_analysis_agent
     return llm_call, (conversation_speclet(agent, "sleepstudy_summary") if agent is not None else None)
 
 
-def overall_summary(job: dict, points: list, system: dict, summary_llm, log=print) -> str:
+def overall_summary(job: dict, points: list, system: dict, summary_llm, log=print) -> tuple[str, str]:
     """The NW page's closing report (sleepstudy_pipeline.summarize_run) over
-    this run's sessions: one LLM call for the conclusion when a session was
-    analysed. "" when no session was analysed and no system session needs
-    reporting, or when it fails (a warning is logged; the run still succeeds)."""
+    this run's sessions, as (HTML for report.html, plain Markdown for
+    report.md) from one LLM call for the conclusion when a session was
+    analysed. ("", "") when no session was analysed and no system session
+    needs reporting, or when it fails (a warning is logged; the run still
+    succeeds)."""
     from services import sleepstudy_pipeline as sp
 
     findings, reports = {}, {}
@@ -1082,15 +1167,16 @@ def overall_summary(job: dict, points: list, system: dict, summary_llm, log=prin
         findings[int(p["index"])] = summary or str(p.get("agent_report") or "")[:3000]
         reports[int(p["index"])] = str(p.get("agent_report") or "")
     if not findings and not system.get("system"):
-        return ""
+        return "", ""
     llm_call, prompt = summary_llm
     log(f"Writing the overall summary across {len(findings)} analysed session(s)…")
     try:
-        return sp.summarize_run(job["report"], points, findings, llm_call if findings else None,
-                                system_prompt=prompt, sessions=system, reports=reports).strip()
+        html, md = sp.summarize_run(job["report"], points, findings, llm_call if findings else None,
+                                    system_prompt=prompt, sessions=system, reports=reports, fmt="both")
+        return html.strip(), md.strip()
     except Exception as exc:          # noqa: BLE001 -- the sessions' results still stand
         log(f"⚠ The overall summary could not be written: {type(exc).__name__}: {exc}")
-        return ""
+        return "", ""
 
 
 MAX_LISTED_IDS = 12
@@ -1254,6 +1340,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ac", "-ac", "--include-ac", dest="include_ac", action="store_true",
                     help="also analyse sessions that ran plugged in (AC mode); without it only "
                          "battery sessions are taken")
+    ap.add_argument("--parallel", type=int, metavar="N",
+                    help=f"analyse up to N sessions at once (1-{MAX_PARALLEL}, default {DEFAULT_PARALLEL}); "
+                         "the logs are still cut one after another. 1 runs them in a row")
     ap.add_argument("--case-id", help="echoed in result.json")
     ap.add_argument("--dry-run", action="store_true", help="stop before the LLM")
     ap.add_argument("--collect", action="store_true",
@@ -1408,6 +1497,9 @@ def _print_summary(result: dict, out_dir: str) -> None:
                   + (f": {text[:220]}{'…' if len(text) > 220 else ''}" if text else ""))
     if result.get("overall_conclusion"):
         _progress(f"Overall: {result['overall_conclusion']}")
+    usage = result.get("usage") or {}
+    if usage.get("llm_calls"):
+        _progress(f"Tokens: {usage.get('total_tokens', 0):,} in {usage['llm_calls']} LLM call(s)")
     _progress(f"Report: {os.path.join(out_dir, 'report.html')}")
 
 
@@ -1448,11 +1540,12 @@ def _main(argv, out) -> int:
             summary_llm = load_summary_llm()
         result = run(job, out_dir, agent_factory=factory, point_template=template, log=_progress,
                      summary_llm=summary_llm)
-        markdown = (f"# Sleep Study driver analysis\n\n"
-                    f"_sleepstudy-analyze {TOOL_VERSION} · schema {SCHEMA_VERSION}"
-                    + (f" · case {case_id}" if case_id else "") + "_\n\n"
-                    + result.pop("_markdown", ""))
-        write_outputs(out_dir, result, markdown)
+        header = (f"# Sleep Study driver analysis\n\n"
+                  f"_sleepstudy-analyze {TOOL_VERSION} · schema {SCHEMA_VERSION}"
+                  + (f" · case {case_id}" if case_id else "") + "_\n\n")
+        markdown = header + result.pop("_markdown", "")
+        plain = header + result.pop("_markdown_plain", "")
+        write_outputs(out_dir, result, markdown, plain)
         _print_summary(result, out_dir)
         counts = {}
         for s in result["sessions"]:
@@ -1464,6 +1557,7 @@ def _main(argv, out) -> int:
                           "missing_driver_log": result.get("missing_driver_log", False),
                           "overall_conclusion": result.get("overall_conclusion", ""),
                           "machine_check": ((result.get("system") or {}).get("machine_check") or {}).get("status", "unknown"),
+                          "usage": {k: (result.get("usage") or {}).get(k, 0) for k in ("llm_calls", "total_tokens")},
                           "findings": [{"session_id": s["session_id"], "device": s.get("device"),
                                         "code": s["code"],
                                         "summary": (s.get("finding") or {}).get("summary") or s.get("message") or ""}

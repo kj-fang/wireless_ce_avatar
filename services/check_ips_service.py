@@ -741,7 +741,8 @@ def _organize_digest(raw_desc: str, first_ts=None, last_ts=None) -> str:
     def _day(ts) -> str:
         return ts.strftime("%Y-%m-%d") if hasattr(ts, "strftime") else ""
 
-    material = f"{raw_desc or ''}|{_day(first_ts)}|{_day(last_ts)}"
+    # "q1": bump when the organizer's output changes, so stored results are redone.
+    material = f"{raw_desc or ''}|{_day(first_ts)}|{_day(last_ts)}|q1"
     return hashlib.sha1(material.encode("utf-8", "replace")).hexdigest()
 
 

@@ -74,7 +74,10 @@ def organized_issue_context(raw_desc: str, first_ts, last_ts, log_path: str = ""
                 except Exception:
                     pass
     return {
-        "clean_description": d.get("clean_description") or raw_desc,
+        # What the chat box is filled with: the question a log can answer when
+        # the organizer wrote one, else the problem statement.
+        "clean_description": (d.get("log_question") or d.get("clean_description")
+                              or raw_desc),
         "issue_times": realign_times_to_log(d.get("issue_times") or [], first_ts, last_ts, log_path),
         "interpretation": d.get("interpretation", ""),
     }

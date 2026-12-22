@@ -42,10 +42,16 @@ def _swap_in(src: str, dst: str) -> None:
             shutil.copytree(src, tmp)
         else:
             shutil.copy2(src, tmp)
-        if os.path.exists(dst):
+        had_previous = os.path.exists(dst)
+        if had_previous:
             _remove(old)
             os.rename(dst, old)
-        os.rename(tmp, dst)
+        try:
+            os.rename(tmp, dst)
+        except OSError:
+            if had_previous:
+                os.rename(old, dst)
+            raise
         _remove(old)
     finally:
         _remove(tmp)

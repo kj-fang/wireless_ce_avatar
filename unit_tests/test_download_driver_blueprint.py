@@ -320,10 +320,32 @@ class ArchiveShareTests(BlueprintTestCase):
         return self.client.post(f"{BASE}/api/archive/{name}", headers=headers or self.auth, json={})
 
     def test_recheck_picks_up_the_inbox_once_the_share_is_readable(self):
+        inbox = self.tmp_path / "inbox"
+        inbox.mkdir()
         self.patch(routes.config, "_load_share_config", lambda: {})
         assert self.post("recheck").get_json() == {"inbox_ok": False}
-        self.patch(routes.config, "_load_share_config", lambda: {"anubis_inbox": r"\\srv\inbox"})
+        self.patch(routes.config, "_load_share_config", lambda: {"anubis_inbox": str(inbox)})
         assert self.post("recheck").get_json() == {"inbox_ok": True}
+
+    def test_recheck_does_not_report_a_known_but_unreachable_inbox_as_ok(self):
+        missing = self.tmp_path / "gone"
+        self.patch(routes.config, "_load_share_config", lambda: {"anubis_inbox": str(missing)})
+        assert self.post("recheck").get_json() == {"inbox_ok": False}
+
+    def test_recheck_signs_in_when_the_inbox_refuses(self):
+        inbox = self.tmp_path / "late"
+        self.patch(routes.config, "_load_share_config", lambda: {"anubis_inbox": str(inbox)})
+        self.patch(routes.config.anubis_share, "connect", lambda: inbox.mkdir() or True)
+        assert self.post("recheck").get_json() == {"inbox_ok": True}
+
+    def test_start_marks_an_unreachable_or_unknown_inbox_so_the_page_can_offer_connect(self):
+        base, _ = self.build_layout("Free", "WinA", {"a.txt": b"1"})
+        unknown = self.start(base, archive=True)
+        assert unknown.status_code == 400 and unknown.get_json()["code"] == "inbox_unknown"
+
+        self.patch(routes.config, "ANUBIS_INBOX", str(self.tmp_path / "gone"))
+        unreachable = self.start(base, archive=True)
+        assert unreachable.status_code == 400 and unreachable.get_json()["code"] == "inbox_unreachable"
 
     def test_connect_opens_the_first_config_folder_while_the_inbox_is_unknown(self):
         assert self.post("connect").get_json() == {"ok": True}

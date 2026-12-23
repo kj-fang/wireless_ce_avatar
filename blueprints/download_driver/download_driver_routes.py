@@ -118,8 +118,8 @@ def browse():
 
 @download_driver_bp.post("/api/archive/recheck")
 def archive_recheck():
-    """Read the shared config again; the page calls this after the user signed in to the share."""
-    return jsonify({"inbox_ok": config.reload_inbox() is not None})
+    """Read the shared config again and check the inbox answers; the page calls this after the user signed in."""
+    return jsonify({"inbox_ok": config.inbox_available()})
 
 
 @download_driver_bp.post("/api/archive/connect")
@@ -157,7 +157,7 @@ def start():
     try:
         prepared = core.validate(JobRequest(base_path, driver_type, win_type, archive))
     except ValidationError as e:
-        return jsonify({"title": e.title, "message": e.message, "severity": e.severity}), 400
+        return jsonify({"title": e.title, "message": e.message, "severity": e.severity, "code": e.code}), 400
 
     output_dir = state.output_dir
     try:

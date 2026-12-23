@@ -97,6 +97,21 @@ def reload_inbox():
     return __getattr__("ANUBIS_INBOX")
 
 
+def inbox_available(timeout: float = 2 * SHARE_CONFIG_TIMEOUT) -> bool:
+    """Re-read the config and check that the inbox folder answers, signing in if refused; one deadline for all of it."""
+    outcome = {}
+
+    def sequence():
+        inbox = reload_inbox()
+        outcome["ok"] = inbox is not None and (
+            os.path.isdir(inbox) or (anubis_share.connect() and os.path.isdir(inbox)))
+
+    worker = threading.Thread(target=sequence, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return bool(outcome.get("ok"))
+
+
 CUSTOMERS = [
     "Dell", "HP", "Asus", "Acer", "Lenovo/LCFC", "MSI", "Samsung", "LG", "Honor", "Wiko",
     "Dynabook", "Panasonic", "VAIO", "Fujitsu", "NECPC", "Pegatron", "Xiaomi", "Mechrevo",

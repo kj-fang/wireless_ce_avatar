@@ -223,6 +223,12 @@
     if (!ok) {
       showResult((body && body.severity) || "error", (body && body.title) || "Error",
                  (body && body.message) || "Request failed");
+      if (body && (body.code === "inbox_unreachable" || body.code === "inbox_unknown")) {
+        // The path is known but the share does not answer: offer Connect/Retry instead of only the error.
+        cfg.inbox_ok = false;
+        $("archive-help-text").textContent = "Archiving needs access to the Anubis share.";
+        updateArchiveState();
+      }
       return;
     }
     $("status").textContent = "Starting...";

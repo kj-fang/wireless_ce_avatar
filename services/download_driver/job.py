@@ -56,9 +56,11 @@ def _prepare_archive(archive_input: ArchiveFields, driver_type, win_type, target
         raise ValidationError(label, error, "warning")
     inbox = config.ANUBIS_INBOX
     if inbox is None:
-        raise ValidationError(label, "Archive inbox location is unknown (shared config unreachable). Cannot archive right now.")
+        raise ValidationError(
+            label, "Archive inbox location is unknown (shared config unreachable). Cannot archive right now.",
+            code="inbox_unknown")
     if not os.path.isdir(inbox) and not (anubis_share.connect() and os.path.isdir(inbox)):
-        raise ValidationError(label, f"Archive inbox is not reachable:\n{inbox}")
+        raise ValidationError(label, f"Archive inbox is not reachable:\n{inbox}", code="inbox_unreachable")
 
     if driver_type != "DDD":
         ticket = {

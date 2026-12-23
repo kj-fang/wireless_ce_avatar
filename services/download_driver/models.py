@@ -36,11 +36,12 @@ class Progress:
 
 
 class ValidationError(Exception):
-    def __init__(self, title: str, message: str, severity: str = "error"):
+    def __init__(self, title: str, message: str, severity: str = "error", code: str = ""):
         super().__init__(message)
         self.title = title
         self.message = message
         self.severity = severity  # "warning" or "error"
+        self.code = code  # machine-readable cause the page reacts to, e.g. "inbox_unreachable"
 
 
 @dataclass

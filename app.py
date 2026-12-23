@@ -82,7 +82,7 @@ from configs.version import __version__, BUILD_DATE, GIT_HASH, GIT_BRANCH
 #from blueprints.main import main_bp
 #from blueprints.attachment import attachment_bp
 #from blueprints.log_analysis import log_bp
-from blueprints import automation_bp, main_bp, llm_bp, download_bp, analysis_etl_bp, bsod_bp, log_parser_bp, log_chatbot_bp, bt_chatbot_bp, nw_analysis_bp, feedback_bp, handsfree_bp, check_ips_bp, linux_chatbot_bp, generic_chatbot_bp # , attachment_bp, log_bp,
+from blueprints import automation_bp, main_bp, llm_bp, download_bp, analysis_etl_bp, bsod_bp, log_parser_bp, log_chatbot_bp, bt_chatbot_bp, nw_analysis_bp, feedback_bp, handsfree_bp, check_ips_bp, linux_chatbot_bp, generic_chatbot_bp, download_driver_bp # , attachment_bp, log_bp,
 import blueprints.download.download_routes
 import blueprints.llm.llm_routes
 
@@ -277,6 +277,7 @@ def create_app():
     app.register_blueprint(feedback_bp)
     app.register_blueprint(handsfree_bp)
     app.register_blueprint(check_ips_bp)
+    app.register_blueprint(download_driver_bp)
 
     # Register socketio
     blueprints.download.download_routes.register_socketio_handlers(socketio)
@@ -307,6 +308,7 @@ if __name__ == "__main__":
     parser.add_argument('--silent-mode', action='store_true', default=False, help='Disable auto-opening analysis windows (TextAnalysisTool / Explorer) after parsing.')
     parser.add_argument('--sendto-token', type=str, default=None, help='SendTo security token (auto-set by shortcut, not for manual use).')
     parser.add_argument('--handsfree', action='store_true', help='Open the Handsfree review dashboard instead of the home page.')
+    parser.add_argument('--download-driver', action='store_true', help='Open the Driver Download page instead of the home page.')
     parser.add_argument('--handsfree-role', choices=('client', 'server'), default=None,
                         help="Handsfree (Beacon) role of this machine: 'client' (default) reviews and approves drafts; "
                              "'server' also runs the scheduled analysis rounds from the Beacon page. "
@@ -321,6 +323,8 @@ if __name__ == "__main__":
         handsfree_role = 'client'
     # The server machine lives on the Beacon page: open it unless told otherwise.
     home_path = '/handsfree/' if (args.handsfree or handsfree_role == 'server') else '/'
+    if args.download_driver:
+        home_path = '/download_driver/'
     startup_path = _build_startup_path(args.input_paths, sendto_token=args.sendto_token,
                                        default=home_path)
     from configs.global_configs import app_config

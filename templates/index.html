@@ -1311,7 +1311,12 @@
             }
         }
 
-        .home-card .chatbot-shortcut-links { display: block; text-align: left; }
+        .home-card .chatbot-shortcut-links {
+            display: block;
+            position: relative;
+            min-width: 0;
+            text-align: left;
+        }
         .chatbot-shortcut-primary {
             display: grid;
             grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1321,15 +1326,16 @@
         .home-card .chatbot-shortcut-primary > .chatbot-tech-btn {
             width: 100%;
             min-width: 0;
+            min-height: 38px;
             padding: 6px 8px;
             justify-content: center;
             font-size: 12px;
             white-space: nowrap;
+            box-sizing: border-box;
         }
         .home-card .chatbot-shortcut-primary > .chatbot-log-analysis-trigger {
             width: 100%;
             min-width: 0;
-            min-height: 38px;
             cursor: pointer;
             font-family: inherit;
             font-size: 13px;
@@ -1341,23 +1347,46 @@
             outline-offset: 3px;
         }
         .chatbot-log-analysis-options {
+            position: absolute;
+            z-index: 20;
+            top: calc(100% + 2px);
+            left: 0;
+            width: 100%;
             display: grid;
             grid-template-rows: 0fr;
             opacity: 0;
             transform: translateY(-5px);
             transition: grid-template-rows .24s cubic-bezier(.2, .8, .2, 1), opacity .16s ease, transform .24s cubic-bezier(.2, .8, .2, 1);
         }
-        .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-options {
+        .chatbot-shortcut-links.is-menu-open .chatbot-log-analysis-options {
             grid-template-rows: 1fr;
             opacity: 1;
             transform: translateY(0);
         }
         .chatbot-log-analysis-options-inner { min-height: 0; overflow: hidden; }
+        .chatbot-log-analysis-grid[hidden] { display: none; }
         .chatbot-log-analysis-grid {
             display: grid;
-            grid-template-columns: repeat(4, minmax(0, 1fr));
+            grid-template-columns: repeat(6, minmax(0, 55px));
+            justify-content: center;
+            justify-items: stretch;
             gap: 6px;
             padding-top: 10px;
+        }
+        .chatbot-log-analysis-grid .shortcut-action-wifi,
+        .chatbot-log-analysis-grid .shortcut-action-bluetooth,
+        .chatbot-log-analysis-grid .shortcut-action-linux {
+            grid-column: span 2;
+        }
+        .chatbot-log-analysis-grid .shortcut-action-generic {
+            grid-column: span 2;
+        }
+        .chatbot-tools-grid .chatbot-tech-btn { grid-column: 3 / span 2; }
+        .chatbot-log-analysis-row {
+            grid-column: 1 / -1;
+            display: flex;
+            justify-content: center;
+            gap: 6px;
         }
         .chatbot-log-analysis-grid .chatbot-tech-btn {
             width: 100%;
@@ -1365,8 +1394,16 @@
             min-height: 38px;
             gap: 4px;
             padding: 6px;
-            font-size: 11px;
+            font-size: 13px;
             white-space: nowrap;
+        }
+        .chatbot-log-analysis-row .shortcut-action-generic {
+            width: 116px;
+        }
+        .chatbot-log-analysis-grid .shortcut-action-network {
+            justify-self: center;
+            width: auto;
+            padding-inline: 12px;
         }
         .chatbot-log-analysis-grid .chatbot-tech-btn::before { display: none; }
         .chatbot-log-analysis-grid .chatbot-tech-btn,
@@ -1376,13 +1413,14 @@
             transform: translateY(-4px);
             transition: opacity .16s ease, transform .2s ease;
         }
-        .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn {
+        .chatbot-shortcut-links.is-menu-open .chatbot-log-analysis-grid .chatbot-tech-btn {
             opacity: 1;
             transform: translateY(0);
         }
-        .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(2) { transition-delay: .03s; }
-        .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(3) { transition-delay: .06s; }
-        .chatbot-shortcut-links.is-log-analysis-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(4) { transition-delay: .09s; }
+        .chatbot-shortcut-links.is-menu-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(2) { transition-delay: .03s; }
+        .chatbot-shortcut-links.is-menu-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(3) { transition-delay: .06s; }
+        .chatbot-shortcut-links.is-menu-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(4) { transition-delay: .09s; }
+        .chatbot-shortcut-links.is-menu-open .chatbot-log-analysis-grid .chatbot-tech-btn:nth-child(5) { transition-delay: .12s; }
         .chatbot-log-analysis-grid .shortcut-action-wifi {
             --action-bg: #4e7773;
             --action-hover: #3f6562;
@@ -1403,6 +1441,13 @@
             --action-hover: #505561;
             --action-shadow: rgba(105, 109, 122, .22);
         }
+        .chatbot-log-analysis-grid .shortcut-action-network {
+            --action-bg: #f7d0cb;
+            --action-hover: #edb9b3;
+            --action-shadow: rgba(80, 46, 51, .18);
+            --action-text: #502e33;
+            gap: 8px;
+        }
         .chatbot-log-analysis-grid .chatbot-tech-btn {
             border-color: var(--action-hover);
             color: #fff;
@@ -1416,25 +1461,31 @@
             background: var(--action-hover);
             box-shadow: 0 8px 18px var(--action-shadow), inset 0 1px 0 rgba(255, 255, 255, .24);
         }
-        #chatbot-shortcut-links .chatbot-log-analysis-trigger,
-        #chatbot-shortcut-links .chatbot-shortcut-primary > a {
+        .chatbot-log-analysis-grid .shortcut-action-network,
+        .chatbot-log-analysis-grid .shortcut-action-network:hover {
+            border-color: #edb9b3;
+            color: #502e33;
+        }
+        #chatbot-shortcut-links .chatbot-log-analysis-trigger {
             border-color: #2869aa;
             color: #fff;
             background: linear-gradient(110deg, #347fc4, #2869aa);
             background-size: 200% auto;
             box-shadow: 0 3px 9px rgba(40, 105, 170, .2);
         }
-        #chatbot-shortcut-links .chatbot-log-analysis-trigger:hover,
-        #chatbot-shortcut-links .chatbot-shortcut-primary > a:hover {
+        #chatbot-shortcut-links .chatbot-log-analysis-trigger:hover {
             border-color: #20588f;
             color: #fff;
             background: linear-gradient(115deg, #286eae, #20588f);
             box-shadow: 0 5px 14px rgba(40, 105, 170, .26);
         }
-        #chatbot-log-analysis-trigger .shortcut-icon,
-        #chatbot-shortcut-links .chatbot-shortcut-primary > a .shortcut-icon,
+        #chatbot-shortcut-links .chatbot-log-analysis-trigger .shortcut-icon,
         .chatbot-log-analysis-grid .shortcut-icon { filter: brightness(0) invert(1); }
+        .chatbot-log-analysis-grid .shortcut-action-network .shortcut-icon {
+            filter: brightness(0) saturate(100%) invert(18%) sepia(10%) saturate(1495%) hue-rotate(300deg) brightness(91%) contrast(87%);
+        }
         .home-analysis-unframed .chatbot-log-analysis-grid .chatbot-tech-btn:hover .shortcut-icon { filter: brightness(0) invert(1); }
+        .home-analysis-unframed .chatbot-log-analysis-grid .shortcut-action-network:hover .shortcut-icon { filter: brightness(0) saturate(100%) invert(18%) sepia(10%) saturate(1495%) hue-rotate(300deg) brightness(91%) contrast(87%); }
         @media (prefers-reduced-motion: reduce) {
             .chatbot-log-analysis-options,
             .chatbot-log-analysis-grid .chatbot-tech-btn { transition: none; transform: none; }
@@ -1636,22 +1687,31 @@
 
     <!-- 🤖 Log Chatbot shortcut -->
     <div id="chatbot-shortcut-section" class="chatbot-shortcut-section">
-        <div class="chatbot-shortcut-caption">Already got logs?  Try these</div>
+        <div class="chatbot-shortcut-caption">Already got logs or need other tools?  Try these</div>
         <div id="chatbot-shortcut-links" class="chatbot-shortcut-links">
             <div class="chatbot-shortcut-primary">
-                <button type="button" class="chatbot-tech-btn chatbot-log-analysis-trigger" id="chatbot-log-analysis-trigger" aria-expanded="false" aria-controls="chatbot-log-analysis-options">
+                <button type="button" class="chatbot-tech-btn chatbot-log-analysis-trigger" id="chatbot-log-analysis-trigger" data-menu-trigger="log" aria-expanded="false" aria-controls="chatbot-shortcut-options">
                     <img src="{{ url_for('static', filename='lucide-file-text.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">
                     <span>Log Analysis</span>
                 </button>
-                <a href="/nw_analysis/" class="chatbot-tech-btn"><img src="{{ url_for('static', filename='lucide-network.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Network Experience</a>
+                <button type="button" class="chatbot-tech-btn chatbot-log-analysis-trigger" id="tools-trigger" data-menu-trigger="tools" aria-expanded="false" aria-controls="chatbot-shortcut-options">
+                    <img src="{{ url_for('static', filename='lucide-wrench.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">
+                    <span>Tools</span>
+                </button>
             </div>
-            <div id="chatbot-log-analysis-options" class="chatbot-log-analysis-options" aria-hidden="true" inert>
+            <div id="chatbot-shortcut-options" class="chatbot-log-analysis-options" aria-hidden="true" inert>
                 <div class="chatbot-log-analysis-options-inner">
-                    <div class="chatbot-log-analysis-grid">
+                    <div class="chatbot-log-analysis-grid" data-menu-content="log" hidden>
                         <a href="/log_chatbot/" class="chatbot-tech-btn shortcut-action-wifi" aria-label="Wi-Fi Log Analysis" title="Wi-Fi Log Analysis"><img src="{{ url_for('static', filename='lucide-wifi.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Wi-Fi</a>
                         <a href="/bt_chatbot/" class="chatbot-tech-btn shortcut-action-bluetooth" aria-label="Bluetooth Log Analysis" title="Bluetooth Log Analysis"><img src="{{ url_for('static', filename='lucide-bluetooth.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Bluetooth</a>
                         <a href="/linux_chatbot/" class="chatbot-tech-btn shortcut-action-linux" aria-label="Linux Log Analysis" title="Linux Log Analysis"><img src="{{ url_for('static', filename='lucide-file-text.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Linux</a>
-                        <a href="/generic_chatbot/" class="chatbot-tech-btn shortcut-action-generic" aria-label="Generic Log Analysis" title="Generic Log Analysis"><img src="{{ url_for('static', filename='lucide-file-text.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Generic</a>
+                        <div class="chatbot-log-analysis-row">
+                            <a href="/generic_chatbot/" class="chatbot-tech-btn shortcut-action-generic" aria-label="Generic Log Analysis" title="Generic Log Analysis"><img src="{{ url_for('static', filename='lucide-file-text.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Generic</a>
+                            <a href="/nw_analysis/" class="chatbot-tech-btn shortcut-action-network" aria-label="Network Experience"><img src="{{ url_for('static', filename='lucide-network.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Network Experience</a>
+                        </div>
+                    </div>
+                    <div class="chatbot-log-analysis-grid chatbot-tools-grid" data-menu-content="tools" hidden>
+                        <a href="{{ url_for('download_driver.index') }}" class="chatbot-tech-btn shortcut-action-generic" title="Open Upuaut"><img src="{{ url_for('static', filename='anubis.svg') }}" class="shortcut-icon" alt="" aria-hidden="true">Upuaut</a>
                     </div>
                 </div>
             </div>
@@ -2362,78 +2422,86 @@
     <script>
         (() => {
             const shortcutGroup = document.getElementById('chatbot-shortcut-links');
-            const trigger = document.getElementById('chatbot-log-analysis-trigger');
-            const options = document.getElementById('chatbot-log-analysis-options');
-            if (!shortcutGroup || !trigger || !options) {
+            const triggers = shortcutGroup?.querySelectorAll('[data-menu-trigger]');
+            const options = document.getElementById('chatbot-shortcut-options');
+            const menus = options?.querySelectorAll('[data-menu-content]');
+            if (!shortcutGroup || !triggers?.length || !options || !menus?.length) {
                 return;
             }
 
             let escapeDismissed = false;
             let lastPointerType = '';
 
-            const setOptionsOpen = (isOpen) => {
-                if ((trigger.getAttribute('aria-expanded') === 'true') === isOpen) {
-                    return;
-                }
-
-                shortcutGroup.classList.toggle('is-log-analysis-open', isOpen);
-                trigger.setAttribute('aria-expanded', String(isOpen));
+            const setOptionsOpen = (activeMenu) => {
+                const isOpen = Boolean(activeMenu);
+                shortcutGroup.classList.toggle('is-menu-open', isOpen);
                 options.setAttribute('aria-hidden', String(!isOpen));
                 options.inert = !isOpen;
+                triggers.forEach((trigger) => {
+                    trigger.setAttribute('aria-expanded', String(isOpen && trigger.dataset.menuTrigger === activeMenu));
+                });
+                menus.forEach((menu) => {
+                    menu.hidden = !isOpen || menu.dataset.menuContent !== activeMenu;
+                });
             };
 
-            trigger.addEventListener('pointerenter', (event) => {
-                if (event.pointerType === 'mouse') {
-                    setOptionsOpen(true);
-                }
+            triggers.forEach((trigger) => {
+                trigger.addEventListener('pointerenter', (event) => {
+                    if (event.pointerType === 'mouse') {
+                        setOptionsOpen(trigger.dataset.menuTrigger);
+                    }
+                });
+
+                trigger.addEventListener('pointerdown', (event) => {
+                    lastPointerType = event.pointerType;
+                });
+
+                trigger.addEventListener('click', (event) => {
+                    const menu = trigger.dataset.menuTrigger;
+                    const isOpen = trigger.getAttribute('aria-expanded') === 'true';
+                    if (event.detail > 0 && lastPointerType === 'mouse') {
+                        setOptionsOpen(menu);
+                    } else {
+                        setOptionsOpen(isOpen ? '' : menu);
+                    }
+                    lastPointerType = '';
+                });
             });
 
             shortcutGroup.addEventListener('pointerleave', (event) => {
                 if (event.pointerType === 'mouse' && !shortcutGroup.contains(document.activeElement)) {
-                    setOptionsOpen(false);
+                    setOptionsOpen('');
                 }
             });
 
             shortcutGroup.addEventListener('focusin', (event) => {
-                if (event.target === trigger && !escapeDismissed) {
-                    setOptionsOpen(true);
+                const trigger = event.target.closest('[data-menu-trigger]');
+                if (trigger && !escapeDismissed) {
+                    setOptionsOpen(trigger.dataset.menuTrigger);
                 }
             });
 
             shortcutGroup.addEventListener('focusout', (event) => {
                 if (!shortcutGroup.contains(event.relatedTarget)) {
                     escapeDismissed = false;
-                    setOptionsOpen(false);
+                    setOptionsOpen('');
                 }
-            });
-
-            trigger.addEventListener('pointerdown', (event) => {
-                lastPointerType = event.pointerType;
-            });
-
-            trigger.addEventListener('click', (event) => {
-                const isOpen = trigger.getAttribute('aria-expanded') === 'true';
-                if (event.detail > 0 && lastPointerType === 'mouse') {
-                    setOptionsOpen(true);
-                } else {
-                    setOptionsOpen(!isOpen);
-                }
-                lastPointerType = '';
             });
 
             shortcutGroup.addEventListener('keydown', (event) => {
-                if (event.key === 'Escape' && trigger.getAttribute('aria-expanded') === 'true') {
+                if (event.key === 'Escape' && shortcutGroup.classList.contains('is-menu-open')) {
                     event.preventDefault();
                     escapeDismissed = true;
-                    setOptionsOpen(false);
-                    trigger.focus();
+                    const activeTrigger = Array.from(triggers).find((trigger) => trigger.getAttribute('aria-expanded') === 'true');
+                    setOptionsOpen('');
+                    activeTrigger?.focus();
                 }
             });
 
             document.addEventListener('pointerdown', (event) => {
                 if (!shortcutGroup.contains(event.target)) {
                     escapeDismissed = false;
-                    setOptionsOpen(false);
+                    setOptionsOpen('');
                 }
             });
         })();

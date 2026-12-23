@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from services import anubis_share
+from services.download_driver import anubis_share
 
 
 class FakeWinError(Exception):

@@ -1,8 +1,6 @@
 import os
 
-from services import anubis_share
-
-from . import archive, compression, config
+from . import anubis_share, archive, compression, config
 from .models import ArchiveFields, JobRequest, JobResult, PreparedJob, Progress, ValidationError
 
 

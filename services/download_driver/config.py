@@ -4,7 +4,7 @@ import re
 import threading
 import time
 
-from services import anubis_share
+from . import anubis_share
 
 VERSION = "1.3.1"
 ZIP_COMPRESSLEVEL = 1

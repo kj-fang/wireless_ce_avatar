@@ -28,7 +28,7 @@ import requests
 import urllib3
 
 from configs.global_configs import app_config
-from services import anubis_share
+from services.download_driver import anubis_share
 from services.etl_parser.tool_cache import ensure_tool
 
 

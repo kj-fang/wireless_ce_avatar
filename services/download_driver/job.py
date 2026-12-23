@@ -133,7 +133,7 @@ def run(job: PreparedJob, zip_path, on_progress=None) -> JobResult:
         return JobResult(None, 0, True, False, "", scan_errors)
 
     notify(Progress("zip", 0, total_files))
-    compression.write_zip(
+    zip_path = compression.write_zip(
         eligible_files, job.target_path, zip_path,
         lambda idx, path: notify(Progress("zip", idx, total_files, path)))
 

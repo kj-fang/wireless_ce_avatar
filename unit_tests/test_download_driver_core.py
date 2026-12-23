@@ -61,6 +61,21 @@ class RunTests(CoreTestCase):
         assert set(zipfile.ZipFile(zip_path).namelist()) == {"a.txt"}
         assert job_zip_names(inbox)[1][0] == {"ticket.json", "B.PDB", "d.Pdb"}
 
+    def test_a_zip_that_appears_during_compression_is_not_overwritten(self):
+        target = self.make_tree("t", {"a.txt": b"1"})
+        zip_path = self.tmp_path / "out.zip"
+
+        def other_download_creates_it(progress):
+            if progress.stage == "zip" and progress.current == 0:
+                zip_path.write_bytes(b"customer package")
+
+        result = core.run(PreparedJob(target, "x.zip"), str(zip_path), other_download_creates_it)
+
+        assert zip_path.read_bytes() == b"customer package"
+        assert result.zip_path == str(self.tmp_path / "out (1).zip")
+        assert set(zipfile.ZipFile(result.zip_path).namelist()) == {"a.txt"}
+        assert not os.path.exists(str(zip_path) + ".tmp")
+
     def test_archive_not_requested(self):
         inbox = self.make_inbox()
         target = self.make_tree("t", {"a.txt": b"1", "b.pdb": b"3"})
@@ -386,6 +401,18 @@ class InboxConfigTests(DDTestCase):
             started = time.monotonic()
             assert config._load_share_config(timeout=0.1) == {}
             assert time.monotonic() - started < 0.8
+
+    def test_signing_in_cannot_push_the_read_past_the_one_deadline(self):
+        def slow_sign_in():
+            time.sleep(1.0)
+            return True
+        reads = mock.Mock(return_value={})
+        with mock.patch.object(config, "_read_all_dirs", reads), \
+                mock.patch.object(config.anubis_share, "connect", slow_sign_in):
+            started = time.monotonic()
+            assert config._load_share_config(timeout=0.2) == {}
+            assert time.monotonic() - started < 0.8
+        assert reads.call_count == 1
 
     def test_a_refused_share_is_read_again_after_signing_in(self):
         reads = mock.Mock(side_effect=[{}, {"anubis_inbox": r"\\server\in"}])

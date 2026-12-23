@@ -5,10 +5,17 @@
   let pollTimer = null;
 
   async function api(path, options = {}) {
-    const response = await fetch(cfg.base_url + path, {
-      ...options,
-      headers: { "X-DD-Token": token, "Content-Type": "application/json" },
-    });
+    let response;
+    try {
+      response = await fetch(cfg.base_url + path, {
+        ...options,
+        headers: { "X-DD-Token": token, "Content-Type": "application/json" },
+      });
+    } catch (e) {
+      // Network-level failure: callers get the same shape as an HTTP error, so they restore their controls.
+      return { ok: false, status: 0, body: {
+        title: "Connection Error", message: "Cannot reach Avatar. Check that it is still running.", severity: "error" } };
+    }
     let body = null;
     try { body = await response.json(); } catch (e) { /* non-JSON error body */ }
     return { ok: response.ok, status: response.status, body };

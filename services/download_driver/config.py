@@ -56,10 +56,20 @@ def _read_all_dirs(timeout):
 
 
 def _load_share_config(timeout: float = SHARE_CONFIG_TIMEOUT) -> dict:
-    found = _read_all_dirs(timeout)
-    if not found and anubis_share.connect():
-        found = _read_all_dirs(timeout)
-    return found
+    """Read the shared config, signing in to the share if refused; one deadline covers reads and sign-in together."""
+    deadline = time.monotonic() + timeout
+    outcome = {}
+
+    def sequence():
+        found = _read_all_dirs(max(0.0, deadline - time.monotonic()))
+        if not found and anubis_share.connect():
+            found = _read_all_dirs(max(0.0, deadline - time.monotonic()))
+        outcome["found"] = found
+
+    worker = threading.Thread(target=sequence, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return dict(outcome.get("found") or {})
 
 
 # Precedence: env var (per-machine override) > shared config file (team-wide,

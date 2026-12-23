@@ -26,8 +26,23 @@ def scan_files(target_path, on_file=None):
     return eligible_files, pdb_files, scan_errors
 
 
+def _publish(tmp_path, dest):
+    """Move tmp_path to dest without replacing a file that appeared meanwhile; on a clash use " (1)", " (2)", ..."""
+    stem, ext = os.path.splitext(dest)
+    candidate, n = dest, 0
+    while True:
+        try:
+            os.rename(tmp_path, candidate)  # unlike os.replace, fails if candidate exists
+            return candidate
+        except FileExistsError:
+            n += 1
+            candidate = f"{stem} ({n}){ext}"
+
+
 def write_zip(files, target_path, zip_path, on_file=None):
-    """Write files into zip_path via a temp name, so a failure never leaves a truncated .zip."""
+    """Write files into zip_path via a temp name, so a failure never leaves a truncated .zip.
+
+    Returns the path actually written: zip_path, or a numbered name if that file appeared meanwhile."""
     tmp_zip = zip_path + ".tmp"
     try:
         with zipfile.ZipFile(tmp_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=config.ZIP_COMPRESSLEVEL) as zipf:
@@ -35,7 +50,7 @@ def write_zip(files, target_path, zip_path, on_file=None):
                 zipf.write(file_path, os.path.relpath(file_path, target_path))
                 if on_file:
                     on_file(idx, file_path)
-        os.replace(tmp_zip, zip_path)
+        return _publish(tmp_zip, zip_path)
     except BaseException:
         try:
             os.remove(tmp_zip)

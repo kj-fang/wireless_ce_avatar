@@ -5,7 +5,11 @@ Stdlib-only (zipfile + ElementTree) so neither the converter nor the app
 needs openpyxl. Run whenever the team revs the checklist, commit the diff:
 
     python -m services.handsfree.checklist_convert "<path to checklist.xlsx>" \
-        [-o services/handsfree/checklist_data/debug_checklist.json]
+        [--radio wifi|bt] [-o <out.json>]
+
+--radio bt writes checklist_data/bt_debug_checklist.json from the
+"Intel_Windows_Bluetooth_SW_Issue_Debugging_Checklist" workbook and skips
+the Wi-Fi-only item policy (_apply_item_policy).
 
 The xlsx itself is NOT committed; services/handsfree/checklist_data/debug_checklist.json
 is the runtime source of truth (see services/handsfree/checklist.py).
@@ -146,13 +150,19 @@ def _parse_domain(rows: list[dict]) -> dict:
     section = None
     cols: Optional[dict] = None              # set => sub-category table
     cur_subcat = ""
+    flat_example_col = "C"
     for r in rows:
         a = r.get("A", "")
+        if a.startswith("<<"):              # "<< Back to Main" navigation link
+            continue
         key = _SECTION_NAMES.get(a.lower()) if a else None
         if key:
-            section, cols, cur_subcat = key, None, ""
+            section, cols, cur_subcat, flat_example_col = key, None, "", "C"
             continue
         if a.lower() == "check items":
+            # BT tabs put a "Customer Feedback" column in C, pushing the hint to D.
+            flat_example_col = next((col for col, v in r.items()
+                                     if "example" in v.lower()), "C")
             continue
         header = _table_header(r)
         if header:
@@ -163,10 +173,18 @@ def _parse_domain(rows: list[dict]) -> dict:
                 d["notes"].append(a)
             continue
         if cols:
+            if a.lower().startswith("note:"):
+                d[section].append({"item": a, "example": "", "subcat": cur_subcat})
+                continue
             if a:                            # new sub-category
-                cur_subcat = a
-                d["subcategories"].setdefault(
-                    a, r.get(cols["desc"], "") if cols["desc"] else "")
+                desc = r.get(cols["desc"], "") if cols["desc"] else ""
+                name = a
+                # Same name, different description (BT PLDR: Core vs Product
+                # Reset) would merge two item lists — keep them apart.
+                if desc and d["subcategories"].get(name, desc) != desc:
+                    name = f"{a} ({desc})"
+                cur_subcat = name
+                d["subcategories"].setdefault(name, desc)
             item = r.get(cols["item"], "")
             if item:
                 d[section].append({
@@ -174,7 +192,7 @@ def _parse_domain(rows: list[dict]) -> dict:
                     "example": r.get(cols["example"], "") if cols["example"] else "",
                     "subcat": cur_subcat})
         elif a:
-            d[section].append({"item": a, "example": r.get("C", "")})
+            d[section].append({"item": a, "example": r.get(flat_example_col, "")})
     for k in ("notes", "subcategories"):
         if not d[k]:
             del d[k]
@@ -200,7 +218,7 @@ def _apply_item_policy(data: dict) -> dict:
     return data
 
 
-def convert(xlsx_path: str) -> dict:
+def convert(xlsx_path: str, radio: str = "wifi") -> dict:
     sheets = _load_sheets(xlsx_path)
     by_name = {name: rows for name, rows in sheets}
     if "Main" not in by_name:
@@ -208,9 +226,9 @@ def convert(xlsx_path: str) -> dict:
     general, domain_desc = _parse_main(by_name["Main"])
 
     revision = ""
-    m = re.search(r"Rev(\d+[_\.]\d+)", Path(xlsx_path).name)
+    m = re.search(r"Rev(\d+)[_\.p](\d+)", Path(xlsx_path).name)
     if m:
-        revision = "Rev" + m.group(1).replace(".", "_")
+        revision = f"Rev{m.group(1)}_{m.group(2)}"
 
     domains: dict = {}
     for name, rows in sheets:
@@ -226,20 +244,28 @@ def convert(xlsx_path: str) -> dict:
         parsed["description"] = desc
         domains[name] = parsed
 
-    return _apply_item_policy({"revision": revision,
-                               "generated_from": Path(xlsx_path).name,
-                               "general_info": general,
-                               "domains": domains})
+    data = {"revision": revision,
+            "generated_from": Path(xlsx_path).name,
+            "general_info": general,
+            "domains": domains}
+    # The sniffer / OS-log policy is a Wi-Fi CE decision; the BT checklist
+    # already marks its sniffer and MSFT-tracing items optional.
+    return _apply_item_policy(data) if radio == "wifi" else data
+
+
+_DEFAULT_OUT = {"wifi": "debug_checklist.json", "bt": "bt_debug_checklist.json"}
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("xlsx")
-    ap.add_argument("-o", "--out",
-                    default=str(Path(__file__).parent / "checklist_data" / "debug_checklist.json"))
+    ap.add_argument("--radio", choices=sorted(_DEFAULT_OUT), default="wifi")
+    ap.add_argument("-o", "--out", default=None,
+                    help="default: checklist_data/debug_checklist.json (wifi) or "
+                         "checklist_data/bt_debug_checklist.json (bt)")
     args = ap.parse_args(argv)
-    data = convert(args.xlsx)
-    out = Path(args.out)
+    data = convert(args.xlsx, radio=args.radio)
+    out = Path(args.out or Path(__file__).parent / "checklist_data" / _DEFAULT_OUT[args.radio])
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
                    encoding="utf-8")

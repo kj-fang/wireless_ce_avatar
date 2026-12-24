@@ -1,0 +1,449 @@
+{
+  "revision": "Rev0_2",
+  "generated_from": "Intel_Windows_Bluetooth_SW_Issue_Debugging_Checklist_Rev0p2.xlsx",
+  "general_info": [
+    {
+      "item": "Is this a regression issue? If this issue did not happen previously, please specify the delta between passing and failing BKC. Also, check if the failure is observed by trying the passing driver in the same test environment.",
+      "example": "Example: Yes, the delta between passing and failing BKC: BIOS: 1.3 vs. 1.4 OS: Win10 vs. Win11 BT driver: 23.60 vs. 23.70 WiFi and iSST driver: old vs. new WRT version Is the failure observed on a passing driver in the same test environment?: Y/N"
+    },
+    {
+      "item": "Is the issue seen across platforms? Or only on a specific platform?",
+      "example": "It helps to understand if the issue is single-unit case."
+    },
+    {
+      "item": "What is the end-user impact?",
+      "example": "For example, does Bluetooth still work? Is the BT radio still listed in Device Manager / Settings?"
+    },
+    {
+      "item": "What is the reproduction rate?",
+      "example": "Example: 1/1000 cycles"
+    },
+    {
+      "item": "Provide clear issue reproduction steps.",
+      "example": "Repro steps shall be concise and precise."
+    },
+    {
+      "item": "Precise issue reproduction time for each log collected",
+      "example": "Reproduction system time shall be as accurate as possible."
+    },
+    {
+      "item": "Can the issue be replicated using the latest driver release?",
+      "example": "Always verify the issue using the latest Bluetooth® (and Wi-Fi) driver release."
+    },
+    {
+      "item": "Is the issue recoverable? How?",
+      "example": "Example: toggle BT off/on, disable/enable driver, warm boot, cold boot, G3"
+    },
+    {
+      "item": "Which BT peripheral(s) are involved? Provide model name and FW version.",
+      "example": "Example: LE HID, Classic or LE Audio Headset XYZ-100, FW 1.2.3 (BT 5.3, LE Audio capable)"
+    },
+    {
+      "item": "Does the issue happen only with a specific peripheral or a specific BT module?",
+      "example": "Example: Y/N - Try another brand/model of peripheral, and swap the BT/Wi-Fi module if possible"
+    },
+    {
+      "item": "Bluetooth® and Wi-Fi driver versions in use",
+      "example": "Example: BT 24.xx.x.x / Wi-Fi 24.xx.x.x (preferably from the same release package)"
+    },
+    {
+      "item": "What is the time zone configured on the DUT used for collecting logs?",
+      "example": "Example: (UTC+08:00) Taipei"
+    }
+  ],
+  "domains": {
+    "Audio": {
+      "required_log": [
+        {
+          "item": "WRT log (Preset = Hamal)",
+          "example": "Example: Y/N Hamal is the WRT preset for audio-related issues.",
+          "subcat": "No sound"
+        },
+        {
+          "item": "Audio log (captured by SSTDebugStudio)",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "No sound"
+        },
+        {
+          "item": "Air sniffer log (optional) - Ellisys Bluetooth Explorer, captured together with WRT",
+          "example": "Example: Y/N/NA Optional (most customers do not have Ellisys). If captured, the WRT log MUST be captured at the same time.",
+          "subcat": "No sound"
+        },
+        {
+          "item": "MSFT tracing log (optional) - captured by wpr.exe",
+          "example": "Example: Y/N/NA Generally used to prove/disprove that the issue is outside the Intel BT stack (e.g., OS/upper layer).",
+          "subcat": "No sound"
+        },
+        {
+          "item": "WRT log (Preset = Hamal)",
+          "example": "Example: Y/N Hamal is the WRT preset for audio-related issues.",
+          "subcat": "Audio glitch"
+        },
+        {
+          "item": "Audio log (captured by SSTDebugStudio)",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "Audio glitch"
+        },
+        {
+          "item": "Air sniffer log (optional) - Ellisys Bluetooth Explorer, captured together with WRT",
+          "example": "Example: Y/N/NA Optional (most customers do not have Ellisys). If captured, the WRT log MUST be captured at the same time.",
+          "subcat": "Audio glitch"
+        },
+        {
+          "item": "MSFT tracing log (optional) - captured by wpr.exe",
+          "example": "Example: Y/N/NA Generally used to prove/disprove that the issue is outside the Intel BT stack (e.g., OS/upper layer).",
+          "subcat": "Audio glitch"
+        },
+        {
+          "item": "WRT log (Preset = Hamal)",
+          "example": "Example: Y/N Hamal is the WRT preset for audio-related issues.",
+          "subcat": "Lag"
+        },
+        {
+          "item": "Audio log (captured by SSTDebugStudio)",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "Lag"
+        },
+        {
+          "item": "Air sniffer log (optional) - Ellisys Bluetooth Explorer, captured together with WRT",
+          "example": "Example: Y/N/NA Optional (most customers do not have Ellisys). If captured, the WRT log MUST be captured at the same time.",
+          "subcat": "Lag"
+        },
+        {
+          "item": "MSFT tracing log (optional) - captured by wpr.exe",
+          "example": "Example: Y/N/NA Generally used to prove/disprove that the issue is outside the Intel BT stack (e.g., OS/upper layer).",
+          "subcat": "Lag"
+        },
+        {
+          "item": "Video of issue reproduction (recommended)",
+          "example": "Example: Y/N - helps show the observed delay",
+          "subcat": "Lag"
+        }
+      ],
+      "required_info": [
+        {
+          "item": "Is the issue on Classic audio or LE Audio?",
+          "example": "Example: Classic (A2DP) / Classic (HFP) / LE Audio"
+        },
+        {
+          "item": "Which profile / use case is active? Which codec?",
+          "example": "Example: A2DP music playback, SBC/AAC; HFP Teams call, mSBC; LE Audio LC3"
+        },
+        {
+          "item": "Headset / speaker model name and FW version",
+          "example": "Example: Headset XYZ-100, FW 1.2.3"
+        },
+        {
+          "item": "Application used during repro",
+          "example": "Example: Windows Media Player, Teams, YouTube on Edge"
+        },
+        {
+          "item": "Is Wi-Fi connected during repro? If yes, which band and what traffic?",
+          "example": "Example: Y, 2.4GHz ch6, file download. If issue is coex related, also refer to \"Coex\" tab"
+        }
+      ],
+      "initial_triage": [
+        {
+          "item": "Check to see if the issue happens with another brand/model of headset or speaker",
+          "example": "Clarify if the issue is dependent on a specific peripheral"
+        },
+        {
+          "item": "Check to see if the issue happens with Wi-Fi disabled (or Wi-Fi on 5GHz/6GHz)",
+          "example": "Helps clarify if the issue is related to BT/Wi-Fi coex"
+        },
+        {
+          "item": "Check to see if the issue happens with a wired / USB audio device",
+          "example": "Helps clarify if the issue is in the audio path rather than BT"
+        },
+        {
+          "item": "Check to see if the issue happens with another audio application",
+          "example": "Helps clarify if the issue is application-specific"
+        },
+        {
+          "item": "Note: For FW-related issues, Intel may request a further WRT capture with Preset = \"Gacrux\" (usually in the second run of log capture or later).",
+          "example": ""
+        }
+      ],
+      "subcategories": {
+        "No sound": "No audio output/input from the BT headset or speaker (Classic A2DP/HFP or LE Audio)",
+        "Audio glitch": "Choppy audio, stutter, dropouts, noise or distortion",
+        "Lag": "Audio latency, delay, or audio/video out of sync"
+      },
+      "description": "Audio issues on Classic (A2DP/HFP) and LE Audio, e.g.: * No sound * Audio glitch (choppy, stutter, noise) * Lag (audio latency / A-V out of sync)"
+    },
+    "HLK": {
+      "required_log": [
+        {
+          "item": "HLK log (test package / logs of failing job)",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "HLK"
+        },
+        {
+          "item": "WRT log (Preset = ENIF)",
+          "example": "Example: Y/N ENIF is the default WRT preset.",
+          "subcat": "HLK"
+        }
+      ],
+      "required_info": [
+        {
+          "item": "Failing HLK test name(s) and HLK version",
+          "example": "Example: \"Bluetooth LE Scanning Test\", WINSDK 10.0.22621.755, HLK Server & Controller info ."
+        },
+        {
+          "item": "OS build, BT driver and iSST driver version used",
+          "example": "Example: Win11 26100.xxxx, BT 23.xx"
+        },
+        {
+          "item": "BTP RN52, BM62 version",
+          "example": "Example: BTP v1.14.0,"
+        },
+        {
+          "item": "Errata or filter is used.",
+          "example": "Provide Errata number or filter info."
+        }
+      ],
+      "initial_triage": [
+        {
+          "item": "Check to see if the issue happens with older drivers",
+          "example": "Re-check with an old driver that has passed in the same test environment previously. This helps to confirm if the issue is related to the test setup."
+        },
+        {
+          "item": "Check to see if the issue happens in a clean environment/RF chamber",
+          "example": "Check to see if the issue is related to interference"
+        },
+        {
+          "item": "Check to see if the issue follows a specific BT module",
+          "example": "Check to see if the issue is dependent on a specific module"
+        },
+        {
+          "item": "Make sure all Errata are applied",
+          "example": "Example: Y/N"
+        },
+        {
+          "item": "Note: For FW-related issues, Intel may request a further WRT capture with Preset = \"Gacrux\" (usually in the second run of log capture or later).",
+          "example": ""
+        }
+      ],
+      "subcategories": {
+        "HLK": "Bluetooth® HLK test failure"
+      },
+      "description": "Bluetooth® HLK test failure"
+    },
+    "Connection": {
+      "required_log": [
+        {
+          "item": "WRT log (Preset = ENIF)",
+          "example": "Example: Y/N ENIF is the default WRT preset.",
+          "subcat": "Connection (Classic ACL / ACL_LE)"
+        },
+        {
+          "item": "Air sniffer log (optional) - Ellisys Bluetooth Explorer, captured together with WRT",
+          "example": "Example: Y/N/NA Optional (most customers do not have Ellisys). If captured, the WRT log MUST be captured at the same time.",
+          "subcat": "Connection (Classic ACL / ACL_LE)"
+        },
+        {
+          "item": "MSFT tracing log (optional) - captured by wpr.exe",
+          "example": "Example: Y/N/NA Generally used to prove/disprove that the issue is outside the Intel BT stack (e.g., OS/upper layer).",
+          "subcat": "Connection (Classic ACL / ACL_LE)"
+        }
+      ],
+      "required_info": [
+        {
+          "item": "Is the link Classic (ACL) or LE (ACL_LE)?",
+          "example": "Example: LE"
+        },
+        {
+          "item": "Peripheral type, model name and FW version",
+          "example": "Example: LE mouse ABC-1, FW 2.0"
+        },
+        {
+          "item": "When does the issue happen?",
+          "example": "Example: during pairing / first connection / after resume from Modern Standby / random during use"
+        }
+      ],
+      "initial_triage": [
+        {
+          "item": "Can any relevant errors be found in the System event log (BTHUSB / BTHPORT) around issue reproduction time?",
+          "example": "Example: Event ID xx found at 14:32"
+        },
+        {
+          "item": "Remove the device, re-pair, and check if the issue still happens",
+          "example": "Helps clarify if the issue is related to a stale pairing record"
+        },
+        {
+          "item": "Check to see if the issue happens with another peripheral of the same type",
+          "example": "Clarify if the issue is dependent on a specific peripheral"
+        },
+        {
+          "item": "Check to see if the issue happens with Wi-Fi disabled",
+          "example": "Helps clarify if the issue is related to BT/Wi-Fi coex"
+        },
+        {
+          "item": "Note: For FW-related issues, Intel may request a further WRT capture with Preset = \"Gacrux\" (usually in the second run of log capture or later).",
+          "example": ""
+        }
+      ],
+      "subcategories": {
+        "Connection (Classic ACL / ACL_LE)": "Typical connection issues can be one of the followings: * Pairing failure * Connection failure * Random disconnection * Reconnection failure (e.g., after S0ix / reboot)"
+      },
+      "description": "Connection issues on Classic (ACL) and LE (ACL_LE), e.g.: * Pairing failure * Connection failure * Random disconnection * Reconnection failure (e.g., after S0ix / reboot)"
+    },
+    "BSOD": {
+      "required_log": [
+        {
+          "item": "Memory dump includes WRT ibtusb or ibtpci trace (BSOD dump - kernel or complete memory dump)",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "BSOD"
+        }
+      ],
+      "required_info": [
+        {
+          "item": "In case BSOD does not point to BT, but is suspected to be BT related, check again by enabling verifier",
+          "example": "verifier is preferably enabled on all modules. If not, it shall be enabled on at least the Intel Bluetooth® driver modules"
+        },
+        {
+          "item": "Check if issue happens on clean OS",
+          "example": "This helps to determine if the issue is OS-related"
+        }
+      ],
+      "initial_triage": [],
+      "subcategories": {
+        "BSOD": "Blue screen pointing to (or suspected to be) Intel Bluetooth® driver"
+      },
+      "description": "BSOD issue"
+    },
+    "Coex": {
+      "required_log": [
+        {
+          "item": "WRT log (Preset = ENIF)",
+          "example": "Example: Y/N ENIF is the default WRT preset.",
+          "subcat": "Coex"
+        },
+        {
+          "item": "Air sniffer log (optional) - Ellisys Bluetooth Explorer, captured together with WRT",
+          "example": "Example: Y/N/NA Optional (most customers do not have Ellisys). If captured, the WRT log MUST be captured at the same time.",
+          "subcat": "Coex"
+        },
+        {
+          "item": "Note: For Wi-Fi-side symptoms (e.g., Wi-Fi throughput), also refer to the Performance tab of 740684 Intel Windows Wi-Fi SW Issue Debugging Checklist.",
+          "example": "",
+          "subcat": "Coex"
+        }
+      ],
+      "required_info": [
+        {
+          "item": "Wi-Fi band / channel / bandwidth during repro",
+          "example": "Example: 2.4GHz ch6 20MHz"
+        },
+        {
+          "item": "Wi-Fi traffic type during repro",
+          "example": "Example: Idle / web browsing / iperf UDP 300Mbps DL"
+        },
+        {
+          "item": "BT profile / use case active during repro",
+          "example": "Example: A2DP music + LE mouse"
+        }
+      ],
+      "initial_triage": [
+        {
+          "item": "Check to see if the issue happens with Wi-Fi disabled",
+          "example": "Confirms the issue is coex related"
+        },
+        {
+          "item": "Check to see if the issue happens with Wi-Fi on 5GHz / 6GHz",
+          "example": "Helps clarify if the issue is specific to 2.4GHz sharing"
+        },
+        {
+          "item": "Ensure BT and Wi-Fi drivers are from the same release package",
+          "example": "Mismatched releases may cause coex issues"
+        },
+        {
+          "item": "Check to see if the issue happens with another brand of BT device",
+          "example": "Clarify if issue is dependent on specific BT device"
+        },
+        {
+          "item": "Note: For FW-related issues, Intel may request a further WRT capture with Preset = \"Gacrux\" (usually in the second run of log capture or later).",
+          "example": ""
+        }
+      ],
+      "subcategories": {
+        "Coex": "BT/Wi-Fi coexistence issue, e.g.: * BT audio glitch or disconnection while Wi-Fi is active * Wi-Fi throughput drop while BT is active"
+      },
+      "description": "Bluetooth® / Wi-Fi coexistence issue, e.g. BT audio or connection degrades while Wi-Fi is active, or Wi-Fi throughput drops while BT is active"
+    },
+    "PLDR": {
+      "required_log": [
+        {
+          "item": "WRT log (Preset = ENIF)",
+          "example": "Example: Y/N ENIF is the default WRT preset.",
+          "subcat": "PLDR is not functional"
+        },
+        {
+          "item": "ibterverify.exe (execution -p -v -t log)",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "PLDR is not functional"
+        },
+        {
+          "item": "GPIO Configuration Report (generated by \"Intel GPIO Configuration Tool.exe\")",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "PLDR is not functional"
+        },
+        {
+          "item": "WRT log (Preset = Eltanin)",
+          "example": "Example: Y/N Capture Eltanin preset and WRT's product reset logs",
+          "subcat": "PLDR is not functional (Product Reset is not working as expected)"
+        },
+        {
+          "item": "WiFi Product reset through WRT",
+          "example": "Example: Y (included) /N (not included)",
+          "subcat": "PLDR is not functional (Product Reset is not working as expected)"
+        }
+      ],
+      "required_info": [],
+      "initial_triage": [
+        {
+          "item": "Check if all the mandatory internal DSM functions are implemented as defined in BIOS guideline (doc# 559910)",
+          "example": "Reference 559910_Intel_Connectivity_Platforms_BIOS_Guidelines"
+        },
+        {
+          "item": "Was the HW design reviewed by Intel?",
+          "example": "Example: Y/N"
+        },
+        {
+          "item": "Note: For FW-related issues, Intel may request a further WRT capture with Preset = \"Gacrux\" (usually in the second run of log capture or later).",
+          "example": ""
+        }
+      ],
+      "subcategories": {
+        "PLDR is not functional": "Core Reset is not working as expected",
+        "PLDR is not functional (Product Reset is not working as expected)": "Product Reset is not working as expected"
+      },
+      "description": "PLDR (Product Level Device Reset) related issue, e.g. core or product reset not working as expected, BT disappears / yellow bang after reset"
+    },
+    "Others": {
+      "required_log": [
+        {
+          "item": "WRT log (Preset = ENIF)",
+          "example": "Example: Y/N ENIF is the default WRT preset.",
+          "subcat": "Others"
+        },
+        {
+          "item": "MSFT tracing log (optional) - captured by wpr.exe",
+          "example": "Example: Y/N/NA Generally used to prove/disprove that the issue is outside the Intel BT stack (e.g., OS/upper layer).",
+          "subcat": "Others"
+        },
+        {
+          "item": "Note: For FW-related issues, Intel may request a further WRT capture with Preset = \"Gacrux\" (usually in the second run of log capture or later).",
+          "example": "",
+          "subcat": "Others"
+        }
+      ],
+      "required_info": [],
+      "initial_triage": [],
+      "subcategories": {
+        "Others": "Issue that does not belong to any other categories - capture the following logs for initial analysis"
+      },
+      "description": "Issue that does not belong to any of the above categories."
+    }
+  }
+}

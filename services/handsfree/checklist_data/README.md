@@ -17,6 +17,13 @@ committed — this JSON is the runtime source of truth.
    python -m services.handsfree.checklist_convert "<path to the xlsx>"
    ```
 
+   Bluetooth (`Intel_Windows_Bluetooth_SW_Issue_Debugging_Checklist_RevX_Y.xlsx`)
+   goes to its own file, `bt_debug_checklist.json`:
+
+   ```
+   python -m services.handsfree.checklist_convert "<path to the BT xlsx>" --radio bt
+   ```
+
 3. **Review** the diff: `git diff services/handsfree/checklist_data/`
 4. **Validate**: `PYTHONUTF8=1 python -m services.handsfree.smoke`
    (S12.* checks assert structure invariants; if your edit legitimately

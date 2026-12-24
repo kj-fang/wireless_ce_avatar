@@ -687,6 +687,15 @@ def smoke_runner(tmp: Path) -> None:
               and "check_case_info" not in down_stages and "download" not in down_stages,
               f"mode={down.mode} error={down.error!r} stages={down_stages} "
               f"reader calls={sum(1 for c in reader_calls if 'meticulous' in c)}")
+        d_down = compose(down)
+        check("S9.llm LLM outage: the stage table shows read_case_history FAILED (triage that "
+              "answered stays OK) and the draft has no customer-facing checklist or issue-time ask",
+              any(s.name == "read_case_history" and not s.ok and "case-reader" in s.detail
+                  for s in down.stages)
+              and all(s.ok for s in down.stages if s.name == "triage")
+              and CHECKLIST_TAG not in d_down["plain"]
+              and "exact date and time" not in d_down["plain"],
+              f"stages={[(s.name, s.ok, s.detail[:60]) for s in down.stages]}")
         back = r.analyze_case("01234567")
         check("S4.r2 the same case analyses normally once the reader answers again",
               back.mode != "error" and bool(back.case_reader.get("clean_description")),

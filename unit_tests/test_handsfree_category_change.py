@@ -861,6 +861,32 @@ class TestDraftUpdatesAreTransactions(_StoreCase):
         self.assertEqual(list(self.store.queue_dir.iterdir()), [])
 
 
+class TestABluetoothDraftUsesTheBluetoothChecklist(_StoreCase):
+    def _bt_draft(self):
+        return self._draft(self._analysis(
+            wifi_or_bt="bt", subject="Headset audio drops",
+            description="The Bluetooth headset audio drops every few minutes.",
+            issue_domain="Connection"))
+
+    def test_a_bluetooth_category_is_accepted_and_written_from_the_bt_checklist(self):
+        rec = self._bt_draft()
+
+        res = recategorize.change_category(rec["draft_id"], "Audio", "Lag", reviewer="Ann")
+
+        self.assertTrue(res["ok"] and res["changed"])
+        self.assertIn("=== Required Log (Audio — Lag) ===", res["draft"]["draft_plain"])
+        self.assertIn("WRT log (Preset = Hamal)",
+                      res["draft"]["analysis"]["domain_decision"]["required_logs"])
+
+    def test_a_wifi_only_category_is_refused_on_a_bluetooth_draft(self):
+        rec = self._bt_draft()
+
+        res = recategorize.change_category(rec["draft_id"], "Yellow Bang", reviewer="Ann")
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "unknown issue category: Yellow Bang")
+
+
 class TestChecklistPieces(unittest.TestCase):
     def _fills(self):
         return {"general_info": [{"item": "What is the reproduction rate?", "example": "",
@@ -918,6 +944,15 @@ class TestCategoryRoutes(BaseTestCase):
         yellow = next(c for c in cats if c["name"] == "Yellow Bang")
         self.assertEqual((yellow["ask"], yellow["subcategories"]), (False, []))
         self.assertTrue(yellow["description"])
+
+    def test_a_bluetooth_draft_gets_the_bluetooth_categories(self):
+        resp = self.client.get("/handsfree/categories?radio=bt")
+
+        self.assertEqual(resp.status_code, 200)
+        names = [c["name"] for c in resp.get_json()["categories"]]
+        self.assertEqual(names, checklist.domain_names("bt"))
+        self.assertIn("Audio", names)
+        self.assertNotIn("OEM Tools", names)
 
     @patch(f"{ROUTES}._signed_in_name", return_value="Ann Reviewer")
     @patch(f"{RECAT}.change_category")

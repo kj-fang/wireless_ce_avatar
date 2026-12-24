@@ -460,9 +460,9 @@ def issue_categories():
     """The issue categories (debug-checklist domains) and their
     sub-categories: what the draft panel offers when the reviewer corrects
     the category of a first response. Read from the checklist shipped with
-    the app - no share access."""
+    the app - no share access. ?radio=bt: the Bluetooth checklist's."""
     from services.handsfree import recategorize
-    return jsonify({"categories": recategorize.categories()})
+    return jsonify({"categories": recategorize.categories(request.args.get("radio", "wifi"))})
 
 
 @handsfree_bp.route("/queue/<draft_id>/category", methods=["POST"])

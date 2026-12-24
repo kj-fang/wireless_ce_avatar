@@ -2257,7 +2257,8 @@
   // Only the replies written from the category (first response / request for
   // logs or information) offer it, and only while they are still open.
   const CATEGORY_MODES = ['first_response', 'request_logs', 'request_info'];
-  let issueCategories = null;          // [{name, description, ask, subcategories}] once loaded
+  let issueCategories = null;          // [{name, description, ask, subcategories}] of the open draft's radio
+  const categoriesByRadio = {};        // 'wifi' | 'bt' -> that checklist's categories, once loaded
   let draftCategory = null;            // {draftId, domain, subcategory, suggested} of the open draft
   const rewritingDrafts = new Map();   // draft id -> the category its reply is being rewritten for
 
@@ -2277,12 +2278,14 @@
       + '… the text cannot be edited until it is done';
   }
 
-  async function loadIssueCategories() {
-    if (issueCategories) return issueCategories;
-    const r = await fetch('/handsfree/categories');
-    const j = await r.json();
-    issueCategories = j.categories || [];
-    return issueCategories;
+  async function loadIssueCategories(radio) {
+    const key = radio === 'bt' ? 'bt' : 'wifi';
+    if (!categoriesByRadio[key]) {
+      const r = await fetch('/handsfree/categories?radio=' + key);
+      const j = await r.json();
+      categoriesByRadio[key] = j.categories || [];
+    }
+    return categoriesByRadio[key];
   }
   function categoryByName(name) {
     return (issueCategories || []).find(c => c.name === name) || null;
@@ -2304,9 +2307,11 @@
     const open = d.status === 'pending_review' || d.status === 'post_failed';
     draftCategory = null;
     if (!CATEGORY_MODES.includes(d.mode) || !open) { row.style.display = 'none'; return; }
-    try { await loadIssueCategories(); }
+    let cats;
+    try { cats = await loadIssueCategories(a.wifi_or_bt); }
     catch (e) { row.style.display = 'none'; return; }
     if (currentDraftId !== d.draft_id) return;          // another draft was opened meanwhile
+    issueCategories = cats;
     draftCategory = {draftId: d.draft_id, domain: a.issue_domain || 'Others',
                      subcategory: a.issue_subcategory || '',
                      suggested: d.suggested_plain || d.draft_plain || ''};

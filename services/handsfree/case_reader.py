@@ -506,7 +506,8 @@ def read_case_history(llm, *, subject: str, description: str,
                       request_classification: Optional[dict] = None,
                       failure: Optional[dict] = None,
                       images: Optional[list] = None,
-                      image_use: Optional[dict] = None) -> Optional[dict]:
+                      image_use: Optional[dict] = None,
+                      radio: str = "wifi") -> Optional[dict]:
     """One LLM call. Returns the parsed reader dict, or None on any failure;
     the reason then goes into `failure["error"]` when the caller passes a
     dict, so the run can say why it stopped.
@@ -518,7 +519,7 @@ def read_case_history(llm, *, subject: str, description: str,
 
     from .checklist import load_checklist, resolve_domain
 
-    checklist = load_checklist()
+    checklist = load_checklist(radio)
     domains_block = "\n".join(
         f"    - {name}" + (f": {d.get('description', '')}" if d.get("description") else "")
         for name, d in checklist["domains"].items())
@@ -612,7 +613,7 @@ def read_case_history(llm, *, subject: str, description: str,
         "attachment_reason": str(res.get("attachment_reason") or ""),
         "reasoning": str(res.get("reasoning") or ""),
         "missing_info": missing,
-        "issue_domain": resolve_domain(res.get("issue_domain")),
+        "issue_domain": resolve_domain(res.get("issue_domain"), radio),
         "issue_subcategory": str(res.get("issue_subcategory") or "").strip(),
         # the driver the failure was seen on, x.y.z.w only ("latest" -> "")
         "driver_version": (lambda m: m.group(0) if m else "")(

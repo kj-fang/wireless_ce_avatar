@@ -284,7 +284,8 @@ _DOMAIN_SOURCE_LABELS = {"reader": "reader of the IPS thread",
                          "fallback": "fallback"}
 
 
-def _explain_domain(reader_domain: str, subcategory: str, issue_type: str) -> dict:
+def _explain_domain(reader_domain: str, subcategory: str, issue_type: str,
+                    radio: str = "wifi") -> dict:
     """_resolve_issue_domain, with its working shown: every candidate in
     priority order, its resolved domain, and which one won."""
     from .checklist import FALLBACK_DOMAIN, resolve_domain
@@ -292,7 +293,7 @@ def _explain_domain(reader_domain: str, subcategory: str, issue_type: str) -> di
     for source, raw in (("reader", reader_domain), ("ips_subcategory", subcategory),
                         ("triage", issue_type)):
         raw = str(raw or "").strip()
-        resolved = resolve_domain(raw) if raw else ""
+        resolved = resolve_domain(raw, radio) if raw else ""
         cands.append({"source": source, "label": _DOMAIN_SOURCE_LABELS[source],
                       "raw": raw, "resolved": resolved,
                       "specific": bool(resolved and resolved != FALLBACK_DOMAIN)})
@@ -303,12 +304,12 @@ def _explain_domain(reader_domain: str, subcategory: str, issue_type: str) -> di
             "winner_label": _DOMAIN_SOURCE_LABELS[winner["source"] if winner else "fallback"]}
 
 
-def _required_log_items(domain: str, subcat: str = "") -> list:
+def _required_log_items(domain: str, subcat: str = "", radio: str = "wifi") -> list:
     """The domain's required-log items (names) from the debug checklist,
     narrowed to the sub-category when one is known."""
     try:
         from .checklist import load_checklist, _entry_in_subcat
-        dom = (load_checklist().get("domains") or {}).get(domain) or {}
+        dom = (load_checklist(radio).get("domains") or {}).get(domain) or {}
         subs = list((dom.get("subcategories") or {}).keys())
         sub = subcat if subcat in subs else ""
         return [str(e.get("item") or "") for e in dom.get("required_log", [])
@@ -318,15 +319,15 @@ def _required_log_items(domain: str, subcat: str = "") -> list:
 
 
 def _resolve_issue_domain(reader_domain: str, subcategory: str,
-                          issue_type: str) -> str:
+                          issue_type: str, radio: str = "wifi") -> str:
     """Debug-checklist domain with graceful fallbacks: the reader's informed
     pick wins, but a fallback 'Others' never shadows a specific domain from
     the IPS subcategory (customer-selected, e.g. 'OEM Tools') or the triage
     issue type."""
     from .checklist import FALLBACK_DOMAIN, resolve_domain
     for cand in (reader_domain,
-                 resolve_domain(subcategory) if subcategory else "",
-                 resolve_domain(issue_type) if issue_type else ""):
+                 resolve_domain(subcategory, radio) if subcategory else "",
+                 resolve_domain(issue_type, radio) if issue_type else ""):
         if cand and cand != FALLBACK_DOMAIN:
             return cand
     return FALLBACK_DOMAIN
@@ -1059,8 +1060,9 @@ class HandsfreeRunner:
         # exact; BT-gated cases MUST get their domain here or the
         # first-response checklist falls to Others.
         analysis.issue_domain = _resolve_issue_domain(
-            "", analysis.subcategory, analysis.issue_type)
-        analysis.domain_decision = _explain_domain("", analysis.subcategory, analysis.issue_type)
+            "", analysis.subcategory, analysis.issue_type, analysis.wifi_or_bt)
+        analysis.domain_decision = _explain_domain("", analysis.subcategory, analysis.issue_type,
+                                                   analysis.wifi_or_bt)
         analysis.domain_decision["provisional"] = analysis.issue_domain
 
         # -- 2b. images embedded in comments (screenshots) ----------------------
@@ -1135,6 +1137,7 @@ class HandsfreeRunner:
                     failure=reader_failure,
                     images=pictures,
                     image_use=image_use,
+                    radio=analysis.wifi_or_bt,
                 )
                 if reader or attempt == 2:
                     break
@@ -1220,7 +1223,7 @@ class HandsfreeRunner:
         # (a reader "Others" never shadows a specific subcategory domain).
         analysis.issue_domain = _resolve_issue_domain(
             (analysis.case_reader or {}).get("issue_domain") or "",
-            analysis.subcategory, analysis.issue_type)
+            analysis.subcategory, analysis.issue_type, analysis.wifi_or_bt)
         # Sub-category (Connectivity -> Connectivity/Scan/Roaming, P2P ->
         # Connectivity/Performance): reader's raw pick, normalized/fallback-
         # resolved inside checklist.build_fills at compose time.
@@ -1229,12 +1232,13 @@ class HandsfreeRunner:
         provisional = (analysis.domain_decision or {}).get("provisional", "")
         analysis.domain_decision = _explain_domain(
             (analysis.case_reader or {}).get("issue_domain") or "",
-            analysis.subcategory, analysis.issue_type)
+            analysis.subcategory, analysis.issue_type, analysis.wifi_or_bt)
         analysis.domain_decision.update({
             "provisional": provisional,
             "subcategory_raw": analysis.issue_subcategory,
             "required_logs": _required_log_items(analysis.issue_domain,
-                                                 analysis.issue_subcategory)})
+                                                 analysis.issue_subcategory,
+                                                 analysis.wifi_or_bt)})
         self.progress("read_case_history",
                       f"issue category: {analysis.issue_domain} "
                       f"(from the {analysis.domain_decision['winner_label']})"
@@ -2653,17 +2657,20 @@ class HandsfreeRunner:
 
     def _build_agent(self, domain: str = "wifi"):
         """Fresh agent per case; borrows client/model/skills (and the ACE
-        runner, so learned playbooks apply) from the boot-time base agent."""
+        runner, so learned playbooks apply) from the boot-time base agent
+        of the same radio."""
         from configs.global_configs import app_config
         from services.chatbot.engine.system import WifiLogAgentSystem
 
-        base = getattr(app_config, "log_chatbot_agent", None)
-        llm = app_config.llm_helper
-        skills = getattr(base, "skills", None) or getattr(llm, "skills", None) or {}
+        wifi_base = getattr(app_config, "log_chatbot_agent", None)
+        base = wifi_base
         agent_cls = WifiLogAgentSystem
         if domain == "bt":
             from services.chatbot.engine.bluetooth import BtLogAgentSystem
             agent_cls = BtLogAgentSystem
+            base = getattr(app_config, "bt_chatbot_agent", None) or wifi_base
+        llm = app_config.llm_helper
+        skills = getattr(base, "skills", None) or getattr(llm, "skills", None) or {}
         agent = agent_cls(client=llm.client,
                           model=getattr(llm, "model", "gpt-4.1"),
                           skills=skills)

@@ -36,13 +36,14 @@ REVIEWER_SOURCE = "reviewer"
 BSOD_DOMAIN = "BSOD"
 
 
-def categories() -> list:
+def categories(radio: str = "wifi") -> list:
     """The categories a reviewer can choose from, in checklist order:
     [{name, description, ask, subcategories: [{name, description}]}].
     `ask`: with no sub-category picked the reply asks the customer which one
-    applies (OEM Tools: which tool)."""
+    applies (OEM Tools: which tool). `radio` "bt" lists the Bluetooth
+    checklist's categories."""
     out = []
-    for name, dom in (load_checklist().get("domains") or {}).items():
+    for name, dom in (load_checklist(radio).get("domains") or {}).items():
         out.append({
             "name": name,
             "description": str(dom.get("description") or ""),
@@ -144,7 +145,8 @@ def _domain_decision(analysis: CaseAnalysis, domain: str, subcategory: str,
     dd.update({"winner": domain, "winner_source": REVIEWER_SOURCE,
                "winner_label": "reviewer's correction",
                "subcategory_raw": subcategory,
-               "required_logs": _required_log_items(domain, subcategory),
+               "required_logs": _required_log_items(domain, subcategory,
+                                                   analysis.wifi_or_bt),
                "reviewer_change": dict(change)})
     return dd
 
@@ -169,9 +171,10 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
         return _refuse(f"this draft is already {rec.get('status')} — its text is not rewritten")
     domain = str(domain or "").strip()
     subcategory = str(subcategory or "").strip()
-    if domain not in (load_checklist().get("domains") or {}):
+    radio = str((rec.get("analysis") or {}).get("wifi_or_bt") or "")
+    if domain not in (load_checklist(radio).get("domains") or {}):
         return _refuse(f"unknown issue category: {domain or '(none)'}")
-    if subcategory and subcategory not in domain_subcategories(domain):
+    if subcategory and subcategory not in domain_subcategories(domain, radio):
         return _refuse(f"{domain} has no sub-category {subcategory!r}")
 
     analysis = _analysis_of(rec)

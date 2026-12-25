@@ -16,7 +16,10 @@ is the runtime source of truth (see services/handsfree/checklist.py).
 
 Sheet structure (verified against Rev1_0):
   * Main tab: "Step1" block rows = general-info questions (col B, example in
-    col D); "Step2" block rows = domain name (col B) + description (col C).
+    col D); "Step2" block rows = domain name (col B) + description (col C);
+    "Step3" block rows = log-capture rules (col B) -> "capture_rules".
+  * BT only: "Log Reference" tab (Log | Capture Tool | When / Notes | Used in
+    Tab(s)) -> "log_reference", rendered into BT request_logs drafts.
   * One tab per domain: sections delimited by col-A cells exactly equal to
     "Required Log" / "Required Info" / "Initial Triage"; items in col A with
     example hints in col C. "Check Items" header rows are skipped; preamble
@@ -92,10 +95,11 @@ def _load_sheets(path: str) -> list[tuple[str, list[dict]]]:
     return out
 
 
-def _parse_main(rows: list[dict]) -> tuple[list[dict], dict]:
-    """-> (general_info items, {domain_name: description})."""
+def _parse_main(rows: list[dict]) -> tuple[list[dict], dict, list[str]]:
+    """-> (general_info items, {domain_name: description}, Step-3 capture rules)."""
     general: list[dict] = []
     domains: dict = {}
+    rules: list[str] = []
     block = None
     for r in rows:
         a = r.get("A", "")
@@ -106,16 +110,41 @@ def _parse_main(rows: list[dict]) -> tuple[list[dict], dict]:
             block = "domains"
             continue
         if a.lower().startswith("step3"):
-            block = None
+            block = "rules"
             continue
         b = r.get("B", "")
+        if block == "rules":
+            # B = one rule ("General Rules" is the block title); a rule with no B
+            # sits in A (BT: "General Good Practice 1) ...").
+            rule = b or a
+            if rule and rule.lower() != "general rules":
+                rules.append(rule)
+            continue
         if not b or b.lower() == "check items":
             continue
         if block == "general":
             general.append({"item": b, "example": r.get("D", "")})
         elif block == "domains":
             domains[b] = r.get("C", "")
-    return general, domains
+    return general, domains, rules
+
+
+def _parse_log_reference(rows: list[dict]) -> list[dict]:
+    """BT 'Log Reference' tab: Log | Capture Tool | When / Notes | Used in Tab(s).
+    tabs ["*"] = any domain; "(optional)" / "(on request)" become flags."""
+    out: list[dict] = []
+    for r in rows:
+        log, tabs = r.get("A", ""), r.get("D", "")
+        if not log or not tabs or log.lower() == "log":
+            continue
+        low = tabs.lower()
+        names = re.sub(r"\((optional|on request)\)", "", tabs, flags=re.I)
+        names = [t.strip() for t in names.split(",") if t.strip()]
+        out.append({"log": log, "tool": r.get("B", ""), "when": r.get("C", ""),
+                    "tabs": ["*"] if names == ["Any"] else names,
+                    "optional": "(optional)" in low,
+                    "on_request": "(on request)" in low})
+    return out
 
 
 def _table_header(row: dict) -> Optional[dict]:
@@ -223,7 +252,7 @@ def convert(xlsx_path: str, radio: str = "wifi") -> dict:
     by_name = {name: rows for name, rows in sheets}
     if "Main" not in by_name:
         raise SystemExit("no 'Main' sheet — is this the debugging checklist?")
-    general, domain_desc = _parse_main(by_name["Main"])
+    general, domain_desc, capture_rules = _parse_main(by_name["Main"])
 
     revision = ""
     m = re.search(r"Rev(\d+)[_\.p](\d+)", Path(xlsx_path).name)
@@ -248,6 +277,10 @@ def convert(xlsx_path: str, radio: str = "wifi") -> dict:
             "generated_from": Path(xlsx_path).name,
             "general_info": general,
             "domains": domains}
+    # Customer log-capture guidance for request_logs drafts (BT workbook only so far).
+    if "Log Reference" in by_name:
+        data["log_reference"] = _parse_log_reference(by_name["Log Reference"])
+        data["capture_rules"] = capture_rules
     # The sniffer / OS-log policy is a Wi-Fi CE decision; the BT checklist
     # already marks its sniffer and MSFT-tracing items optional.
     return _apply_item_policy(data) if radio == "wifi" else data

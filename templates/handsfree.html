@@ -1911,7 +1911,8 @@
           `<td class="case-nbr">${caseLink(it.case_nbr, it.case_id)}` +
           `<span class="sub" title="${esc(it.created_at || '')}">${esc(createdText(it.created_at))}</span></td>` +
           `<td>${esc(it.owner_name || '—')}</td>` +
-          `<td class="subject" title="${esc(it.subject || '')}">${esc(it.skip_reason || 'skipped')}</td>` +
+          `<td class="subject" title="${esc(it.subject || '')}">${esc((it.subject || '').slice(0, 70))}` +
+          `<span class="sub">${esc(it.skip_reason || 'skipped')}</span></td>` +
           `<td><span class="pill">${esc(it.mode || '')}</span></td>` +
           `<td><span class="pill">skipped</span></td>` +
           `<td>—</td>` +

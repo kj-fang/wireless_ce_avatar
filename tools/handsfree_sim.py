@@ -374,4 +374,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # A cp1252 console or redirect cannot encode the arrows some modules print at import.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

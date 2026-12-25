@@ -893,10 +893,10 @@ class TestABluetoothDraftUsesTheBluetoothChecklist(_StoreCase):
     def test_a_wifi_only_category_is_refused_on_a_bluetooth_draft(self):
         rec = self._bt_draft()
 
-        res = recategorize.change_category(rec["draft_id"], "Yellow Bang", reviewer="Ann")
+        res = recategorize.change_category(rec["draft_id"], "WowLAN", reviewer="Ann")
 
         self.assertFalse(res["ok"])
-        self.assertEqual(res["error"], "unknown issue category: Yellow Bang")
+        self.assertEqual(res["error"], "unknown issue category: WowLAN")
 
 
 class TestChecklistPieces(unittest.TestCase):

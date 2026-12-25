@@ -59,6 +59,11 @@ _BT_DOMAIN_ALIASES = {
     "core reset": "PLDR",
     "product reset": "PLDR",
     "blue screen": "BSOD",
+    # "Yellow Bang" tab added in BT checklist Rev0p3.
+    "yb": "Yellow Bang",
+    "yb/lost": "Yellow Bang",
+    "device lost": "Yellow Bang",
+    "yellow mark": "Yellow Bang",
 }
 
 

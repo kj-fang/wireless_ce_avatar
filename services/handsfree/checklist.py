@@ -192,15 +192,22 @@ def _entry_in_subcat(entry: dict, subcat: str) -> bool:
     return entry.get("subcat") in (None, "", subcat)
 
 
-def capture_guide_lines(domain: str, radio: Optional[str] = "wifi") -> list[str]:
+# archive_contents key -> the Log Reference entry it already satisfies.
+_HAVE_LOG = {"hlk": "hlk log"}
+
+
+def capture_guide_lines(domain: str, radio: Optional[str] = "wifi",
+                        have: Optional[dict] = None) -> list[str]:
     """Customer-facing 'which logs, which tool' + capture rules for a
     request_logs draft, from the checklist's Log Reference / Step-3 rules.
-    [] when the checklist has no Log Reference (Wi-Fi today)."""
+    `have` = analysis.archive_contents: logs already attached are not asked
+    for again. [] when the checklist has no Log Reference (Wi-Fi today)."""
     data = load_checklist(radio)
     refs = data.get("log_reference") or []
     if not refs:
         return []
     domain = resolve_domain(domain, radio)
+    attached = {_HAVE_LOG[k] for k, n in (have or {}).items() if n and k in _HAVE_LOG}
     # Logs Intel asks for only later (e.g. Gacrux) stay out of a first request.
     picked = [r for r in refs if not r.get("on_request")
               and (domain in r.get("tabs", []) or "*" in r.get("tabs", []))]
@@ -208,6 +215,10 @@ def capture_guide_lines(domain: str, radio: Optional[str] = "wifi") -> list[str]
     if picked:
         lines.append(f"Logs to collect for this {domain} issue:")
     for r in picked:
+        if r["log"].lower() in attached:
+            lines.append(f"  - {r['log']} — already in the attached archive, "
+                         "no need to send it again.")
+            continue
         tool = f" — capture tool: {r['tool']}" if r.get("tool") else ""
         opt = " (optional)" if r.get("optional") else ""
         lines.append(f"  - {r['log']}{opt}{tool}. {r.get('when', '')}".rstrip())

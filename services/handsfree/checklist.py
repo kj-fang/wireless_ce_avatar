@@ -212,6 +212,8 @@ _PLACEHOLDER_ANSWERS = {"na", "n/a", "none"}
 
 # Why a BSOD with a crash dump is not asked for the reproduction time.
 DUMP_TIME_WAIVER = "not required — the crash dump carries the crash time"
+# Start of every pipeline waiver of the reproduction time (BSOD dump, HLK, registry ...).
+TIME_WAIVER_PREFIX = "not required — "
 
 
 def deterministic_fills(analysis, fills: dict) -> None:
@@ -244,6 +246,10 @@ def deterministic_fills(analysis, fills: dict) -> None:
         if getattr(analysis, "bsod_case", False):
             mark("general_info", r"reproduction time|issue reproduction time",
                  DUMP_TIME_WAIVER)
+    exempt = str(getattr(analysis, "issue_time_exempt", "") or "")
+    if exempt:
+        mark("general_info", r"reproduction time|issue reproduction time",
+             TIME_WAIVER_PREFIX + exempt)
     # issue_times may be the runner's last-resort fallback to the attachment
     # upload time — that is not a customer-stated reproduction time. Domain
     # "exact time" questions (e.g. WowLAN wake-trigger time) are a different
@@ -384,11 +390,13 @@ def _carry_general_info(fills: dict, earlier: Optional[dict]) -> None:
     """Take over the General Info answers of an earlier fill of the SAME
     case. Those questions do not depend on the category, so a reply rewritten
     for another category keeps what was already established instead of
-    asking the AI again (and possibly answering differently). The one that
-    does depend on it, the BSOD's DUMP_TIME_WAIVER, is not taken over."""
+    asking the AI again (and possibly answering differently). The ones that
+    do depend on it, the reproduction-time waivers (BSOD dump, HLK,
+    registry), are not taken over."""
     known = {str(e.get("item")): e for e in ((earlier or {}).get("general_info") or [])
              if isinstance(e, dict) and e.get("provided") and e.get("value")
-             and e.get("value") != DUMP_TIME_WAIVER}
+             and e.get("value") != DUMP_TIME_WAIVER
+             and not str(e.get("value")).startswith(TIME_WAIVER_PREFIX)}
     for e in fills.get("general_info", []):
         old = known.get(str(e.get("item")))
         if old:

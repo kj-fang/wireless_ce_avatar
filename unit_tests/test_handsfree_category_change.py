@@ -407,6 +407,18 @@ class TestTheFailureTimeFollowsTheCategory(_StoreCase):
 
         self.assertEqual(self._time(res["draft"])["value"], "2026-12-01 10:15")
 
+    def test_the_hlk_waiver_follows_the_category(self):
+        rec = self._draft(self._analysis(issue_domain="HLK", issue_time_exempt="HLK test failure"))
+        self.assertTrue(self._time(rec)["value"].startswith(checklist.TIME_WAIVER_PREFIX))
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertFalse(self._time(res["draft"])["provided"])
+        self.assertEqual(res["draft"]["analysis"]["issue_time_exempt"], "")
+
+        back = recategorize.change_category(rec["draft_id"], "HLK")
+        self.assertTrue(self._time(back["draft"])["value"].startswith(checklist.TIME_WAIVER_PREFIX))
+
     def test_a_first_response_corrected_to_bsod_ticks_the_attached_dump(self):
         rec = self._draft(self._analysis(upload_names=["WRT_log.zip", "MEMORY.DMP"]))
 

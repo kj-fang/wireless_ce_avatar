@@ -25,7 +25,7 @@ from .bsod import _ARCHIVE_EXTS, _DUMP_NAME_RE, find_dump_attachments
 from .checklist import (FALLBACK_DOMAIN, _SUBCAT_ASK, build_fills, domain_subcategories,
                         load_checklist)
 from .composer import compose
-from .runner import ATTACHMENTS_LISTED, CaseAnalysis, _required_log_items
+from .runner import ATTACHMENTS_LISTED, CaseAnalysis, _issue_time_exempt, _required_log_items
 
 # The drafts that carry the category checklist (the first-response family).
 CATEGORY_MODES = ("first_response", "request_logs", "request_info")
@@ -195,6 +195,8 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
     earlier_fills = analysis.checklist_fills or {}
     analysis.issue_domain = domain
     analysis.issue_subcategory = subcategory
+    analysis.issue_time_exempt = "" if analysis.bsod_case else _issue_time_exempt(
+        domain, analysis.subject, analysis.description, analysis.clean_description)
     from configs.global_configs import app_config
     analysis.checklist_fills = build_fills(
         analysis, llm=getattr(app_config, "llm_helper", None), general_from=earlier_fills)
@@ -228,6 +230,7 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
             "domain_decision": analysis.domain_decision,
             "log_request_reason": analysis.log_request_reason,
             "log_request_analysed": analysed_request,
+            "issue_time_exempt": analysis.issue_time_exempt,
         })
         update = {
             "draft_plain": draft["plain"], "draft_html": draft["html"],

@@ -242,7 +242,9 @@ class TestTelemetryReader(unittest.TestCase):
         # No other share to fall back to, unless a test provides one: a
         # forced re-probe must never reach the real primary / backup share.
         self.probe = patch.object(telemetry.helpers, "get_load_path_cached", return_value=None)
-        for p in (self.probe,
+        # The server check reads the shared Handsfree settings: never from a test.
+        self.server = patch.object(telemetry, "_is_server", return_value=True)
+        for p in (self.probe, self.server,
                   patch.object(gather, "_root_cache", self.tmp),
                   patch.object(gather, "_outbox_root", None),
                   patch.dict(telemetry._files, clear=True),
@@ -374,6 +376,28 @@ class TestTelemetryReader(unittest.TestCase):
         self.assertIn("cannot be reached", telemetry._state["error"])
         self.assertIsNone(telemetry._state["report"])
 
+    def test_people_tables_are_in_the_data_on_the_server_only(self):
+        self._write("handsfree_events", "a", _processed("A", 2))
+        self._write("handsfree_events", "v", _event("viewed", "A", 1, user="someone"))
+        self._write("handsfree_posts", "p", _post("A", 1, user="someone"))
+        telemetry._refresh()
+        on_server = telemetry._state["report"]
+        self.assertTrue(on_server["people"])
+        self.assertEqual(on_server["reviewers"][0]["account"], "someone")
+        self.assertEqual(on_server["owners"][0]["name"], "Owner One")
+        self.assertEqual(on_server["posts"][0]["account"], "someone")
+        with patch.object(telemetry, "_is_server", return_value=False):
+            telemetry._refresh()
+        elsewhere = telemetry._state["report"]
+        self.assertFalse(elsewhere["people"])
+        self.assertNotIn("reviewers", elsewhere)
+        self.assertNotIn("owners", elsewhere)
+        self.assertNotIn("account", elsewhere["posts"][0])
+        self.assertNotIn("someone", json.dumps(telemetry.snapshot()))
+        for same in ("path", "state", "runs", "types", "cases_processed"):
+            self.assertEqual(elsewhere[same], on_server[same], same)
+        self.assertEqual(len(elsewhere["posts"]), 1)
+
     def test_failed_refresh_keeps_the_last_report(self):
         self._write("handsfree_events", "a", _processed("A", 1))
         telemetry._refresh()
@@ -423,6 +447,19 @@ class TestTelemetryReader(unittest.TestCase):
         self.assertGreater(telemetry._state["read_at"], first)
         with patch.object(telemetry.threading, "Thread"):
             self.assertEqual(telemetry.snapshot()["read_at"], telemetry._state["read_at"])
+
+
+class TestTelemetryServerCheck(unittest.TestCase):
+    """People's names need a confirmed Beacon server; anything else is a no."""
+
+    def test_follows_the_rule_of_the_server_only_routes(self):
+        from services.handsfree import scheduler
+        with patch.object(scheduler, "server_only_refusal", return_value=""):
+            self.assertTrue(telemetry._is_server())
+        with patch.object(scheduler, "server_only_refusal", return_value="only the Beacon server does this"):
+            self.assertFalse(telemetry._is_server())
+        with patch.object(scheduler, "server_only_refusal", side_effect=OSError("share gone")):
+            self.assertFalse(telemetry._is_server())
 
 
 class TestTelemetryRoutes(BaseTestCase):

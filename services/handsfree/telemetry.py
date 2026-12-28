@@ -180,12 +180,42 @@ def _load() -> tuple[list, list, int]:
     return posts, events, unreadable
 
 
+def _is_server() -> bool:
+    """Whether this PC is the Beacon server right now, by the rule that
+    guards the server-only routes. What cannot be confirmed (the shared
+    settings cannot be read) is a no."""
+    try:
+        from . import scheduler
+        return not scheduler.server_only_refusal()
+    except Exception as e:
+        print(f"[telemetry] server check failed: {type(e).__name__}: {e}")
+        return False
+
+
+PEOPLE_TABLES = ("reviewers", "owners")
+
+
+def for_this_pc(report: dict, server: bool) -> dict:
+    """The report this PC may show. Use per Windows account and the
+    breakdown by case owner say who did how much: they are for the Beacon
+    server only. On every other PC those two tables, and the account that
+    posted a reply, are taken out of the data, not just hidden by the page.
+    ``people`` tells the page which of the two it got."""
+    if server:
+        return {**report, "people": True}
+    out = {k: v for k, v in report.items() if k not in PEOPLE_TABLES}
+    out["posts"] = [{k: v for k, v in p.items() if k != "account"} for p in report["posts"]]
+    out["people"] = False
+    return out
+
+
 def _refresh() -> None:
     report, error = None, ""
     try:
         posts, events, unreadable = _load()
         report = build_report(posts, events)
         report["unreadable_files"] = unreadable
+        report = for_this_pc(report, _is_server())
     except TelemetryUnavailable as e:
         error = str(e)
     except OSError as e:

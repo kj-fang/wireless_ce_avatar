@@ -199,12 +199,12 @@ function render(r) {
     <section><h3>Where the drafts are now</h3>
       <p class="note">${undecided} of ${written} still have no decision.${removed ? ` Reasons for removal: ${esc(removed)}.` : ''}</p>${stateBar(r, written)}</section>
     <section><h3>Server runs per day</h3><p class="note">${failure}${runs.undated ? ` ${n(runs.undated, 'run')} ${runs.undated === 1 ? 'has' : 'have'} no readable time and ${runs.undated === 1 ? 'is' : 'are'} not on the chart.` : ''}</p>${dailyChart(runs.daily)}</section>
-    <section><h3>Who is using it</h3>
+    ${r.reviewers ? `<section><h3>Who is using it</h3>
       <p class="note">By Windows account.${r.untracked_drafts ? ` Includes ${n(r.untracked_drafts, 'draft')} written before tracking started, so these can add up to more than the totals above.` : ''}</p>
       ${table([['Account'], ['Days with a queue on screen', 1], ['Drafts shown', 1], ['Drafts opened', 1], ['Rejected', 1], ['Posted', 1]],
-        r.reviewers.map(u => [u.account, u.days, u.shown, u.opened, u.rejected, u.posted]))}</section>
-    <section><div class="two">
-      <div><h3>By case owner</h3><p class="note">Owner of the case in IPS.</p>${table(gcols('Owner'), counts(r.owners.map(g => ({...g, name: g.name || 'Unknown'}))))}</div>
+        r.reviewers.map(u => [u.account, u.days, u.shown, u.opened, u.rejected, u.posted]))}</section>` : ''}
+    <section><div class="${r.owners ? 'two' : ''}">
+      ${r.owners ? `<div><h3>By case owner</h3><p class="note">Owner of the case in IPS.</p>${table(gcols('Owner'), counts(r.owners.map(g => ({...g, name: g.name || 'Unknown'}))))}</div>` : ''}
       <div><h3>By type of draft</h3><p class="note">What the analysis led to.</p>${table(gcols('Type'), counts(r.types.map(g => ({...g, name: typeName(g.name)}))))}</div></div></section>
     <section><h3>Cases whose latest draft nobody has opened: ${r.waiting_cases.length}</h3>
       <p class="note">Waiting ${r.unseen_after_days} days or more, oldest first.${r.waiting_superseded ? ` Another ${n(r.waiting_superseded, 'unopened draft')} this old ${r.waiting_superseded === 1 ? 'has' : 'have'} since been followed by a newer draft on the same case.` : ''}</p>
@@ -212,13 +212,14 @@ function render(r) {
         r.waiting_cases.map(w => [w.case_nbr, w.owner || 'Unknown', typeName(w.type), day(w.written), w.days, w.shown ? 'Yes' : 'No']), 'No case is waiting.')}</section>
     <section><h3>Posted replies: ${r.posts.length}</h3>
       <p class="note">How much of each suggested reply was kept.${r.posts.some(p => p.comparison !== 'exact') ? ' Counts marked "about" come from a reply too long or too repetitive to compare line by line.' : ''}${r.failed_posts ? ` ${n(r.failed_posts, 'attempt')} to post failed and ${r.failed_posts === 1 ? 'is' : 'are'} not listed.` : ''}</p>
-      ${table([['Case'], ['Posted'], ['Account'], ['Type'], ['Visible to'], ['Lines suggested', 1], ['Lines kept', 1], ['Lines added', 1]],
-        r.posts.map(p => [p.case_nbr, day(p.day), p.via === 'auto_post' ? 'Posted by the server' : p.account, typeName(p.type),
+      ${table([['Case'], ['Posted'], [r.people ? 'Account' : 'Posted by'], ['Type'], ['Visible to'], ['Lines suggested', 1], ['Lines kept', 1], ['Lines added', 1]],
+        r.posts.map(p => [p.case_nbr, day(p.day), r.people ? (p.via === 'auto_post' ? 'Posted by the server' : p.account) : (p.via === 'auto_post' ? 'The server' : 'A reviewer'), typeName(p.type),
           ({external: 'Customer', internal: 'Intel only', email: 'Email'})[p.visibility] || p.visibility, p.suggested_lines, about(p, p.kept_lines), about(p, p.added_lines)]), 'Nothing has been posted yet.')}</section>
     <section><h3>How to read these numbers</h3><dl>
       <dt>Source</dt><dd>${n(r.records.posts, 'post record')} and ${n(r.records.events, 'event record')} on the shared usage folder, from the packaged app and from source runs.</dd>
       <dt>Shown</dt><dd>The draft appeared in a reviewer's queue, on the Handsfree page or the Avatar home page. A draft that was opened counts as shown.</dd>
       <dt>Posted</dt><dd>Posted through Handsfree. A reply copied from a draft and pasted into IPS by hand is not recorded.</dd>
+      ${r.people ? '' : '<dt>Not shown on this PC</dt><dd>Use per Windows account and the breakdown by case owner are shown on the Beacon server only.</dd>'}
       <dt>Not covered</dt><dd>App versions older than this tracking do not report, so real use can be higher. AI tokens and cost are not in these records.</dd></dl></section>`;
   if (keepTable) document.querySelector('#report details').open = true;
 }

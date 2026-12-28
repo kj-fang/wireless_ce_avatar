@@ -70,6 +70,8 @@ class TestHandsfreeBlueprintStructure(BaseTestCase):
             "/handsfree/case/<case_nbr>/reset", "/handsfree/chatbot_handoff",
             # is the Beacon server working? (read by every PC)
             "/handsfree/server_health",
+            # usage telemetry page and its numbers (read-only)
+            "/handsfree/telemetry", "/handsfree/telemetry/data",
             # the reviewer corrects the issue category of a first response
             "/handsfree/categories", "/handsfree/queue/<draft_id>/category",
         })

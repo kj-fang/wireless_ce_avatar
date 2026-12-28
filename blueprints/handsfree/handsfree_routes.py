@@ -83,6 +83,24 @@ def index():
                            preview=preview)
 
 
+# ---------- usage telemetry ----------
+# Read-only, and from the Gather share rather than the queue folder, so the
+# page opens on any PC and also while the queue folder is unreachable.
+
+@handsfree_bp.route("/telemetry")
+def telemetry():
+    return render_template("handsfree_telemetry.html")
+
+
+@handsfree_bp.route("/telemetry/data")
+def telemetry_data():
+    """The current report plus how far a running read has got. Answers at
+    once: the share is read in the background (services.handsfree.telemetry)
+    and the page asks again until `loading` is false."""
+    from services.handsfree import telemetry as usage
+    return jsonify(usage.snapshot(refresh=request.args.get("refresh") == "1"))
+
+
 # ---------- this reviewer: the IPS sign-in of this PC ----------
 # The client posts with the Salesforce session of the Windows account that
 # runs it, so that session's user IS the reviewer: the queue opens on that

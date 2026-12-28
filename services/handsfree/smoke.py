@@ -3133,6 +3133,28 @@ def smoke_checklist_bt() -> None:
           and "along with the failure timestamp" not in hlk_plain
           and "note the exact failure time" in audio,
           hlk_plain[:900])
+    # The checklist agrees with the capture guide: the detected package ticks
+    # the Required Log "HLK log" item (PR #230 review), and the live panel's
+    # asks do not list it. Without a package the item stays open.
+    from .checklist import build_fills
+    hx_fills = build_fills(hx)
+    hx_none = CaseAnalysis(case_nbr="9", mode="request_logs", wifi_or_bt="bt", subject="s",
+                           issue_domain="HLK", chosen_attachment="hlk.zip",
+                           log_request_reason="no_bt_inside",
+                           archive_contents={"wifi_wpp": 0, "bt": 0})
+    none_fills = build_fills(hx_none)
+    hlk_item = [e for e in hx_fills["required_log"] if e["item"].startswith("HLK log")]
+    check("S12.bt.i HLK package in the archive ticks the checklist's HLK log item "
+          "(no '[ ] HLK log' next to 'already in the attached archive'); none -> still asked",
+          "[✓] HLK log (test package / logs of failing job) — provided: Y (included): "
+          "hlk.zip — 1 HLK test package" in hlk_plain
+          and "[ ] HLK log" not in hlk_plain
+          and len(hlk_item) == 1 and hlk_item[0]["source"] == "pipeline"
+          and not any(a.startswith("HLK log") for a in hx.checklist_decision["asks"])
+          and any(a.startswith("HLK log") for a in hx_none.checklist_decision["asks"])
+          and not [e for e in none_fills["required_log"]
+                   if e["item"].startswith("HLK log") and e["provided"]],
+          hlk_plain[hlk_plain.find("=== Required Log"):][:300])
 
     from configs.global_configs import app_config
     from .runner import HandsfreeRunner

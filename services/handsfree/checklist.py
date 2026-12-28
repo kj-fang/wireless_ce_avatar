@@ -287,6 +287,14 @@ def deterministic_fills(analysis, fills: dict) -> None:
         if getattr(analysis, "bsod_case", False):
             mark("general_info", r"reproduction time|issue reproduction time",
                  DUMP_TIME_WAIVER)
+    # An HLK Studio package found in the archive (runner, BT branch) is the
+    # HLK log: capture_guide_lines already says it is attached, so the
+    # checklist must not ask for it again.
+    hlk = (getattr(analysis, "archive_contents", None) or {}).get("hlk")
+    if hlk:
+        mark("required_log", _HLK_ITEM_RE.pattern,
+             "Y (included): " + (f"{chosen} — " if chosen else "")
+             + f"{hlk} HLK test package{'s' if hlk != 1 else ''}")
     exempt = str(getattr(analysis, "issue_time_exempt", "") or "")
     if exempt:
         mark("general_info", r"reproduction time|issue reproduction time",
@@ -351,6 +359,7 @@ List only the items that ARE provided.
 
 _WRT_ITEM_RE = re.compile(r"WRT Log|WPP driver log", re.IGNORECASE)
 _DUMP_ITEM_RE = re.compile(r"Kernel Dump|memory dump|minidump|crash dump", re.IGNORECASE)
+_HLK_ITEM_RE = re.compile(r"\bHLK log", re.IGNORECASE)
 _DRIVER_ITEM_RE = re.compile(r"latest driver release", re.IGNORECASE)
 _REGRESSION_ITEM_RE = re.compile(r"regression issue", re.IGNORECASE)
 # What the reply asks for while the regression item is open (fixed text,

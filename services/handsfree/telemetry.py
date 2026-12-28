@@ -55,16 +55,22 @@ class TelemetryUnavailable(RuntimeError):
 # reading
 # ---------------------------------------------------------------------------
 
-def _root() -> Path:
+def _root(force: bool = False) -> Path:
     """The shared Gather root, resolved without writing anything.
 
     ``gather_service._resolve_root`` is for writers: it creates folders, and
     falls back to a local outbox whose few records would look like the whole
-    team's numbers here."""
-    if gather._root_cache is not None and gather._outbox_root is None:
+    team's numbers here.
+
+    Both the writers' root and a successful probe are remembered for the
+    life of the process. ``force`` sets both aside and probes the primary
+    and the backup share again: for a remembered root that stopped
+    answering while the other share may still be up."""
+    if not force and gather._root_cache is not None and gather._outbox_root is None:
         return Path(gather._root_cache)
     share = helpers.get_load_path_cached("gather_read", gather.GATHER_DIR_prim,
-                                         gather.GATHER_DIR_bkup, label="telemetry")
+                                         gather.GATHER_DIR_bkup, label="telemetry",
+                                         force=force)
     if not share:
         raise TelemetryUnavailable(
             "The shared usage folder cannot be reached. Check the VPN or network connection.")
@@ -135,8 +141,18 @@ def _load() -> tuple[list, list, int]:
 
     A changed file that cannot be read keeps its earlier copy, when there is
     one, and is still counted as unreadable: the report then holds numbers
-    that are older than this read, and the page has to say so."""
-    found = _list_files(_root())
+    that are older than this read, and the page has to say so.
+
+    That is for a file that is broken while the share answers. When the
+    share itself is lost the read fails as a whole (TelemetryUnavailable),
+    before anything is dropped from the cache, so the last report stays."""
+    root = _root()
+    try:
+        found = _list_files(root)
+    except TelemetryUnavailable:
+        # The remembered root is gone. The other share may still answer.
+        root = _root(force=True)
+        found = _list_files(root)
     todo = [p for p, stamp in found.items() if _files.get(p, (None, None))[:2] != stamp]
     with _lock:
         _state.update(done=0, total=len(todo))
@@ -150,6 +166,10 @@ def _load() -> tuple[list, list, int]:
                     _files[path] = (*found[path], rec)
                 else:                         # an older copy, if any, stays in use
                     unreadable += 1
+    if unreadable:
+        # Files that fail because the share dropped half way are an outage,
+        # not broken records: a report made now would lack whatever was new.
+        _require_root(root)
     for gone in set(_files) - set(found):
         del _files[gone]
     records = [entry[2] for entry in _files.values()]
@@ -203,6 +223,11 @@ def _day(value: Any) -> str:
     return str(value or "")[:10]
 
 
+def _when(record: dict, key: str = "at") -> float:
+    """A record's time as an instant; 0.0 when it has no usable time."""
+    return gather._iso_ts(record.get(key)) or 0.0
+
+
 def _median(values: Any) -> Optional[float]:
     vals = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
     return round(statistics.median(vals), 1) if vals else None
@@ -224,11 +249,13 @@ def _runs(processed: list, today: datetime) -> dict:
            "worst_day": None, "last_failed_day": None, "runs_after_last_failure": None}
     if failed:
         worst = max(sorted(days), key=lambda d: days[d]["error"])
-        last = max(str(r.get("at") or "") for r in failed)
+        # Compared as instants: records carry their own UTC offset, and the
+        # text of two times with different offsets does not sort by time.
+        last = max(failed, key=_when)
         out.update(worst_day={"day": worst, "failed": days[worst]["error"],
                               "total": sum(days[worst].values())},
-                   last_failed_day=_day(last),
-                   runs_after_last_failure=sum(str(r.get("at") or "") > last for r in runs))
+                   last_failed_day=_day(last.get("at")),
+                   runs_after_last_failure=sum(_when(r) > _when(last) for r in runs))
     first = min((d for d in days if d), default=today.strftime("%Y-%m-%d"))
     start = max(datetime.fromisoformat(first).date(), today.date() - timedelta(days=DAILY_DAYS - 1))
     out["daily"] = []
@@ -256,12 +283,13 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
         by_kind["listed" if r.get("record_type") == "handsfree_listed_day"
                 else str(r.get("kind") or "")].append(r)
     ok_posts = {str(p["draft_id"]): p
-                for p in sorted(posts, key=lambda p: str(p.get("posted_at") or ""), reverse=True)
+                for p in sorted(posts, key=lambda p: _when(p, "posted_at"), reverse=True)
                 if p.get("ok") and p.get("draft_id")}          # the first post of a draft wins
     processed = [r for r in by_kind["processed"] if r.get("draft_id") and not r.get("trial")]
-    drafts = {str(r["draft_id"]): r for r in processed
-              if str(r.get("outcome") or "queued") == "queued"
-              and (ok_posts.get(str(r["draft_id"])) or {}).get("via") != "auto_post"}
+    queued = {str(r["draft_id"]): r for r in processed
+              if str(r.get("outcome") or "queued") == "queued"}
+    drafts = {i: r for i, r in queued.items()
+              if (ok_posts.get(i) or {}).get("via") != "auto_post"}
 
     listed_by: dict[str, set] = defaultdict(set)
     listed_days: dict[str, set] = defaultdict(set)
@@ -288,10 +316,8 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
     # where each draft is now, with the precedence of handsfree_funnel
     state: Counter = Counter()
     old: dict[str, float] = {}
-    newest: dict[str, tuple] = {}
     for i, r in drafts.items():
         at = ts(r.get("at"))
-        newest[case_of[i]] = max(newest.get(case_of[i], (0.0, "")), (at or 0.0, i))
         if i in ok_posts:
             state["posted"] += 1
         elif i in rejected:
@@ -317,7 +343,24 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
                          "opened": seen, "posted": sent})
         return sorted(rows, key=lambda row: (-row["drafts"], row["name"]))
 
-    waiting = sorted((i for i in old if newest[case_of[i]][1] == i), key=lambda i: -old[i])
+    # The latest draft(s) of each case, over everything the server queued:
+    # a draft it posted by itself is not in the review numbers above, but it
+    # is still the case's latest word. Times have one-second precision and a
+    # draft id says nothing about order, so drafts written in the same
+    # second are all "the latest" rather than one of them at random.
+    latest_at: dict[str, float] = {}
+    for r in queued.values():
+        case = str(r.get("case_nbr") or "")
+        latest_at[case] = max(latest_at.get(case, 0.0), _when(r))
+    latest: dict[str, list] = defaultdict(list)
+    for i, r in sorted(queued.items()):
+        case = str(r.get("case_nbr") or "")
+        if _when(r) == latest_at[case]:
+            latest[case].append(i)
+    # A case is waiting when nobody has dealt with ANY of its latest drafts.
+    waiting = sorted((ids for ids in latest.values() if all(i in old for i in ids)),
+                     key=lambda ids: (-old[ids[0]], case_of[ids[0]]))
+    superseded = sum(i not in latest[case_of[i]] for i in old)
 
     def users_of(kind: str) -> dict[str, set]:
         out: dict[str, set] = defaultdict(set)
@@ -336,13 +379,16 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
     reviewers.sort(key=lambda row: (-row["opened"], -row["shown"], row["account"]))
 
     post_rows = []
-    for p in sorted(ok_posts.values(), key=lambda p: str(p.get("posted_at") or ""), reverse=True):
+    for p in sorted(ok_posts.values(), key=lambda p: _when(p, "posted_at"), reverse=True):
         edit = p.get("edit") if isinstance(p.get("edit"), dict) else {}
         post_rows.append({"case_nbr": str(p.get("case_nbr") or ""), "day": _day(p.get("posted_at")),
                           "account": str(p.get("user_name") or ""), "type": str(p.get("draft_mode") or ""),
                           "via": str(p.get("via") or ""), "visibility": str(p.get("visibility") or ""),
                           "suggested_lines": edit.get("suggested_lines"),
-                          "kept_lines": edit.get("kept_lines"), "added_lines": edit.get("added_count")})
+                          "kept_lines": edit.get("kept_lines"), "added_lines": edit.get("added_count"),
+                          # "approximate" / "truncated": summarise_edit bounded the
+                          # comparison, so kept and added are not exact counts
+                          "comparison": str(edit.get("comparison") or "exact")})
 
     today = datetime.fromtimestamp(now_ts)
     days = [d for d in (_day(r.get("at") or r.get("date") or r.get("posted_at"))
@@ -368,9 +414,13 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
         "untracked_drafts": funnel["untracked_drafts"],
         "owners": grouped("owner_name"),
         "types": grouped("mode"),
-        "waiting_cases": [{"case_nbr": case_of[i], "owner": str(drafts[i].get("owner_name") or ""),
-                           "type": str(drafts[i].get("mode") or ""), "written": _day(drafts[i].get("at")),
-                           "days": int(old[i]), "shown": i in shown} for i in waiting],
-        "waiting_superseded": len(old) - len(waiting),
+        "waiting_cases": [{"case_nbr": case_of[ids[0]],
+                           "owner": str(drafts[ids[0]].get("owner_name") or ""),
+                           "type": str(drafts[ids[0]].get("mode") or ""),
+                           "written": _day(drafts[ids[0]].get("at")),
+                           "days": int(old[ids[0]]), "shown": any(i in shown for i in ids)}
+                          for ids in waiting],
+        # unopened drafts this old that a newer draft of the same case followed
+        "waiting_superseded": superseded,
         "posts": post_rows,
     }

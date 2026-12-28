@@ -127,6 +127,7 @@ const pct = (a, b) => b ? Math.round(a / b * 100) + '%' : '0%';
 const n = (count, one, many) => `${count} ${count === 1 ? one : many || one + 's'}`;
 const span = s => s == null ? 'No data' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? (s / 60).toFixed(1) + ' min'
   : s < 172800 ? Math.round(s / 3600) + ' hours' : Math.round(s / 86400) + ' days';
+const about = (post, count) => post.comparison !== 'exact' && count != null ? 'about ' + count : count;
 const key = c => `<i class="key" style="background:var(--c-${c})"></i>`;
 
 function table(cols, rows, empty) {       // cols: [label, isNumber]
@@ -210,10 +211,10 @@ function render(r) {
       ${table([['Case'], ['Owner'], ['Type'], ['Written'], ['Days waiting', 1], ['Shown in a queue', 1]],
         r.waiting_cases.map(w => [w.case_nbr, w.owner || 'Unknown', typeName(w.type), day(w.written), w.days, w.shown ? 'Yes' : 'No']), 'No case is waiting.')}</section>
     <section><h3>Posted replies: ${r.posts.length}</h3>
-      <p class="note">How much of each suggested reply was kept.${r.failed_posts ? ` ${n(r.failed_posts, 'attempt')} to post failed and ${r.failed_posts === 1 ? 'is' : 'are'} not listed.` : ''}</p>
+      <p class="note">How much of each suggested reply was kept.${r.posts.some(p => p.comparison !== 'exact') ? ' Counts marked "about" come from a reply too long or too repetitive to compare line by line.' : ''}${r.failed_posts ? ` ${n(r.failed_posts, 'attempt')} to post failed and ${r.failed_posts === 1 ? 'is' : 'are'} not listed.` : ''}</p>
       ${table([['Case'], ['Posted'], ['Account'], ['Type'], ['Visible to'], ['Lines suggested', 1], ['Lines kept', 1], ['Lines added', 1]],
         r.posts.map(p => [p.case_nbr, day(p.day), p.via === 'auto_post' ? 'Posted by the server' : p.account, typeName(p.type),
-          ({external: 'Customer', internal: 'Intel only', email: 'Email'})[p.visibility] || p.visibility, p.suggested_lines, p.kept_lines, p.added_lines]), 'Nothing has been posted yet.')}</section>
+          ({external: 'Customer', internal: 'Intel only', email: 'Email'})[p.visibility] || p.visibility, p.suggested_lines, about(p, p.kept_lines), about(p, p.added_lines)]), 'Nothing has been posted yet.')}</section>
     <section><h3>How to read these numbers</h3><dl>
       <dt>Source</dt><dd>${n(r.records.posts, 'post record')} and ${n(r.records.events, 'event record')} on the shared usage folder, from the packaged app and from source runs.</dd>
       <dt>Shown</dt><dd>The draft appeared in a reviewer's queue, on the Handsfree page or the Avatar home page. A draft that was opened counts as shown.</dd>

@@ -104,6 +104,46 @@ class TestTelemetryReport(unittest.TestCase):
                          [("01000002", 8), ("01000001", 6)])
         self.assertEqual(r["waiting_superseded"], 2)
 
+    def test_drafts_written_in_the_same_second_are_all_the_latest(self):
+        """An id says nothing about order: a tie is not broken at random."""
+        tie = {"at": _at(6)}
+        both_waiting = self._report([_processed("A", 6, **tie), _processed("B", 6, **tie)])
+        self.assertEqual([(w["case_nbr"], w["days"]) for w in both_waiting["waiting_cases"]],
+                         [("01000001", 6)])
+        self.assertEqual(both_waiting["waiting_superseded"], 0)
+        for seen in "AB":                      # whichever of the two was opened
+            r = self._report([_processed("A", 6, **tie), _processed("B", 6, **tie),
+                              _event("viewed", seen, 5)])
+            self.assertEqual(r["waiting_cases"], [])
+
+    def test_newer_draft_the_server_posted_itself_is_the_latest_draft(self):
+        r = self._report([_processed("OLD", 9), _processed("AUTO", 5)],
+                         [_post("AUTO", 5, via="auto_post", user="server")])
+        self.assertEqual(r["path"]["drafts"][0], 1)          # still not a draft for review
+        self.assertEqual((r["waiting_cases"], r["waiting_superseded"]), ([], 1))
+
+    def test_failure_times_are_compared_as_instants(self):
+        """01:10-05:00 is 20 minutes AFTER 01:50-04:00, though its text sorts first."""
+        r = self._report([
+            _processed("EARLY", 0, outcome="error", at="2026-11-01T00:30:00-04:00"),
+            _processed("LAST", 0, outcome="error", at="2026-11-01T01:50:00-04:00"),
+            _processed("AFTER", 0, at="2026-11-01T01:10:00-05:00"),
+            _processed("BEFORE", 0, at="2026-11-01T01:40:00-04:00"),
+        ])
+        self.assertEqual(r["runs"]["runs_after_last_failure"], 1)
+        late = self._report([
+            _processed("X", 0, outcome="error", at="2026-11-01T01:50:00-04:00"),
+            _processed("Y", 0, outcome="error", at="2026-11-01T01:10:00-05:00"),
+            _processed("Z", 0, at="2026-11-01T01:55:00-04:00"),
+        ])
+        self.assertEqual(late["runs"]["runs_after_last_failure"], 0)   # Y is the last failure
+
+    def test_bounded_reply_comparison_is_passed_on(self):
+        exact, cut = _post("A", 2), _post("B", 1, case="01000002")
+        cut["edit"]["comparison"] = "truncated"
+        r = self._report([_processed("A", 3), _processed("B", 3, case="01000002")], [exact, cut])
+        self.assertEqual([p["comparison"] for p in r["posts"]], ["truncated", "exact"])
+
     def test_failed_post_is_counted_but_not_listed(self):
         r = self._report([_processed("A", 2)], [_post("A", 1, ok=False)])
         self.assertEqual((r["failed_posts"], r["posts"], r["path"]["drafts"][3]), (1, [], 0))
@@ -132,7 +172,11 @@ class TestTelemetryReader(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="telemetry_"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        for p in (patch.object(gather, "_root_cache", self.tmp),
+        # No other share to fall back to, unless a test provides one: a
+        # forced re-probe must never reach the real primary / backup share.
+        self.probe = patch.object(telemetry.helpers, "get_load_path_cached", return_value=None)
+        for p in (self.probe,
+                  patch.object(gather, "_root_cache", self.tmp),
                   patch.object(gather, "_outbox_root", None),
                   patch.dict(telemetry._files, clear=True),
                   patch.dict(telemetry._state, {"loading": False, "done": 0, "total": 0, "error": "",
@@ -195,8 +239,44 @@ class TestTelemetryReader(unittest.TestCase):
             telemetry._load()
         telemetry._refresh()
         self.assertIs(telemetry._state["report"], report)
-        self.assertIn("no longer be reached", telemetry._state["error"])
+        self.assertIn("cannot be reached", telemetry._state["error"])
         self.assertEqual(len(telemetry._files), 1)          # the cache is kept for the next read
+
+    def test_falls_back_to_the_other_share_when_the_remembered_root_is_gone(self):
+        self._write("handsfree_events", "a", _processed("A", 1))
+        telemetry._load()
+        backup = Path(tempfile.mkdtemp(prefix="telemetry_bkup_"))
+        self.addCleanup(shutil.rmtree, backup, ignore_errors=True)
+        folder = backup / "developer" / "handsfree_events" / "rev"
+        folder.mkdir(parents=True)
+        for name in "ab":
+            (folder / f"{name}.json").write_text(json.dumps(_processed(name.upper(), 1)),
+                                                 encoding="utf-8")
+        shutil.rmtree(self.tmp)
+        with patch.object(telemetry.helpers, "get_load_path_cached",
+                          return_value=str(backup)) as probe:
+            _, events, unreadable = telemetry._load()
+        self.assertTrue(probe.call_args.kwargs["force"])     # a remembered answer is not enough
+        self.assertEqual((sorted(e["draft_id"] for e in events), unreadable), (["A", "B"], 0))
+        self.assertTrue(all(path.startswith(str(backup)) for path in telemetry._files))
+
+    def test_share_lost_while_records_are_read_is_an_outage_not_a_partial_report(self):
+        self._write("handsfree_events", "a", _processed("A", 1))
+        telemetry._refresh()
+        report = telemetry._state["report"]
+        self._write("handsfree_events", "b", _processed("B", 1))
+
+        def share_drops(path):
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            return None
+
+        with patch.object(telemetry, "_read_record", side_effect=share_drops):
+            with self.assertRaises(telemetry.TelemetryUnavailable):
+                telemetry._load()
+        self.assertEqual(len(telemetry._files), 1)          # nothing was pruned
+        telemetry._refresh()
+        self.assertIs(telemetry._state["report"], report)
+        self.assertTrue(telemetry._state["error"])
 
     def test_root_lost_during_the_listing_is_an_outage(self):
         """A folder that is missing because the share dropped mid-read is not "no records"."""

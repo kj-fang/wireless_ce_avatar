@@ -172,6 +172,48 @@ class TestTelemetryReader(unittest.TestCase):
         self._write("handsfree_events", "a", _processed("A", 1)).write_text("{half", encoding="utf-8")
         self.assertEqual(telemetry._load(), ([], [], 1))
 
+    def test_changed_record_that_cannot_be_read_keeps_its_old_copy_and_is_counted(self):
+        path = self._write("handsfree_events", "a", _processed("A", 1))
+        telemetry._load()
+        path.write_text("{half", encoding="utf-8")
+        os.utime(path, (1, 1))
+        for _ in range(2):                    # counted on every read until it is readable again
+            _, events, unreadable = telemetry._load()
+            self.assertEqual(([e["draft_id"] for e in events], unreadable), (["A"], 1))
+        self._write("handsfree_events", "a", _processed("A", 1, mode="question"))
+        _, events, unreadable = telemetry._load()
+        self.assertEqual((events[0]["mode"], unreadable), ("question", 0))
+
+    def test_vanished_root_is_an_outage_not_an_empty_report(self):
+        """The root is remembered; when it goes away the last report stays."""
+        self._write("handsfree_events", "a", _processed("A", 1))
+        telemetry._refresh()
+        report = telemetry._state["report"]
+        self.assertEqual(report["path"]["drafts"][0], 1)
+        shutil.rmtree(self.tmp)
+        with self.assertRaises(telemetry.TelemetryUnavailable):
+            telemetry._load()
+        telemetry._refresh()
+        self.assertIs(telemetry._state["report"], report)
+        self.assertIn("no longer be reached", telemetry._state["error"])
+        self.assertEqual(len(telemetry._files), 1)          # the cache is kept for the next read
+
+    def test_root_lost_during_the_listing_is_an_outage(self):
+        """A folder that is missing because the share dropped mid-read is not "no records"."""
+        self._write("handsfree_events", "a", _processed("A", 1))
+        real = telemetry._require_root
+        calls = []
+
+        def root_gone_after_first_check(root):
+            calls.append(root)
+            if len(calls) > 1:
+                raise telemetry.TelemetryUnavailable("gone")
+            real(root)
+
+        with patch.object(telemetry, "_require_root", side_effect=root_gone_after_first_check):
+            with self.assertRaises(telemetry.TelemetryUnavailable):
+                telemetry._load()                 # exe/handsfree_posts does not exist here
+
     def test_reading_writes_nothing(self):
         """An empty root stays empty: no folders, no aggregates."""
         telemetry._load()

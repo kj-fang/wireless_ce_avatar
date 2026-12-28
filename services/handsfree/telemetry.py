@@ -71,17 +71,35 @@ def _root() -> Path:
     return Path(share)
 
 
+def _require_root(root: Path) -> None:
+    """Raise unless the Gather root itself can be listed right now."""
+    try:
+        with os.scandir(root):
+            pass
+    except OSError as e:
+        raise TelemetryUnavailable(
+            "The shared usage folder can no longer be reached. "
+            "Check the VPN or network connection.") from e
+
+
 def _list_files(root: Path) -> dict[str, tuple]:
     """{path: (mtime, size)} of every Handsfree record. A folder that does
     not exist has no records; one that cannot be LISTED raises, because a
-    report that silently lacks a reviewer is worse than none."""
+    report that silently lacks a reviewer is worse than none.
+
+    A folder only counts as missing while the root above it still answers.
+    The root is resolved once and remembered, so when the share drops, every
+    folder under it "does not exist" too - and reading that as "no records"
+    would replace the last report with one full of zeros."""
     def entries(path) -> list:
         try:
             with os.scandir(path) as it:
                 return list(it)
         except FileNotFoundError:
+            _require_root(root)
             return []
 
+    _require_root(root)
     folders = [e for mode in gather._EXECUTION_MODES for kind in KINDS
                for e in entries(gather._root_for_mode(root, mode) / kind) if e.is_dir()]
     found: dict[str, tuple] = {}
@@ -113,7 +131,11 @@ def _read_record(path: str) -> Optional[dict]:
 
 
 def _load() -> tuple[list, list, int]:
-    """(posts, events, unreadable files), reading only what changed."""
+    """(posts, events, unreadable files), reading only what changed.
+
+    A changed file that cannot be read keeps its earlier copy, when there is
+    one, and is still counted as unreadable: the report then holds numbers
+    that are older than this read, and the page has to say so."""
     found = _list_files(_root())
     todo = [p for p, stamp in found.items() if _files.get(p, (None, None))[:2] != stamp]
     with _lock:
@@ -126,7 +148,7 @@ def _load() -> tuple[list, list, int]:
                     _state["done"] += 1
                 if rec is not None:
                     _files[path] = (*found[path], rec)
-                elif path not in _files:      # keep the older copy when there is one
+                else:                         # an older copy, if any, stays in use
                     unreadable += 1
     for gone in set(_files) - set(found):
         del _files[gone]

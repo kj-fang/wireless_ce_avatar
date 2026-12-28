@@ -239,6 +239,17 @@ def _when(record: dict, key: str = "at") -> float:
     return gather._iso_ts(record.get(key)) or 0.0
 
 
+def _tidy(record: dict) -> dict:
+    """A listing record in the shape the funnel and this report rely on:
+    ``drafts`` maps a draft id to a dict. Anything else in its place would
+    make the shared funnel raise, or be read differently by the two."""
+    if record.get("record_type") != "handsfree_listed_day":
+        return record
+    drafts = record.get("drafts")
+    drafts = drafts if isinstance(drafts, dict) else {}
+    return {**record, "drafts": {k: v if isinstance(v, dict) else {} for k, v in drafts.items()}}
+
+
 def _median(values: Any) -> Optional[float]:
     vals = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
     return round(statistics.median(vals), 1) if vals else None
@@ -270,6 +281,8 @@ def _runs(processed: list, today: datetime) -> dict:
                    runs_after_last_failure=sum(_when(r) > _when(last) for r in runs))
     first = min((d for d in days if d), default=today.strftime("%Y-%m-%d"))
     start = max(datetime.fromisoformat(first).date(), today.date() - timedelta(days=DAILY_DAYS - 1))
+    # runs whose time cannot be read: in the totals, but on no day of the chart
+    out["undated"] = sum(days.get("", Counter()).values())
     out["daily"] = []
     while start <= today.date():
         c = days.get(start.isoformat(), Counter())
@@ -286,6 +299,7 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
     ``processed`` event that needed a reviewer. Trial drafts and drafts the
     server posted by itself are therefore not in the draft numbers."""
     now_ts = time.time() if now is None else float(now)
+    events = [_tidy(r) for r in events]
     ts = gather._iso_ts
     funnel = gather.handsfree_funnel(posts, events, now=now_ts)
     unseen_days = funnel["unseen_backlog"]["after_days"]
@@ -307,8 +321,9 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
     listed_days: dict[str, set] = defaultdict(set)
     for r in by_kind["listed"]:
         user = str(r.get("user_name") or "anon")
-        listed_days[user].add(_day(r.get("date")))
-        listed_by[user] |= {str(k) for k in (r.get("drafts") or {})}
+        listed_days[user].update(filter(None, [_day(r.get("date"))]))   # "" is not a day
+        # as in handsfree_funnel: a draft counts as shown from a listing that says when
+        listed_by[user] |= {str(k) for k, info in r["drafts"].items() if ts(info.get("at")) is not None}
     opened = {str(r.get("draft_id")) for r in by_kind["viewed"]}
     rejected = {str(r.get("draft_id")) for r in by_kind["rejected"]}
     removed = {str(r.get("draft_id")) for r in by_kind["removed"]}

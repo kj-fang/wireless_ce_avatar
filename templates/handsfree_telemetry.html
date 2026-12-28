@@ -198,7 +198,7 @@ function render(r) {
       <div class="two">${steps('Drafts', r.path.drafts)}${steps('Cases with at least one such draft', r.path.cases)}</div></section>
     <section><h3>Where the drafts are now</h3>
       <p class="note">${undecided} of ${written} still have no decision.${removed ? ` Reasons for removal: ${esc(removed)}.` : ''}</p>${stateBar(r, written)}</section>
-    <section><h3>Server runs per day</h3><p class="note">${failure}</p>${dailyChart(runs.daily)}</section>
+    <section><h3>Server runs per day</h3><p class="note">${failure}${runs.undated ? ` ${n(runs.undated, 'run')} ${runs.undated === 1 ? 'has' : 'have'} no readable time and ${runs.undated === 1 ? 'is' : 'are'} not on the chart.` : ''}</p>${dailyChart(runs.daily)}</section>
     <section><h3>Who is using it</h3>
       <p class="note">By Windows account.${r.untracked_drafts ? ` Includes ${n(r.untracked_drafts, 'draft')} written before tracking started, so these can add up to more than the totals above.` : ''}</p>
       ${table([['Account'], ['Days with a queue on screen', 1], ['Drafts shown', 1], ['Drafts opened', 1], ['Rejected', 1], ['Posted', 1]],

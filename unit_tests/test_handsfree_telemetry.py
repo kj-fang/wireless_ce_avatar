@@ -153,11 +153,30 @@ class TestTelemetryReport(unittest.TestCase):
                           _processed("Z", 0, outcome="error", at="2026-13-45T99:00:00"),
                           _event("viewed", "A", 1, at=12345), _listed("rev", "A")],
                          [bad_post])
-        self.assertEqual((r["runs"]["total"], r["runs"]["failed"]), (5, 1))
+        self.assertEqual((r["runs"]["total"], r["runs"]["failed"], r["runs"]["undated"]), (5, 1, 3))
         self.assertEqual(sum(d["written"] + d["failed"] for d in r["runs"]["daily"]), 2)
         self.assertEqual((r["runs"]["worst_day"]["failed"], r["runs"]["last_failed_day"]), (0, ""))
         self.assertEqual([p["day"] for p in r["posts"]], [""])
         self.assertTrue(all(len(d["day"]) == 10 for d in r["runs"]["daily"]))
+
+    def test_malformed_listing_does_not_take_the_report_down(self):
+        """The shared funnel and this report must read a listing the same way."""
+        def listing(drafts, date="2026-12-16"):
+            return {"record_type": "handsfree_listed_day", "user_name": "rev",
+                    "date": date, "drafts": drafts}
+
+        for drafts in (5, True, 1.5, "A", ["A"], None):          # not a mapping: lists nothing
+            r = self._report([_processed("A", 6), listing(drafts)])
+            self.assertEqual(r["path"]["drafts"][:2], [1, 0], drafts)
+            self.assertEqual(r["waiting_cases"][0]["shown"], False, drafts)
+        for info in (5, True, "x", ["a"], None, {}, {"at": "soon"}):   # listed, but not when
+            r = self._report([_processed("A", 6), listing({"A": info})])
+            self.assertEqual((r["path"]["drafts"][:2], r["path"]["cases"][:2]), ([1, 0], [1, 0]), info)
+            self.assertEqual(r["waiting_cases"][0]["shown"], False, info)
+        r = self._report([_processed("A", 6), listing({"A": {"at": _at(5)}}, date="some day")])
+        self.assertEqual((r["path"]["drafts"][:2], r["path"]["cases"][:2]), ([1, 1], [1, 1]))
+        self.assertEqual([(u["account"], u["days"], u["shown"]) for u in r["reviewers"]],
+                         [("rev", 0, 1)])
 
     def test_failed_post_is_counted_but_not_listed(self):
         r = self._report([_processed("A", 2)], [_post("A", 1, ok=False)])

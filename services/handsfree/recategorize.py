@@ -130,6 +130,37 @@ def _follow_category(analysis: CaseAnalysis, domain: str, analysed: str) -> str:
     return ""
 
 
+_ISSUE_TIME = "issue_time"
+
+
+def _asks_issue_time(missing: list) -> bool:
+    return any(isinstance(m, dict) and m.get("item") == _ISSUE_TIME for m in missing or [])
+
+
+def _missing_info_for(analysis: CaseAnalysis, analysed: list) -> list:
+    """The case-info gaps the reply asks for under the corrected category.
+
+    Starts from what the run found (`analysed`). The failure time is dropped
+    when this category needs none: an HLK / registry waiver, or a BSOD whose
+    crash dump is there. It is put back when the run had dropped it for a
+    waiver of its own category that this one does not have; the run records
+    that drop in time_decision["gaps"]. Order is kept, so going back to the
+    run's category writes the run's reply again."""
+    waived = bool(analysis.issue_time_exempt) or bool(
+        analysis.bsod_case and (analysis.bsod or {}).get("dumps")
+        and analysis.log_request_reason != "no_dump")
+    out = [dict(m) for m in analysed
+           if isinstance(m, dict) and not (waived and m.get("item") == _ISSUE_TIME)]
+    if waived or _asks_issue_time(out):
+        return out
+    retracted = any(isinstance(g, dict) and g.get("item") == _ISSUE_TIME
+                    and g.get("action") == "retracted"
+                    for g in (analysis.time_decision or {}).get("gaps") or [])
+    if retracted:
+        out.append({"item": _ISSUE_TIME, "reason": "no failure time stated anywhere in the case"})
+    return out
+
+
 def _domain_decision(analysis: CaseAnalysis, domain: str, subcategory: str,
                      change: dict) -> dict:
     """The run's category decision with the reviewer's correction on top:
@@ -197,6 +228,19 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
     analysis.issue_subcategory = subcategory
     analysis.issue_time_exempt = "" if analysis.bsod_case else _issue_time_exempt(
         domain, analysis.subject, analysis.description, analysis.clean_description)
+    # The case-info gaps follow the category like the waiver does: the run's
+    # own list is kept on the draft, so that a second correction starts from
+    # it and not from the first one.
+    analysed_missing = list((rec.get("analysis") or {}).get("missing_info_analysed",
+                                                            analysis.missing_info) or [])
+    analysis.missing_info = _missing_info_for(analysis, analysed_missing)
+    if rec.get("mode") == "request_info" and not _asks_issue_time(analysis.missing_info):
+        # A request_info draft is the run stopping to ask for the failure
+        # time; it never opened the logs. Without that ask the run would have
+        # gone on to analyze them, which only a new run can do.
+        return _refuse(f"{domain} needs no failure time, so this case would not stop to ask for "
+                       "one: the analysis would go on to the logs. Run the case again to get "
+                       "its reply — nothing was changed", 409)
     from configs.global_configs import app_config
     analysis.checklist_fills = build_fills(
         analysis, llm=getattr(app_config, "llm_helper", None), general_from=earlier_fills)
@@ -231,6 +275,8 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
             "log_request_reason": analysis.log_request_reason,
             "log_request_analysed": analysed_request,
             "issue_time_exempt": analysis.issue_time_exempt,
+            "missing_info": analysis.missing_info,
+            "missing_info_analysed": analysed_missing,
         })
         update = {
             "draft_plain": draft["plain"], "draft_html": draft["html"],

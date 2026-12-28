@@ -178,6 +178,39 @@ class TestTelemetryReport(unittest.TestCase):
         self.assertEqual([(u["account"], u["days"], u["shown"]) for u in r["reviewers"]],
                          [("rev", 0, 1)])
 
+    def test_events_without_a_readable_time_count_as_in_the_shared_funnel(self):
+        """A view or a rejection needs a time; a removal and a post do not."""
+        def both(events, posts=()):
+            r = self._report(events, posts)
+            funnel = gather.handsfree_funnel(list(posts), list(events), now=NOW.timestamp())
+            self.assertEqual(r["path"]["cases"], r["path"]["drafts"])        # one case, one draft
+            self.assertEqual((r["state"]["rejected"], r["state"]["removed"], r["state"]["posted"]),
+                             (funnel["rejected"], funnel["removed"], funnel["posted"]))
+            return r
+
+        for bad in (None, "", "x", 5, "2026-13-45T99:00:00"):
+            r = both([_processed("A", 6), _event("viewed", "A", 5, at=bad)])
+            self.assertEqual((r["path"]["drafts"], r["state"]["unopened_old"]), ([1, 0, 0, 0], 1), bad)
+            self.assertEqual(r["reviewers"], [], bad)
+            r = both([_processed("A", 6), _event("rejected", "A", 5, at=bad)])
+            self.assertEqual((r["state"]["rejected"], r["state"]["unopened_old"]), (0, 1), bad)
+            r = both([_processed("A", 6), _event("removed", "A", 5, at=bad, reason="reset")])
+            self.assertEqual((r["state"]["removed"], r["waiting_cases"]), (1, []), bad)
+            late = _post("A", 1)
+            late["posted_at"] = bad
+            r = both([_processed("A", 6)], [late])
+            self.assertEqual(r["state"]["posted"], 1, bad)
+
+    def test_two_processed_records_of_one_draft_use_the_earliest_as_the_funnel_does(self):
+        for second in ({"outcome": "error"}, {"trial": True}):
+            events = [_processed("A", 3), _processed("A", 4, **second)]
+            r = self._report(events)
+            funnel = gather.handsfree_funnel([], events, now=NOW.timestamp())
+            self.assertEqual((r["path"]["cases"][0], r["path"]["drafts"][0]),
+                             (0, funnel["drafts_for_review"]), second)
+        self.assertEqual(self._report([_processed("A", 4), _processed("A", 3, outcome="error")])
+                         ["path"]["cases"][0], 1)
+
     def test_failed_post_is_counted_but_not_listed(self):
         r = self._report([_processed("A", 2)], [_post("A", 1, ok=False)])
         self.assertEqual((r["failed_posts"], r["posts"], r["path"]["drafts"][3]), (1, [], 0))

@@ -312,8 +312,15 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
                 for p in sorted(posts, key=lambda p: _when(p, "posted_at"), reverse=True)
                 if p.get("ok") and p.get("draft_id")}          # the first post of a draft wins
     processed = [r for r in by_kind["processed"] if r.get("draft_id") and not r.get("trial")]
-    queued = {str(r["draft_id"]): r for r in processed
-              if str(r.get("outcome") or "queued") == "queued"}
+    # One processed record per draft, chosen as handsfree_funnel chooses it:
+    # the earliest. Every processed record is still a run (see _runs).
+    first: dict[str, dict] = {}
+    for r in by_kind["processed"]:
+        i = str(r.get("draft_id") or "")
+        if i and (i not in first or _when(r) < _when(first[i])):
+            first[i] = r
+    queued = {i: r for i, r in first.items()
+              if not r.get("trial") and str(r.get("outcome") or "queued") == "queued"}
     drafts = {i: r for i, r in queued.items()
               if (ok_posts.get(i) or {}).get("via") != "auto_post"}
 
@@ -324,8 +331,13 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
         listed_days[user].update(filter(None, [_day(r.get("date"))]))   # "" is not a day
         # as in handsfree_funnel: a draft counts as shown from a listing that says when
         listed_by[user] |= {str(k) for k, info in r["drafts"].items() if ts(info.get("at")) is not None}
-    opened = {str(r.get("draft_id")) for r in by_kind["viewed"]}
-    rejected = {str(r.get("draft_id")) for r in by_kind["rejected"]}
+    # As in handsfree_funnel, so every section of the page agrees with the
+    # path it draws: a view or a rejection counts only when its time can be
+    # read; a removal counts either way.
+    timed = {kind: [r for r in by_kind[kind] if ts(r.get("at")) is not None]
+             for kind in ("viewed", "rejected")}
+    opened = {str(r.get("draft_id")) for r in timed["viewed"]}
+    rejected = {str(r.get("draft_id")) for r in timed["rejected"]}
     removed = {str(r.get("draft_id")) for r in by_kind["removed"]}
     shown = opened.union(*listed_by.values())
 
@@ -391,7 +403,7 @@ def build_report(posts: list, events: list, *, now: Optional[float] = None) -> d
 
     def users_of(kind: str) -> dict[str, set]:
         out: dict[str, set] = defaultdict(set)
-        for r in by_kind[kind]:
+        for r in timed[kind]:
             out[str(r.get("user_name") or "anon")].add(str(r.get("draft_id")))
         return out
 

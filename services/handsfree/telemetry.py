@@ -44,7 +44,9 @@ _READERS = 16                 # parallel reads; each one mostly waits for SMB
 _lock = threading.Lock()
 _files: dict[str, tuple] = {}         # path -> (mtime, size, record)
 _state: dict[str, Any] = {"loading": False, "done": 0, "total": 0,
-                          "error": "", "report": None, "read_at": 0.0}
+                          "error": "", "report": None,
+                          "read_at": 0.0,      # when the report shown was read
+                          "tried_at": 0.0}     # when the last read ended, failed or not
 
 
 class TelemetryUnavailable(RuntimeError):
@@ -193,7 +195,7 @@ def _refresh() -> None:
         print(f"[telemetry] report failed: {type(e).__name__}: {e}")
         error = "The usage records could not be turned into a report. The app log has the details."
     with _lock:
-        _state.update(loading=False, error=error)
+        _state.update(loading=False, error=error, tried_at=time.time())
         if report is not None:
             _state.update(report=report, read_at=time.time())
 
@@ -202,14 +204,17 @@ def snapshot(refresh: bool = False) -> dict:
     """What the page shows now; starts a background read when asked to, or
     when the numbers are missing or older than MAX_AGE_SEC. Never blocks.
 
-    After a failed read only an explicit ``refresh`` tries again, so a page
-    polling an unreachable share does not probe it every two seconds."""
+    A failed read is tried again like any other: on an explicit ``refresh``,
+    or once MAX_AGE_SEC has passed since the last attempt. Not sooner, so a
+    page polling an unreachable share does not probe it every two seconds;
+    and not never, so an open page recovers by itself when the share is back."""
     with _lock:
-        stale = time.time() - _state["read_at"] > MAX_AGE_SEC
-        start = not _state["loading"] and (refresh or (stale and not _state["error"]))
+        due = time.time() - max(_state["read_at"], _state["tried_at"]) > MAX_AGE_SEC
+        start = not _state["loading"] and (refresh or due)
         if start:
             _state.update(loading=True, error="", done=0, total=0)
-        out = {k: _state[k] for k in ("loading", "done", "total", "error", "report")}
+        # read_at tells the page one report from the next: as_of has whole seconds
+        out = {k: _state[k] for k in ("loading", "done", "total", "error", "report", "read_at")}
     if start:
         threading.Thread(target=_refresh, daemon=True, name="handsfree-telemetry").start()
     return out
@@ -220,7 +225,13 @@ def snapshot(refresh: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 
 def _day(value: Any) -> str:
-    return str(value or "")[:10]
+    """The calendar day a record's time text starts with, as YYYY-MM-DD.
+    "" when it does not start with a date: one malformed record must not
+    take the whole report down, so it is counted but not placed on a day."""
+    try:
+        return datetime.strptime(str(value or "")[:10], "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return ""
 
 
 def _when(record: dict, key: str = "at") -> float:
@@ -248,7 +259,8 @@ def _runs(processed: list, today: datetime) -> dict:
                                            if r.get("outcome") == "queued"),
            "worst_day": None, "last_failed_day": None, "runs_after_last_failure": None}
     if failed:
-        worst = max(sorted(days), key=lambda d: days[d]["error"])
+        # days[""] holds the runs whose time cannot be read; it is not a day
+        worst = max(sorted(d for d in days if d) or [""], key=lambda d: days[d]["error"])
         # Compared as instants: records carry their own UTC offset, and the
         # text of two times with different offsets does not sort by time.
         last = max(failed, key=_when)

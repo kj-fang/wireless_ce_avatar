@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -144,6 +145,20 @@ class TestTelemetryReport(unittest.TestCase):
         r = self._report([_processed("A", 3), _processed("B", 3, case="01000002")], [exact, cut])
         self.assertEqual([p["comparison"] for p in r["posts"]], ["truncated", "exact"])
 
+    def test_malformed_times_do_not_take_the_report_down(self):
+        bad_post = _post("B", 1, case="01000002")
+        bad_post["posted_at"] = "not a time"
+        r = self._report([_processed("A", 2), _processed("B", 2, case="01000002"),
+                          _processed("X", 0, at="yesterday-ish"), _processed("Y", 0, at=None),
+                          _processed("Z", 0, outcome="error", at="2026-13-45T99:00:00"),
+                          _event("viewed", "A", 1, at=12345), _listed("rev", "A")],
+                         [bad_post])
+        self.assertEqual((r["runs"]["total"], r["runs"]["failed"]), (5, 1))
+        self.assertEqual(sum(d["written"] + d["failed"] for d in r["runs"]["daily"]), 2)
+        self.assertEqual((r["runs"]["worst_day"]["failed"], r["runs"]["last_failed_day"]), (0, ""))
+        self.assertEqual([p["day"] for p in r["posts"]], [""])
+        self.assertTrue(all(len(d["day"]) == 10 for d in r["runs"]["daily"]))
+
     def test_failed_post_is_counted_but_not_listed(self):
         r = self._report([_processed("A", 2)], [_post("A", 1, ok=False)])
         self.assertEqual((r["failed_posts"], r["posts"], r["path"]["drafts"][3]), (1, [], 0))
@@ -180,7 +195,7 @@ class TestTelemetryReader(unittest.TestCase):
                   patch.object(gather, "_outbox_root", None),
                   patch.dict(telemetry._files, clear=True),
                   patch.dict(telemetry._state, {"loading": False, "done": 0, "total": 0, "error": "",
-                                                "report": None, "read_at": 0.0})):
+                                                "report": None, "read_at": 0.0, "tried_at": 0.0})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -317,16 +332,45 @@ class TestTelemetryReader(unittest.TestCase):
         self.assertTrue(telemetry._state["error"])
         self.assertFalse(telemetry._state["loading"])
 
-    def test_snapshot_starts_one_read_and_does_not_retry_after_an_error(self):
+    def test_snapshot_starts_one_read_and_does_not_hammer_a_share_that_is_down(self):
         with patch.object(telemetry.threading, "Thread") as thread:
             self.assertTrue(telemetry.snapshot()["loading"])
             telemetry.snapshot(refresh=True)                 # already running
             self.assertEqual(thread.call_count, 1)
-            telemetry._state.update(loading=False, error="share down")
+            telemetry._state.update(loading=False, error="share down", tried_at=time.time())
             self.assertFalse(telemetry.snapshot()["loading"])
             self.assertEqual(thread.call_count, 1)
             self.assertTrue(telemetry.snapshot(refresh=True)["loading"])
             self.assertEqual(thread.call_count, 2)
+
+    def test_snapshot_tries_again_by_itself_once_the_failed_read_is_old(self):
+        """An open page recovers when the share is back, without a click."""
+        with patch.object(telemetry.threading, "Thread") as thread:
+            telemetry._state.update(error="share down",
+                                    tried_at=time.time() - telemetry.MAX_AGE_SEC - 1)
+            self.assertTrue(telemetry.snapshot()["loading"])
+            self.assertEqual(thread.call_count, 1)
+
+    def test_share_that_comes_back_is_read_on_the_next_try(self):
+        self._write("handsfree_events", "a", _processed("A", 1))
+        with patch.object(telemetry, "_load", side_effect=telemetry.TelemetryUnavailable("down")):
+            telemetry._refresh()
+        self.assertEqual((telemetry._state["error"], telemetry._state["report"]), ("down", None))
+        self.assertGreater(telemetry._state["tried_at"], 0)
+        telemetry._refresh()
+        self.assertEqual(telemetry._state["error"], "")
+        self.assertEqual(telemetry._state["report"]["path"]["drafts"][0], 1)
+
+    def test_each_read_has_its_own_stamp(self):
+        """as_of has whole seconds; the page tells two reads apart by read_at."""
+        self._write("handsfree_events", "a", _processed("A", 1))
+        telemetry._refresh()
+        first = telemetry._state["read_at"]
+        time.sleep(0.02)
+        telemetry._refresh()
+        self.assertGreater(telemetry._state["read_at"], first)
+        with patch.object(telemetry.threading, "Thread"):
+            self.assertEqual(telemetry.snapshot()["read_at"], telemetry._state["read_at"])
 
 
 class TestTelemetryRoutes(BaseTestCase):

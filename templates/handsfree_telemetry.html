@@ -177,8 +177,8 @@ function render(r) {
   const [written, shown, opened, posted] = r.path.drafts, runs = r.runs;
   const undecided = r.state.opened + r.state.unopened_old + r.state.unopened_new;
   const removed = Object.entries(r.removed_by_reason).map(([k, v]) => `${REASONS[k] || k} ${v}`).join(', ');
-  const failure = runs.failed ? `The worst day was ${day(runs.worst_day.day, true)}, with ${n(runs.worst_day.failed, 'failure')} in ${n(runs.worst_day.total, 'run')}.
-    The last failure was on ${day(runs.last_failed_day, true)}, with ${n(runs.runs_after_last_failure, 'run')} since then.
+  const failure = runs.failed ? `${runs.worst_day.day && runs.worst_day.failed ? `The worst day was ${day(runs.worst_day.day, true)}, with ${n(runs.worst_day.failed, 'failure')} in ${n(runs.worst_day.total, 'run')}.` : ''}
+    ${runs.last_failed_day ? `The last failure was on ${day(runs.last_failed_day, true)}, with ${n(runs.runs_after_last_failure, 'run')} since then.` : ''}
     The records do not say why a run failed.` : 'No run has failed.';
   const extras = [r.auto_posted && `${n(r.auto_posted, 'draft')} the server posted by itself`, r.trial_drafts && n(r.trial_drafts, 'trial draft')].filter(Boolean);
   const counts = rows => rows.map(g => [g.name, g.drafts, g.cases, g.opened, g.posted]);
@@ -223,9 +223,10 @@ function render(r) {
   if (keepTable) document.querySelector('#report details').open = true;
 }
 
-let shownAsOf = '', timer = 0, busy = false;
+let shownAsOf = '', shownRead = 0, timer = 0, busy = false, refreshWanted = false;
 async function update(refresh) {
-  if (busy) return;
+  // A Refresh pressed while a poll is on its way is kept, not dropped.
+  if (busy) { refreshWanted = refreshWanted || refresh === true; return; }
   busy = true;
   clearTimeout(timer);
   let d;
@@ -238,7 +239,7 @@ async function update(refresh) {
   }
   busy = false;
   const r = d.report;
-  if (r && r.as_of !== shownAsOf) { shownAsOf = r.as_of; render(r); }
+  if (r && d.read_at !== shownRead) { shownRead = d.read_at; shownAsOf = r.as_of; render(r); }
   $('refresh').disabled = d.loading;
   $('error').hidden = !d.error;
   $('error').textContent = d.error ? d.error + (shownAsOf ? ' The numbers below are from the last successful read.' : '') : '';
@@ -248,6 +249,7 @@ async function update(refresh) {
     d.loading && (d.total ? `Reading the shared folder: ${d.done} of ${d.total} records.`
       : shownAsOf ? 'Checking for new records.' : 'Looking for records on the shared folder. The first read can take a minute or two.'),
   ].filter(Boolean).join(' ');
+  if (refreshWanted) { refreshWanted = false; update(true); return; }
   timer = setTimeout(update, d.loading ? POLL_MS : AUTO_REFRESH_MS);
 }
 $('refresh').addEventListener('click', () => update(true));

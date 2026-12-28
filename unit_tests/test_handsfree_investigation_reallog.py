@@ -31,8 +31,16 @@ LOG_LINES = [
 
 
 def log_request(request_id="ER01", **changes):
-    base = make_request(request_id).model_copy(update={"source_types": ["LOG_FILE"], "search_hints": []})
+    base = make_request(request_id).model_copy(update={
+        "source_types": ["LOG_FILE"], "search_hints": [], "log_categories": ["connectivity"],
+    })
     return EvidenceRequest.model_validate({**base.model_dump(), **changes})
+
+
+def filter_trace():
+    return [{"category_ids": ["connectivity"], "skill_id": "connection_flow",
+             "fingerprint": "a" * 64, "keywords": ["disconnect"], "exclusive": [],
+             "matched_lines": 1, "retained_lines": 3}]
 
 
 class TempFiles(unittest.TestCase):
@@ -56,10 +64,14 @@ class TempFiles(unittest.TestCase):
                 decode_calls.append(capture.capture_id)
             return self.write_log(capture.capture_id + ".etl.log", ["other capture line"] + LOG_LINES)
 
-        return LogSource(domain="wifi", captures=[current, *others], current_id="CAP_A", attachments=[],
-                         decode=decode, analyze=analyze or (lambda **kw: {"type": "text", "data": "x"}),
-                         context=AnalysisContext(case_nbr="01090001", description="Wi-Fi drops",
-                                                 issue_time="12/01/2026 10:02"), extra_decode_budget=budget)
+        source = LogSource(domain="wifi", captures=[current, *others], current_id="CAP_A", attachments=[],
+                           decode=decode, analyze=analyze or (lambda **kw: {"type": "text", "data": "x"}),
+                           context=AnalysisContext(case_nbr="01090001", description="Wi-Fi drops",
+                                                   issue_time="12/01/2026 10:02"), extra_decode_budget=budget)
+        source.skills = {"connection_flow": SimpleNamespace(
+            name="Connection Flow", description="test", keywords=["disconnect"],
+            exclusive=[], expert_rules="test rules")}
+        return source
 
 
 class TestRequestContract(unittest.TestCase):
@@ -100,12 +112,13 @@ class TestEchoLogSteering(unittest.TestCase):
 
     def plan(self, **fields):
         reply = {"status": "NEED_EVIDENCE", "reason": "Look at the log", "source_kind": "LOG",
-                 "requested_fact": "What happens at the disconnect", "search_hints": ["disconnect"],
+             "requested_fact": "What happens at the disconnect", "log_categories": ["connectivity"],
                  "next_step": "Analyze the log", **fields}
         prompts = []
         result = plan_next_step(self.state, ask=lambda prompt: prompts.append(prompt) or json.dumps(reply),
                                 available_source_types=("CUSTOMER_COMMENT", "LOG_FILE"),
                                 available_source_counts={"CUSTOMER_COMMENT": 1, "LOG_FILE": 1},
+                                available_log_categories=("connectivity", "disconnection", "p2p"),
                                 log_inventory=self.INVENTORY)
         return result.output, prompts[0]
 
@@ -119,7 +132,8 @@ class TestEchoLogSteering(unittest.TestCase):
         output, _ = self.plan(log_time_hint="12/01/2026 10:02:01")
         self.assertEqual(output.status, "NEED_EVIDENCE")
         self.assertEqual(output.request.log_time_hint, "12/01/2026 10:02:01")
-        self.assertEqual(output.request.search_hints, ["disconnect"])
+        self.assertEqual(output.request.log_categories, ["connectivity"])
+        self.assertEqual(output.request.search_hints, [])
         self.assertIsNone(output.request.log_capture_id)
 
     def test_another_capture_needs_a_known_id_and_a_reason(self):
@@ -160,11 +174,14 @@ class TestFileEvidence(TempFiles):
         facts = source.facts(capture)
         state, request = self.retrieving()
         output = retrieve_log_file_candidate(state, request, case_id=state.case_id,
-                                             source_reference="CAP_A (analysis 1)", facts=facts)
+                                             source_reference="CAP_A (analysis 1)", facts=facts,
+                                             skill_filter_trace=filter_trace())
         item = output.evidence_items[0]
         self.assertEqual((item.content_hash, item.source_location.line_end), (facts.sha256, 4))
         self.assertEqual(item.raw_excerpt, facts.head)
         self.assertEqual(item.relevance, "CONTEXT_ONLY")
+        self.assertEqual(item.skill_filter_trace[0].skill_id, "connection_flow")
+        self.assertEqual(item.skill_filter_trace[0].fingerprint, "a" * 64)
         self.assertIn("4 lines", item.extracted_fact)
         analyzing = apply_retrieval(state, request.request_id, output)
         self.assertEqual(analyzing.status, "ANALYZING_LOG")
@@ -174,7 +191,8 @@ class TestFileEvidence(TempFiles):
         facts = source.facts(source.capture("CAP_A"))
         state, request = self.retrieving()
         first = apply_retrieval(state, request.request_id, retrieve_log_file_candidate(
-            state, request, case_id=state.case_id, source_reference="CAP_A (analysis 1)", facts=facts))
+            state, request, case_id=state.case_id, source_reference="CAP_A (analysis 1)", facts=facts,
+            skill_filter_trace=filter_trace()))
         self.assertEqual(first.status, "ANALYZING_LOG")
         again = first.model_copy(update={"status": "RETRIEVING", "evidence_requests": [
             item.model_copy(update={"status": "FOUND"}) for item in first.evidence_requests]})
@@ -182,7 +200,8 @@ class TestFileEvidence(TempFiles):
                                   log_request("ER02", log_time_hint="10:02"))
         second_request = second.evidence_requests[-1]
         out = retrieve_log_file_candidate(second, second_request, case_id=second.case_id,
-                                          source_reference="CAP_A (analysis 2)", facts=facts)
+                                          source_reference="CAP_A (analysis 2)", facts=facts,
+                                          skill_filter_trace=filter_trace())
         self.assertEqual(apply_retrieval(second, second_request.request_id, out).status, "ANALYZING_LOG")
 
     def test_not_found_is_never_a_claim_of_absence(self):
@@ -209,12 +228,13 @@ class TestFileEvidence(TempFiles):
 
 class TestFormalAgentAnalysis(TempFiles):
     def analyzing(self, source, request=None):
-        request = request or log_request(search_hints=["disconnect"], log_time_hint="12/01/2026 10:02:01")
+        request = request or log_request(log_time_hint="12/01/2026 10:02:01")
         state = request_evidence(route_case(make_state(), "DEBUG_REQUIRED"), request)
         running = state.evidence_requests[-1]
         facts = source.facts(source.capture("CAP_A"))
         state = apply_retrieval(state, running.request_id, retrieve_log_file_candidate(
-            state, running, case_id=state.case_id, source_reference="CAP_A (analysis 1)", facts=facts))
+            state, running, case_id=state.case_id, source_reference="CAP_A (analysis 1)", facts=facts,
+            skill_filter_trace=filter_trace()))
         return state, running, log_analysis_handoff(state, state.evidence_items[0].evidence_id)
 
     def llm(self, calls):
@@ -238,13 +258,13 @@ class TestFormalAgentAnalysis(TempFiles):
                                                   self.llm(calls), request=running)
         return output, usage, seen, state
 
-    def test_the_agent_is_steered_by_the_objective_hints_and_time_clue(self):
+    def test_the_agent_is_steered_by_the_objective_and_time_clue(self):
         report = {"type": "report", "data": {"markdown_summary": "Disconnect after inactivity"},
                   "key_log_rows": [{"lineNumber": 2, "text": LOG_LINES[1]}]}
         output, usage, seen, _ = self.run_analysis(report)
         self.assertEqual(output.status, "COMPLETE")
         self.assertTrue(seen["objective"].startswith("Operating channel"))
-        self.assertIn("Look for: disconnect", seen["objective"])
+        self.assertNotIn("Look for:", seen["objective"])
         self.assertIn("read_log_lines", seen["objective"])                      # told when the raw-line tool fits
         self.assertEqual((seen["time_hint"] if "time_hint" in seen else seen["issue_time"]),
                          "12/01/2026 10:02:01")
@@ -343,10 +363,11 @@ class TestEndToEnd(TempFiles):
     """The Investigator asks for the log, then another capture, then one it may no longer open."""
 
     def plans(self):
-        log = {"status": "NEED_EVIDENCE", "source_kind": "LOG", "next_step": "Analyze the log"}
+        log = {"status": "NEED_EVIDENCE", "source_kind": "LOG", "next_step": "Analyze the log",
+               "log_categories": ["connectivity"]}
         return iter([
             json.dumps({**log, "reason": "Look at the disconnect", "requested_fact": "Disconnect cause",
-                        "search_hints": ["disconnect"], "log_time_hint": "12/01/2026 10:02:01"}),
+                        "log_time_hint": "12/01/2026 10:02:01"}),
             json.dumps({**log, "reason": "Try the other capture", "requested_fact": "Roaming behaviour",
                         "log_capture_id": "CAP_B", "log_capture_reason": "Its stamp is nearer the failure"}),
             json.dumps({**log, "reason": "And one more", "requested_fact": "Association events",
@@ -399,16 +420,22 @@ class TestEndToEnd(TempFiles):
         usage_roles = [call["role"] for call in state["usage_calls"]]
         self.assertEqual(usage_roles.count("LOG_ANALYZER"), 2)               # one counted model call per analysis
 
-    def test_without_a_log_source_the_old_pasted_excerpt_path_is_unchanged(self):
+    def test_without_a_log_source_the_pasted_excerpt_is_skill_filtered(self):
         plans = iter([
             json.dumps({"status": "NEED_EVIDENCE", "source_kind": "LOG", "reason": "r",
-                        "requested_fact": "Disconnect events", "search_hints": [], "next_step": "n"}),
+                        "requested_fact": "Disconnect events", "log_categories": ["connectivity"],
+                        "next_step": "n"}),
             json.dumps({"status": "INCONCLUSIVE", "reason": "stop", "next_step": "n"}),
         ])
         llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Failure"}))
-        result = run_manual_question("Wi-Fi drops", self.root / "store2", llm=llm,
-                                     log_text="10:00:00.000 [WDI] [INFO] [1] [func] (42): WDI_TASK_DISCONNECT got task\n",
-                                     ask_investigation=lambda prompt: next(plans))
+        with patch("services.handsfree.investigation_demo.load_beacon_skills", return_value={
+            "connection_flow": SimpleNamespace(name="Connection Flow", description="test",
+                                keywords=["WDI_TASK_DISCONNECT"],
+                                exclusive=[], expert_rules="test rules")}):
+            result = run_manual_question(
+            "Wi-Fi drops", self.root / "store2", llm=llm,
+            log_text="10:00:00.000 [WDI] [INFO] [1] [func] (42): WDI_TASK_DISCONNECT got task\n",
+            ask_investigation=lambda prompt: next(plans))
         self.assertEqual(result["state"]["evidence_items"][0]["source_reference"], "manual/wifi-log")
 
 

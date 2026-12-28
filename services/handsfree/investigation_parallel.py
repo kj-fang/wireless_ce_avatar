@@ -217,12 +217,13 @@ def _log_source_for(snapshot: dict | None, log_runner, trigger_time: Any = None,
     if not snapshot or log_runner is None:
         return None
 
-    def analyze(*, log_path, domain, objective, issue_time, context, client, step_callback=None):
+    def analyze(*, log_path, domain, objective, issue_time, context, client, step_callback=None,
+                allowed_skills=None):
         return log_runner.analyze_log_directed(
             log_path=log_path, domain=domain, objective=objective, issue_time=issue_time,
             case_nbr=context.case_nbr, subject=context.subject, description=context.description,
             issue_type=context.issue_type, attachment_time=context.attachment_time,
-            env_detail=context.env_detail, client=client,
+            env_detail=context.env_detail, client=client, allowed_skills=allowed_skills,
             **({"step_callback": step_callback} if step_callback else {}))
 
     prepare = getattr(log_runner, "prepare_archive_log", None)
@@ -249,6 +250,9 @@ def _log_source_for(snapshot: dict | None, log_runner, trigger_time: Any = None,
     source = build_log_source(snapshot, decode=getattr(log_runner, "_decode_capture", None), analyze=analyze,
                               trigger_time=trigger_time, archive_loader=load if prepare else None,
                               align=align)
+    build_agent = getattr(log_runner, "_build_agent", None)
+    if source is not None and callable(build_agent):
+        source.skills = dict(build_agent(source.domain).skills)
     if source is not None and archive:
         source.prefer(archive, pinned=pinned)        # the log this request is about comes first (only one if pinned)
     if source is not None and candidates is not None:

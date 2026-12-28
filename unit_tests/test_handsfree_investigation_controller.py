@@ -35,7 +35,9 @@ class TestInvestigationController(unittest.TestCase):
     def test_log_request_allowed_after_text_search_makes_no_progress(self):
         state = make_state().model_copy(update={"status": "INVESTIGATING",
                                                "stop_reason": "Search produced no new evidence"})
-        log_request = make_request().model_copy(update={"source_types": ["LOG_FILE"]})
+        log_request = make_request().model_copy(update={"source_types": ["LOG_FILE"],
+                                                        "search_hints": [],
+                                                        "log_categories": ["connectivity"]})
         requested = request_evidence(state, log_request)
         self.assertEqual(requested.status, "RETRIEVING")
         self.assertEqual(requested.evidence_requests[-1].source_types, ["LOG_FILE"])

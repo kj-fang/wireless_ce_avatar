@@ -32,6 +32,7 @@ class TestDirectedAnalysis(unittest.TestCase):
     def setUp(self):
         self.runner = HandsfreeRunner()
         self.agent = FakeAgent()
+        self.agent.skills = {"connection_flow": object(), "wfd_p2p_flow": object()}
         self.built = []
         self.runner._build_agent = lambda domain="wifi", client=None: (self.built.append((domain, client)) or self.agent)
 
@@ -58,6 +59,15 @@ class TestDirectedAnalysis(unittest.TestCase):
     def test_a_time_clue_is_added_to_the_message_like_the_analysis_does_for_an_issue_time(self):
         self.runner.analyze_log_directed(log_path="x.log", domain="bt", objective="Find it", issue_time="10:02")
         self.assertEqual(self.agent.messages[0][0], "Find it at around 10:02")
+
+    def test_only_the_category_skill_subset_is_available_to_the_analyzer(self):
+        selected = {"wfd_p2p_flow": self.agent.skills["wfd_p2p_flow"]}
+        self.runner.analyze_log_directed(log_path="x.log", domain="wifi", objective="Inspect P2P",
+                                         allowed_skills=selected)
+        self.assertEqual(self.agent.skills, selected)
+        with self.assertRaisesRegex(ValueError, "category Skills are unavailable"):
+            self.runner.analyze_log_directed(log_path="x.log", domain="wifi", objective="Inspect P2P",
+                                             allowed_skills={"unknown": object()})
 
     def test_a_broken_time_clue_never_stops_the_analysis(self):
         self.runner.analyze_log_directed(log_path="missing.log", domain="wifi", objective="Find it",

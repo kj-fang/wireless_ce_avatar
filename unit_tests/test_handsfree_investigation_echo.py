@@ -16,15 +16,40 @@ class TestEchoInvestigation(unittest.TestCase):
 
     def test_log_request_requires_available_log_and_preserves_objective(self):
         response = json.dumps({"status": "NEED_EVIDENCE", "source_kind": "LOG", "reason": "Check log",
-                               "requested_fact": "Inspect GO negotiation", "search_hints": [],
+                               "requested_fact": "Inspect GO negotiation", "log_categories": ["p2p"],
                                "next_step": "Analyze the supplied log"})
         result = plan_next_step(self.state, ask=lambda prompt: response,
                                 available_source_types=("CUSTOMER_COMMENT", "LOG_FILE"),
-                                available_source_counts={"CUSTOMER_COMMENT": 1, "LOG_FILE": 1})
+                                available_source_counts={"CUSTOMER_COMMENT": 1, "LOG_FILE": 1},
+                                available_log_categories=("connectivity", "p2p"))
         self.assertEqual(result.output.request.source_types, ["LOG_FILE"])
         self.assertEqual(result.output.request.requested_fact, "Inspect GO negotiation")
+        self.assertEqual(result.output.request.log_categories, ["p2p"])
+        self.assertEqual(result.output.request.search_hints, [])
         missing = plan_next_step(self.state, ask=lambda prompt: response)
         self.assertEqual(missing.output.status, "BLOCKED")
+
+    def test_log_request_rejects_unknown_or_unavailable_categories(self):
+        response = json.dumps({"status": "NEED_EVIDENCE", "source_kind": "LOG", "reason": "Check log",
+                               "requested_fact": "Inspect connection", "log_categories": ["not-a-category"],
+                               "next_step": "Analyze the log"})
+        result = plan_next_step(self.state, ask=lambda prompt: response,
+                                available_source_types=("LOG_FILE",),
+                                available_log_categories=("connectivity",))
+        self.assertEqual(result.output.status, "BLOCKED")
+
+    def test_prompt_explains_category_scope_and_requires_evidence_based_selection(self):
+        prompts = []
+        response = json.dumps({"status": "INCONCLUSIVE", "reason": "Need a clearer symptom",
+                               "next_step": "Ask whether the issue occurs during P2P discovery or after pairing"})
+        plan_next_step(self.state, ask=lambda prompt: prompts.append(prompt) or response,
+                       available_source_types=("LOG_FILE",),
+                       available_log_categories=("p2p",))
+        self.assertIn('Wi-Fi Direct / Miracast', prompts[0])
+        self.assertIn('"mapped_skills": []', prompts[0])
+        self.assertIn("Choose the most specific category", prompts[0])
+        self.assertIn("do not guess", prompts[0])
+        self.assertIn("state the symptom/evidence that supports", prompts[0])
 
     def test_valid_plan_produces_scoped_request_and_unknown_usage(self):
         prompts = []

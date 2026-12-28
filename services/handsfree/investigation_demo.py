@@ -22,6 +22,7 @@ from .investigation_controller import (
     request_evidence,
     resume_with_comment, route_case, set_round_budget, stop_for_customer,
 )
+from .investigation_categories import available_categories, describe_categories, resolve_skill_filters
 from .investigation_echo import plan_next_step
 from .investigation_history import (
     ROUNDS_WITH_HISTORY, build_comments, has_support_comment, verify_claim,
@@ -31,9 +32,10 @@ from .investigation_log_analyzer import (
 )
 from .investigation_cost import usage_cost
 from .investigation_narrowing import (
-    ANALYSIS_INPUT_TOKEN_CAP, MAX_ARCHIVE_TRIES, NO_KEYWORDS_REASON, decide_log_scope, find_trigger_time,
+    ANALYSIS_INPUT_TOKEN_CAP, MAX_ARCHIVE_TRIES, decide_log_scope, decide_skill_scope,
+    find_trigger_time,
     write_scoped_log,
-    flags_text, has_keywords,
+    flags_text,
 )
 from .investigation_question import answer_question, classify_input
 from .investigation_reply import reply_kind, write_customer_reply
@@ -181,6 +183,18 @@ def _rows_from_history(history: list[str], earlier: list[str]) -> list[dict]:
     return rows
 
 
+def _filter_pasted_log(text: str, skill_filters):
+    with tempfile.TemporaryDirectory(prefix="beacon_skill_log_") as directory:
+        source = Path(directory) / "source.log"
+        excerpt = Path(directory) / "excerpt.log"
+        source.write_text(text, encoding="utf-8")
+        scope = decide_skill_scope(skill_filters=skill_filters, log_path=str(source))
+        if not scope.ok:
+            return "", scope
+        write_scoped_log(str(source), list(scope.keep), str(excerpt))
+        return excerpt.read_text(encoding="utf-8"), scope
+
+
 def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask_investigation=None,
                         history: list[str] | None = None, description: str = "",
                         log_text: str = "", log_domain: str = "wifi", resume: bool = False,
@@ -275,6 +289,15 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
     elif log_text.strip():
         available_types.append("LOG_FILE")
         source_counts["LOG_FILE"] = 1
+    log_domain_for_plan = log_source.domain if log_source is not None else log_domain
+    log_runtime_skills = {}
+    if "LOG_FILE" in available_types:
+        log_runtime_skills = (getattr(log_source, "skills", None) if log_source is not None else None)
+        if not log_runtime_skills:
+            log_runtime_skills = load_beacon_skills(llm, log_domain_for_plan)
+        available_log_categories = available_categories(log_domain_for_plan, log_runtime_skills)
+    else:
+        available_log_categories = ()
 
     def report(role: str, phase: str, message: str, **details) -> None:
         if progress is not None:
@@ -308,6 +331,12 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         nonlocal state
         customer_time = None
         scope = None
+        runtime_skills = log_runtime_skills
+        try:
+            skill_filters = resolve_skill_filters(request.log_categories, log_source.domain, runtime_skills)
+        except ValueError as error:
+            halt_log_request(request, f"The mapped Avatar Skill filter is unavailable ({error}).", False)
+            return
         if narrowing:
             customer_time = find_trigger_time(comment)
             if not customer_time:
@@ -318,9 +347,6 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                     "The comment that triggered this analysis states no time (to the minute), so no log was "
                     "chosen or downloaded. Please provide the exact date and time the issue occurred, matching "
                     "the attached logs, and tell us which attached log it is about."), True)
-                return
-            if not has_keywords(request.search_hints):
-                halt_log_request(request, NO_KEYWORDS_REASON, False)
                 return
             found, note = log_source.select_archive_for_time(customer_time, max_tries=MAX_ARCHIVE_TRIES)
             state = persist(record_evidence_log_choice(state, note, log_source.active_archive))
@@ -345,16 +371,22 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                    model_usage="NO_MODEL_CALL")
             return
         if narrowing:
-            scope = decide_log_scope(search_hints=request.search_hints, log_time_hint=request.log_time_hint,
+            scope = decide_log_scope(skill_filters=skill_filters, log_time_hint=request.log_time_hint,
                                      customer_time=customer_time, log_path=capture.log_path,
                                      align=log_source.align_time)
             if not scope.ok:
                 halt_log_request(request, scope.reason, scope.customer_actionable)
                 return
+        else:
+            scope = decide_skill_scope(skill_filters=skill_filters, log_path=capture.log_path)
+            if not scope.ok:
+                halt_log_request(request, scope.reason, False)
+                return
         facts = log_source.facts(capture)
         retrieval = retrieve_log_file_candidate(
             state, request, case_id=state.case_id,
-            source_reference=f"{capture.capture_id} ({state.run_id} analysis {state.current_round})", facts=facts)
+            source_reference=f"{capture.capture_id} ({state.run_id} analysis {state.current_round})", facts=facts,
+            skill_filter_trace=list(scope.skill_trace if scope else ()))
         state = persist(apply_retrieval(state, request.request_id, retrieval))
         candidate = retrieval.log_candidates[0]
         report("EVIDENCE_RETRIEVAL", "completed",
@@ -381,8 +413,9 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                 scoped = (excerpt, list(scope.keep))
             log_output, log_usage = analyze_with_formal_agent(
                 log_source, capture, handoff, state, llm, request=request,
-                time_hint=scope.issue_time if scope else None,
+                time_hint=scope.issue_time if scope and scope.issue_time else None,
                 input_token_cap=ANALYSIS_INPUT_TOKEN_CAP if scope else None, trace=agent_steps,
+                allowed_skills={item.skill_id: runtime_skills[item.skill_id] for item in skill_filters},
                 **({"prompt_cache": True} if prompt_cache else {}),
                 **({"scoped": scoped} if scoped else {}))
         except Exception as error:
@@ -468,6 +501,11 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
         report("INVESTIGATION", "started", "Asking Echo to select the next investigation action")
         plan = plan_next_step(state, ask=ask_investigation, available_source_types=tuple(available_types),
                               available_source_counts=source_counts,
+                              available_log_categories=(available_log_categories
+                                                        if "LOG_FILE" in available_types else ()),
+                              available_log_category_details=(describe_categories(
+                                  available_log_categories, log_domain_for_plan, log_runtime_skills)
+                                  if "LOG_FILE" in available_types else []),
                               log_inventory=log_source.inventory() if log_source is not None else None,
                               **({"case_background": background} if background else {}),
                               **({"log_narrowing": True} if narrowing else {}),
@@ -519,37 +557,46 @@ def run_manual_question(comment: str, root: Path, *, llm, ask_question=None, ask
                plan.output.reason, next_step=plan.output.next_step, usage=plan.usage.model_dump(mode="json"))
         if state.status == "RETRIEVING":
             request = state.evidence_requests[-1]
-            report("EVIDENCE_RETRIEVAL", "started", request.requested_fact, search_hints=request.search_hints)
+            report("EVIDENCE_RETRIEVAL", "started", request.requested_fact,
+                   log_categories=request.log_categories if request.source_types == ["LOG_FILE"] else [])
             if request.source_types == ["LOG_FILE"] and log_source is not None:
                 file_log_step(request)
                 continue
             if request.source_types == ["LOG_FILE"]:
+                try:
+                    skill_filters = resolve_skill_filters(request.log_categories, log_domain, log_runtime_skills)
+                except ValueError as error:
+                    retrieval = log_scope_stopped(state, request, case_id=state.case_id,
+                                                  reason=f"The mapped Avatar Skill filter is unavailable ({error}).")
+                    state = persist(apply_retrieval(state, request.request_id, retrieval))
+                    report("EVIDENCE_RETRIEVAL", "failed", retrieval.reason, search_status="PARTIAL",
+                           model_usage="NO_MODEL_CALL", stopped_before_analysis=True)
+                    continue
+                filtered_text, scope = _filter_pasted_log(log_text, skill_filters)
+                if not scope.ok:
+                    retrieval = log_scope_stopped(state, request, case_id=state.case_id, reason=scope.reason)
+                    state = persist(apply_retrieval(state, request.request_id, retrieval))
+                    report("EVIDENCE_RETRIEVAL", "failed", scope.reason, search_status="PARTIAL",
+                           model_usage="NO_MODEL_CALL", stopped_before_analysis=True)
+                    continue
                 retrieval = retrieve_log_candidate(
                     state, request, case_id=state.case_id,
-                    source_reference=f"manual/{log_domain}-log", text=log_text,
+                    source_reference=f"manual/{log_domain}-log", text=filtered_text,
+                    skill_filter_trace=scope.skill_trace,
                 )
                 state = persist(apply_retrieval(state, request.request_id, retrieval))
                 candidate = retrieval.log_candidates[0]
-                report("EVIDENCE_RETRIEVAL", "completed", "Found the supplied case log excerpt",
+                report("EVIDENCE_RETRIEVAL", "completed", scope.reason,
                        model_usage="NO_MODEL_CALL", evidence_id=candidate.evidence_id,
-                       source_reference=candidate.source_reference)
+                       source_reference=candidate.source_reference, filter_trace=list(scope.skill_trace))
                 handoff = log_analysis_handoff(state, candidate.evidence_id)
                 report("LOG_ANALYZER", "started", handoff.analysis_objective,
                        source_reference=handoff.source_reference, evidence_id=handoff.evidence_id)
                 try:
-                    skills = load_beacon_skills(llm, log_domain)
-                    if not skills:
-                        log_usage = []
-                        log_output = LogAnalyzerOutput(
-                            schema_version="1", case_id=state.case_id, run_id=state.run_id,
-                            handoff_id="log-skills-unavailable", state_revision=state.revision,
-                            role="LOG_ANALYZER", status="ERROR",
-                            reason="Beacon log skills are unavailable; load the configured skills before analysis.",
-                        )
-                    else:
-                        log_output, log_usage = analyze_with_beacon_agent(
-                            log_text, handoff, state, llm, domain=log_domain, skills=skills,
-                        )
+                    selected_skills = {item.skill_id: log_runtime_skills[item.skill_id] for item in skill_filters}
+                    log_output, log_usage = analyze_with_beacon_agent(
+                        filtered_text, handoff, state, llm, domain=log_domain, skills=selected_skills,
+                    )
                 except Exception:
                     log_usage = []
                     log_output = LogAnalyzerOutput(

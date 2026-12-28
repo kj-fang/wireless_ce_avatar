@@ -26,13 +26,19 @@ class TestTextRetrieval(unittest.TestCase):
                                       complete_source_types={"CUSTOMER_COMMENT"}, **kwargs)
 
     def test_log_candidate_is_case_scoped_and_handoff_preserves_objective(self):
-        request = make_request().model_copy(update={"source_types": ["LOG_FILE"], "requested_fact": "Inspect WFD"})
+        request = make_request().model_copy(update={"source_types": ["LOG_FILE"], "requested_fact": "Inspect WFD",
+                                                   "search_hints": [], "log_categories": ["connectivity"]})
         state = request_evidence(route_case(make_state(), "DEBUG_REQUIRED"), request)
         running = state.evidence_requests[-1]
         with self.assertRaises(ValueError):
             retrieve_log_candidate(state, running, case_id="OTHER", source_reference="manual/log", text="log")
         result = retrieve_log_candidate(state, running, case_id=state.case_id,
-                                        source_reference="manual/log", text="line 1\nline 2")
+                                        source_reference="manual/log", text="line 1\nline 2",
+                                        skill_filter_trace=[{"category_ids": ["connectivity"],
+                                                             "skill_id": "connection_flow",
+                                                             "fingerprint": "a" * 64, "keywords": ["line"],
+                                                             "exclusive": [], "matched_lines": 2,
+                                                             "retained_lines": 2}])
         altered = result.model_copy(deep=True)
         altered.log_candidates[0] = altered.log_candidates[0].model_copy(update={"source_reference": "other/log"})
         with self.assertRaises(InvalidTransition):

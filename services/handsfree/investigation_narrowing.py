@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
+from .investigation_categories import SkillFilter, compile_keyword
+
 NARROWING_ENV = "AVATAR_INVESTIGATION_LOG_NARROWING"
 PROMPT_CACHE_ENV = "AVATAR_INVESTIGATION_PROMPT_CACHE"
 CONTEXT_ENV = "AVATAR_INVESTIGATION_CASE_CONTEXT"
@@ -250,6 +252,7 @@ class FilterResult:
     matched: int                     # lines that contain a keyword
     per_keyword: list[tuple[str, int]]   # keyword -> matching lines, most frequent first
     est_tokens: int = 0              # the kept lines' size in tokens (bytes / CHARS_PER_TOKEN, rounded up)
+    skill_trace: list[dict] | None = None
 
 
 def filter_window(log_path: str, first: int, last: int, keywords: list[str],
@@ -288,6 +291,69 @@ def filter_window(log_path: str, first: int, last: int, keywords: list[str],
     return FilterResult(kept, last - first + 1, len(hits), ranked, -(-kept_bytes // CHARS_PER_TOKEN))
 
 
+def filter_skill_window(log_path: str, first: int, last: int, skill_filters: list[SkillFilter],
+                        context: int = FILTER_CONTEXT_LINES) -> FilterResult:
+    compiled = [(item, [(word, compile_keyword(word)) for word in item.keywords],
+                 [compile_keyword(word) for word in item.exclusive]) for item in skill_filters]
+    hit_lines = {item.skill_id: set() for item, _, _ in compiled}
+    counts: dict[str, int] = {}
+    sizes: dict[int, int] = {}
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as handle:
+        for number, line in enumerate(handle, 1):
+            if number < first:
+                continue
+            if number > last:
+                break
+            sizes[number] = len(line.encode("utf-8", "ignore")) + (0 if line.endswith("\n") else 1)
+            for item, patterns, _ in compiled:
+                found = False
+                for keyword, pattern in patterns:
+                    if pattern.search(line):
+                        counts[f"{item.skill_id}:{keyword}"] = counts.get(f"{item.skill_id}:{keyword}", 0) + 1
+                        found = True
+                if found:
+                    hit_lines[item.skill_id].add(number)
+
+    candidates = {}
+    for item, _, _ in compiled:
+        candidates[item.skill_id] = {
+            line_number
+            for number in hit_lines[item.skill_id]
+            for line_number in range(max(first, number - context), min(last, number + context) + 1)
+        }
+    wanted = set().union(*candidates.values()) if candidates else set()
+    candidate_text = {}
+    if wanted:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as handle:
+            for number, line in enumerate(handle, 1):
+                if number in wanted:
+                    candidate_text[number] = line
+                if number >= last:
+                    break
+
+    kept_by_skill = {}
+    for item, _, excludes in compiled:
+        kept_by_skill[item.skill_id] = {
+            number for number in candidates[item.skill_id]
+            if not any(pattern.search(candidate_text.get(number, "")) for pattern in excludes)
+        }
+    kept = sorted(set().union(*kept_by_skill.values()) if kept_by_skill else set())
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    kept_bytes = sum(sizes.get(number, 0) for number in kept)
+    trace = [{
+        "category_ids": list(item.category_ids),
+        "skill_id": item.skill_id,
+        "fingerprint": item.fingerprint,
+        "keywords": list(item.keywords),
+        "exclusive": list(item.exclusive),
+        "matched_lines": len(hit_lines[item.skill_id]),
+        "retained_lines": len(kept_by_skill[item.skill_id]),
+    } for item, _, _ in compiled]
+    matched = len(set().union(*hit_lines.values()) if hit_lines else set())
+    return FilterResult(kept, last - first + 1, matched, ranked,
+                        -(-kept_bytes // CHARS_PER_TOKEN), trace)
+
+
 def write_scoped_log(log_path: str, kept: list[int], out_path: str) -> None:
     """The kept lines, copied unchanged and in order, into a new file. The analyzer reads this small file;
     `kept` maps its line n back to the original line kept[n-1]."""
@@ -312,11 +378,12 @@ class ScopeDecision:
     keep: tuple = ()                 # original line numbers of that excerpt
     time_window_lines: int | None = None
     matched: int | None = None
+    skill_trace: tuple[dict, ...] = ()
 
 
 Align = Callable[[str, str], "dict | None"]
 
-NO_KEYWORDS_REASON = ("The log request names no search keywords, so the log cannot be narrowed; "
+NO_KEYWORDS_REASON = ("The log request has no mapped Skill keywords, so the log cannot be narrowed; "
                     "nothing was sent to the log analyzer.")
 
 
@@ -324,8 +391,9 @@ def has_keywords(search_hints) -> bool:
     return any(str(item).strip() for item in (search_hints or []))
 
 
-def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, customer_time: str | None,
-                     log_path: str, align: Align, max_tokens: int = MAX_EXCERPT_TOKENS,
+def decide_log_scope(*, log_time_hint: str | None, customer_time: str | None,
+                     log_path: str, align: Align, search_hints: list[str] | None = None,
+                     skill_filters: list[SkillFilter] | None = None, max_tokens: int = MAX_EXCERPT_TOKENS,
                      minutes: int = WINDOW_MINUTES) -> ScopeDecision:
     """Can this log request be served from a window small enough to analyze? `align(raw, log_path)` places a
     reported time in the log's clock and says whether the log covers it ({"log": datetime, "inside": bool}).
@@ -334,7 +402,9 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
     case is about, and it stays fixed from one round to the next. The Investigator's `log_time_hint` is only a
     fallback, used when the customer's time cannot be placed in this log (or the comment states none). With
     neither there is nothing to center on."""
-    if not has_keywords(search_hints):
+    has_search_terms = (any(item.keywords for item in skill_filters) if skill_filters
+                        else has_keywords(search_hints))
+    if not has_search_terms:
         return ScopeDecision(False, NO_KEYWORDS_REASON)
     hint = (log_time_hint or "").strip()
     # Echo sometimes writes milliseconds after a colon ("17:02:54:147"); the time parser only knows ".147".
@@ -371,12 +441,13 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
                                     f"{center:%H:%M:%S}" + ("" if aligned.get("clock_only") else f" on {center:%m/%d/%Y}")
                                     + ". Nothing was sent to the log analyzer.",
                              customer_actionable=from_customer)
-    # Too big for the limit: keep the same keywords but give each matching line less around it (2, then 1, then 0
-    # lines) before giving up. The keywords the Investigator chose are never changed.
+    # Too big for the limit: reduce context before giving up; the selected Skill keywords remain fixed.
     result = context = None
     try:
         for context in dict.fromkeys((FILTER_CONTEXT_LINES, 1, 0)):
-            result = filter_window(log_path, count.first_line, count.last_line, search_hints, context)
+            result = (filter_skill_window(log_path, count.first_line, count.last_line, skill_filters, context)
+                      if skill_filters else
+                      filter_window(log_path, count.first_line, count.last_line, search_hints or [], context))
             if result.est_tokens <= max_tokens:
                 break
     except OSError:
@@ -385,9 +456,11 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
     where = (f"±{minutes} min around {center:%H:%M:%S} (the log has no date, so only the time of day was matched)"
              if clock_only else f"±{minutes} min around {center:%m/%d/%Y %H:%M:%S}")
     top = ", ".join(f"{word} {number:,}" for word, number in result.per_keyword[:4])
+    selected_by = (f"Skill keywords ({', '.join(item.skill_id for item in skill_filters)})" if skill_filters
+                   else "keywords")
     if not result.kept:
         return ScopeDecision(False, f"No line of the {where} window ({count.lines:,} lines) contains any of the "
-                                    f"keywords ({', '.join(search_hints)}). Nothing was sent to the log analyzer.",
+                                    f"{selected_by}. Nothing was sent to the log analyzer.",
                              time_window_lines=count.lines, matched=0)
     if result.est_tokens > max_tokens:
         return ScopeDecision(False, f"The keywords select {len(result.kept):,} lines (about {result.est_tokens:,} "
@@ -397,12 +470,44 @@ def decide_log_scope(*, search_hints: list[str], log_time_hint: str | None, cust
                              window_lines=len(result.kept), est_tokens=result.est_tokens,
                              time_window_lines=count.lines, matched=result.matched)
     return ScopeDecision(True, f"Analyzing {len(result.kept):,} lines (about {result.est_tokens:,} tokens) selected "
-                               f"by the keywords from the {where} window of {count.lines:,} lines ({source}; "
-                               f"lines per keyword: {top}; {context} line(s) kept around each match"
-                               + (" after reducing it to fit the limit" if context != FILTER_CONTEXT_LINES else "")
-                               + ").",
+                         f"by the {selected_by} from the {where} window of {count.lines:,} lines ({source}; "
+                         f"lines per keyword: {top}; {context} line(s) kept around each match"
+                         + (" after reducing it to fit the limit" if context != FILTER_CONTEXT_LINES else "")
+                         + ").",
                          issue_time=center.strftime("%H:%M:%S" if clock_only else "%m/%d/%Y-%H:%M:%S"),
                          center_source=source,
                          window_lines=len(result.kept), est_tokens=result.est_tokens, keep=tuple(result.kept),
-                         context_lines=context,
-                         time_window_lines=count.lines, matched=result.matched)
+                         context_lines=context, time_window_lines=count.lines, matched=result.matched,
+                         skill_trace=tuple(result.skill_trace or ()))
+
+
+def decide_skill_scope(*, skill_filters: list[SkillFilter], log_path: str,
+                       max_tokens: int = MAX_EXCERPT_TOKENS) -> ScopeDecision:
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as handle:
+            line_count = sum(1 for _ in handle)
+        if line_count == 0:
+            return ScopeDecision(False, "The decoded log is empty; nothing was sent to the log analyzer.")
+        result = context = None
+        for context in dict.fromkeys((FILTER_CONTEXT_LINES, 1, 0)):
+            result = filter_skill_window(log_path, 1, line_count, skill_filters, context)
+            if result.est_tokens <= max_tokens:
+                break
+    except OSError:
+        return ScopeDecision(False, "The log could not be read to filter it. Nothing was sent to the log analyzer.")
+    if not result.kept:
+        return ScopeDecision(False, "No line in the decoded log matched the selected Avatar Skill keywords; "
+                                    "nothing was sent to the log analyzer.",
+                             time_window_lines=line_count, matched=0)
+    if result.est_tokens > max_tokens:
+        return ScopeDecision(False, f"The selected Skill keywords retain {len(result.kept):,} lines "
+                                    f"(about {result.est_tokens:,} tokens), over the {max_tokens:,}-token limit; "
+                                    "nothing was sent to the log analyzer.",
+                             window_lines=len(result.kept), est_tokens=result.est_tokens,
+                             time_window_lines=line_count, matched=result.matched)
+    skill_ids = ", ".join(item.skill_id for item in skill_filters)
+    return ScopeDecision(True, f"Analyzing {len(result.kept):,} of {line_count:,} log lines selected by "
+                               f"Skill keywords ({skill_ids}); {context} context line(s) kept around each match.",
+                         window_lines=len(result.kept), est_tokens=result.est_tokens, keep=tuple(result.kept),
+                         context_lines=context, time_window_lines=line_count, matched=result.matched,
+                         skill_trace=tuple(result.skill_trace or ()))

@@ -238,7 +238,8 @@ def inconclusive_with_log_findings(lines):
     from services.handsfree.investigation_contracts import LogFinding, LogObservation, SourceLocation
     from services.handsfree.investigation_contracts import EvidenceItem, EvidenceRequest
     request = EvidenceRequest(request_id="R1", objective="Look at the failure", requested_fact="The failure",
-                              reason="Log request", source_types=["LOG_FILE"], priority="HIGH", status="FOUND",
+                              reason="Log request", source_types=["LOG_FILE"], log_categories=["connectivity"],
+                              priority="HIGH", status="FOUND",
                               created_by="INVESTIGATION")
     state = debug_state_with_echo_advice(
         "INCONCLUSIVE", "A firmware assert and failed reloads were seen; they do not show the root cause.")

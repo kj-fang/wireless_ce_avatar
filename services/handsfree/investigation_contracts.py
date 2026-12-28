@@ -82,6 +82,7 @@ class EvidenceRequest(ContractModel):
     reason: NonEmptyString
     source_types: list[SourceType] = Field(min_length=1)
     search_hints: list[NonEmptyString] = Field(default_factory=list)
+    log_categories: list[NonEmptyString] = Field(default_factory=list, max_length=10)
     time_range: TimeRange | None = None
     related_hypothesis_ids: list[NonEmptyString] = Field(default_factory=list)
     priority: Literal["HIGH", "MEDIUM", "LOW"]
@@ -100,7 +101,24 @@ class EvidenceRequest(ContractModel):
         steering = (self.log_time_hint, self.log_capture_id, self.log_capture_reason)
         if any(steering) and self.source_types != ["LOG_FILE"]:
             raise ValueError("a time clue or capture choice only applies to a log request")
+        if self.source_types == ["LOG_FILE"]:
+            if not self.log_categories:
+                raise ValueError("a log request requires at least one category")
+            if self.search_hints:
+                raise ValueError("log requests use Skill categories, not search hints")
+        elif self.log_categories:
+            raise ValueError("log categories only apply to a log request")
         return self
+
+
+class SkillFilterTrace(ContractModel):
+    category_ids: list[NonEmptyString] = Field(min_length=1, max_length=10)
+    skill_id: NonEmptyString
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    keywords: list[NonEmptyString] = Field(min_length=1)
+    exclusive: list[NonEmptyString] = Field(default_factory=list)
+    matched_lines: int = Field(ge=0)
+    retained_lines: int = Field(ge=0)
 
 
 class EvidenceItem(ContractModel):
@@ -119,6 +137,7 @@ class EvidenceItem(ContractModel):
     integrity_notes: str
     content_hash: NonEmptyString
     access_scope: NonEmptyString
+    skill_filter_trace: list[SkillFilterTrace] = Field(default_factory=list)
 
 
 class Statement(ContractModel):

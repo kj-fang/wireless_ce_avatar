@@ -5,10 +5,10 @@ module wraps that result as a LogSource so the investigation can reuse it instea
 
 * the inventory (which captures exist, which attachments were uploaded, how many extra decodes are left)
   is shown to the Investigator, which may ask for a different capture of the SAME archive;
-* the Evidence step turns the chosen capture into an evidence record (a file identity plus a short head,
-  never the whole log);
-* the Log Analyzer step runs the same Beacon agent Handsfree uses on the full decoded file, steered by the
-  Investigator's objective.
+* the Evidence step filters the chosen capture with the selected runtime Avatar Skills and stores the file
+    identity, filter audit trace and a short head, never the whole log;
+* the Log Analyzer step runs the same Beacon agent Handsfree uses on the selected Skill subset and filtered
+    excerpt, steered by the Investigator's objective. Cited lines are verified against the original file.
 
 Nothing here talks to IPS or a model on its own: decoding and analysis are injected callables, so the
 module is plain Python and testable without the application.
@@ -476,12 +476,13 @@ class LogSource:
 
     # ------------------------------------------------------------- analyze
     def run_analysis(self, capture: LogCapture, objective: str, *, client=None, time_hint: str = "",
-                     log_path: str = "", step_callback=None) -> dict:
+                     log_path: str = "", step_callback=None, allowed_skills: dict | None = None) -> dict:
         """`log_path` replaces the capture's file when the analyzer should read a filtered excerpt."""
         if self._analyze is None:
             raise RuntimeError("no log analyzer is attached to this source")
         return self._analyze(log_path=log_path or capture.log_path, domain=self.domain, objective=objective,
                              issue_time=time_hint or self.context.issue_time, context=self.context,
+                             allowed_skills=allowed_skills,
                              client=client, **({"step_callback": step_callback} if step_callback else {}))
 
 

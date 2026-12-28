@@ -2773,13 +2773,19 @@ class HandsfreeRunner:
     def analyze_log_directed(self, *, log_path: str, domain: str, objective: str, issue_time: str = "",
                              case_nbr: str = "", subject: str = "", description: str = "",
                              issue_type: str = "", attachment_time: str = "", env_detail=None,
-                             max_steps: int = MAX_AGENT_STEPS, client=None, step_callback=None) -> dict:
+                             max_steps: int = MAX_AGENT_STEPS, client=None, step_callback=None,
+                             allowed_skills: dict | None = None) -> dict:
         """The same agent run as _run_agent, for one decoded log and one objective, without touching a
         CaseAnalysis: the multi-agent investigation calls it with the Investigator's objective in place
         of the case description as the user message. Returns the agent's result dict (type, data, ...).
         The agent, its tools, skills, playbooks, steps and issue-time alignment are exactly the ones
         _run_agent uses; only what it is asked to look at differs."""
         agent = self._build_agent(domain, client=client)
+        if allowed_skills is not None:
+            available_skills = getattr(agent, "skills", {})
+            if not allowed_skills or not set(allowed_skills).issubset(available_skills):
+                raise ValueError("the selected category Skills are unavailable to the Log Analyzer")
+            agent.skills = dict(allowed_skills)
         # The investigation may need unfiltered lines (a range, or the end of the capture); _run_agent never
         # turns this on, so Handsfree's own analysis keeps exactly the tools it always had.
         from dataclasses import replace as _replace_policy

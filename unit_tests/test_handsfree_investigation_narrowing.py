@@ -187,7 +187,7 @@ class TestDecideLogScope(unittest.TestCase):
             for hints in ([], ["", "  "]):
                 result = self.decide(path, search_hints=hints)
                 self.assertFalse(result.ok)
-                self.assertIn("no search keywords", result.reason)
+                self.assertIn("no mapped Skill keywords", result.reason)
                 self.assertFalse(result.customer_actionable)
 
     def test_no_time_anywhere_stops_and_the_customer_can_fix_it(self):
@@ -426,6 +426,21 @@ class TestFilterWindow(unittest.TestCase):
                     self.assertEqual(handle.read().splitlines(), ["Scan two"])
             finally:
                 os.unlink(out)
+
+    def test_skill_keywords_union_after_per_skill_context_and_exclusion(self):
+        from services.handsfree.investigation_categories import SkillFilter
+        from services.handsfree.investigation_narrowing import filter_skill_window
+
+        filters = [
+            SkillFilter(("connectivity",), "wifi_a", ("TASK_CONNECT*CLIENT",), ("noise",), "a" * 64),
+            SkillFilter(("p2p",), "wfd_p2p_flow", ("TASK_P2P_DISCOVERY",), (), "b" * 64),
+        ]
+        lines = ["head", "TASK_CONNECT_GO_CLIENT", "noise", "nearby", "TASK_P2P_DISCOVERY", "tail"]
+        with TempLog(lines) as path:
+            result = filter_skill_window(path, 1, len(lines), filters, context=1)
+        self.assertEqual(result.kept, [1, 2, 4, 5, 6])
+        self.assertEqual([item["skill_id"] for item in result.skill_trace], ["wifi_a", "wfd_p2p_flow"])
+        self.assertEqual([item["retained_lines"] for item in result.skill_trace], [2, 3])
 
 
 class TestSelectArchiveForTime(unittest.TestCase):

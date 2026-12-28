@@ -377,6 +377,8 @@ def _fingerprint(request: EvidenceRequest, source_snapshot: str | None) -> str:
         value = getattr(request, key)
         if value:
             normalized[key] = " ".join(value.casefold().split())
+    if request.log_categories:
+        normalized["log_categories"] = sorted(set(request.log_categories))
     payload = json.dumps(normalized, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

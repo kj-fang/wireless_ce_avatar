@@ -23,7 +23,8 @@ def llm():
 
 def log_plan(hints=("NIC_EVENT_SW_ERROR",), **fields):
     return json.dumps({"status": "NEED_EVIDENCE", "source_kind": "LOG", "reason": "Look at the failure",
-                       "requested_fact": "The earliest failure", "search_hints": list(hints),
+                       "requested_fact": "The earliest failure",
+                       "log_categories": ["connectivity"] if hints else [],
                        "next_step": "Analyze the log", **fields})
 
 
@@ -58,10 +59,14 @@ class NarrowingFlow(TempFiles):
             return {"log": CENTER, "inside": covers, "customer": CENTER, "anchor": "test"}
 
         rows = [{"name": name, "uploaded": "2026-12-08 09:37:21", "delta_s": -67, "tier": 0} for name in archives]
-        return LogSource(domain="wifi", captures=[LogCapture("CAP_A", str(self.root / "a.etl"), log_path=path)],
-                         current_id="CAP_A", attachments=rows, decode=None, analyze=analyze,
-                         context=AnalysisContext(case_nbr="01038996", issue_time="11/16/2026 10:00"),
-                         formal_archive="NEW.zip", archive_loader=loader or default_loader, align=align)
+        source = LogSource(domain="wifi", captures=[LogCapture("CAP_A", str(self.root / "a.etl"), log_path=path)],
+                           current_id="CAP_A", attachments=rows, decode=None, analyze=analyze,
+                           context=AnalysisContext(case_nbr="01038996", issue_time="11/16/2026 10:00"),
+                           formal_archive="NEW.zip", archive_loader=loader or default_loader, align=align)
+        source.skills = {"connection_flow": SimpleNamespace(
+            name="Connection Flow", description="test", keywords=["NIC_EVENT_SW_ERROR"],
+            exclusive=[], expert_rules="test rules")}
+        return source
 
     def execute(self, source, plans, comment=WITH_TIME, narrowing=True):
         events, replies = [], iter(plans)
@@ -198,7 +203,7 @@ class TestTheLogIsNarrowed(NarrowingFlow):
 
 
 class TestSwitchedOffNothingChanges(NarrowingFlow):
-    def test_with_narrowing_off_a_comment_without_a_time_is_still_analyzed_as_before(self):
+    def test_with_narrowing_off_a_comment_without_a_time_still_uses_skill_keywords(self):
         result, events = self.execute(self.build(), [log_plan(log_time_hint="11/25/2026-17:05:00.000"), STOP],
                                   comment=NO_TIME, narrowing=False)
         self.assertEqual(len(self.analyses), 1)

@@ -214,7 +214,8 @@ def _input_tokens(response) -> int:
 def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state: CaseState, llm, *,
                               request, time_hint: str | None = None,
                               input_token_cap: int | None = None, prompt_cache: bool = False,
-                              trace: list | None = None, scoped: tuple[str, list[int]] | None = None) -> tuple[LogAnalyzerOutput, list]:
+                              trace: list | None = None, scoped: tuple[str, list[int]] | None = None,
+                              allowed_skills: dict | None = None) -> tuple[LogAnalyzerOutput, list]:
     """Analyze the case's real decoded log the way Handsfree does (its own agent, tools, steps, playbooks and
     issue-time alignment), steered only by the Investigator's objective. `source` is a LogSource and
     `capture` the decoded capture chosen for this request.
@@ -274,9 +275,6 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
             trace.append(line)
 
     objective = handoff.analysis_objective
-    hints = [item for item in request.search_hints if item][:10]
-    if hints:
-        objective += ". Look for: " + "; ".join(hints)
     # The tool is offered to this agent only (see raw_log_reader): say when it is the right one to use.
     objective += (". If the objective needs unfiltered text, use read_log_lines for a line range or for the "
                   "end of the log; the lines you read can be cited in the report")
@@ -284,6 +282,7 @@ def analyze_with_formal_agent(source, capture, handoff: LogAnalyzerInput, state:
     try:
         result = source.run_analysis(capture, objective, client=client,
                                      time_hint=(time_hint if time_hint is not None else request.log_time_hint) or "",
+                                     allowed_skills=allowed_skills,
                                      **({"log_path": scoped[0]} if scoped else {}),
                                      **({"step_callback": step_callback} if trace is not None else {}))
     except Exception as error:

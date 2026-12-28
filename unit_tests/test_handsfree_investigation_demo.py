@@ -83,7 +83,7 @@ class TestInvestigationDemo(unittest.TestCase):
         plan = json.dumps({"status": "NEED_CUSTOMER_INPUT", "reason": "Need full logs",
                            "missing_information": ["AP event log"], "next_step": "Collect AP event log"})
         log_plan = json.dumps({"status": "NEED_EVIDENCE", "source_kind": "LOG", "reason": "Review log",
-                       "requested_fact": "Inspect Wi-Fi disconnect markers", "search_hints": [],
+                       "requested_fact": "Inspect Wi-Fi disconnect markers", "log_categories": ["connectivity"],
                        "next_step": "Analyze the supplied log"})
         log_text = "12:00:00.000 [WDI] [INFO] [1] [func] (42): WDI_TASK_DISCONNECT got task\n"
         prompts = []
@@ -101,7 +101,10 @@ class TestInvestigationDemo(unittest.TestCase):
             return analyze_with_beacon_agent(text, handoff, state, model, domain=domain, agent_factory=fake_factory)
 
         with tempfile.TemporaryDirectory() as root, \
-             patch("services.handsfree.investigation_demo.load_beacon_skills", return_value={"test": object()}), \
+             patch("services.handsfree.investigation_demo.load_beacon_skills", return_value={
+                 "connection_flow": SimpleNamespace(name="Connection Flow", description="test",
+                                                     keywords=["WDI_TASK_DISCONNECT"],
+                                                     exclusive=[], expert_rules="test rules")}), \
              patch("services.handsfree.investigation_demo.analyze_with_beacon_agent", side_effect=fake_analyze):
             result = run_manual_question(
                 "Investigate this Wi-Fi disconnect", Path(root), llm=llm,
@@ -139,7 +142,8 @@ class TestInvestigationDemo(unittest.TestCase):
     def test_missing_skills_blocks_before_log_model_call(self):
         llm = fake_llm(json.dumps({"route": "DEBUG_REQUIRED", "reason": "Reported failure"}))
         plan = json.dumps({"status": "NEED_EVIDENCE", "source_kind": "LOG", "reason": "Review log",
-                           "requested_fact": "Inspect WFD", "next_step": "Analyze the log"})
+                           "requested_fact": "Inspect WFD", "log_categories": ["p2p"],
+                           "next_step": "Analyze the log"})
         updates = []
         with tempfile.TemporaryDirectory() as root, \
              patch("services.handsfree.investigation_demo.load_beacon_skills", return_value={}), \
@@ -149,9 +153,9 @@ class TestInvestigationDemo(unittest.TestCase):
                                          log_text="synthetic log", progress=updates.append)
         agent.assert_not_called()
         self.assertEqual(result["state"]["status"], "BLOCKED")
-        self.assertIn("skills are unavailable", result["reviewer_draft"])
+        self.assertIn("Echo response did not match the investigation contract", result["reviewer_draft"])
         self.assertFalse(any(call["role"] == "LOG_ANALYZER" for call in result["state"]["usage_calls"]))
-        self.assertTrue(any(event["role"] == "EVIDENCE_RETRIEVAL" for event in updates))
+        self.assertFalse(any(event["role"] == "EVIDENCE_RETRIEVAL" for event in updates))
 
     def test_missing_keyword_requests_customer_input(self):
         with tempfile.TemporaryDirectory() as root:

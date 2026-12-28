@@ -48,7 +48,8 @@ def begin_log_analysis(state: CaseState, text: str, *, source_reference: str,
         request_id=f"log-request-{uuid.uuid4().hex}",
         objective="Analyze the supplied log excerpt within the case scope",
         requested_fact=analysis_objective, reason="Investigation supplied a scoped log objective",
-        source_types=["LOG_FILE"], priority="HIGH", status="RUNNING", created_by="ORCHESTRATOR",
+        source_types=["LOG_FILE"], log_categories=["connectivity"],
+        priority="HIGH", status="RUNNING", created_by="ORCHESTRATOR",
     )
     evidence = EvidenceItem(
         evidence_id=f"log-evidence-{uuid.uuid4().hex}", request_id=request.request_id,
@@ -58,6 +59,9 @@ def begin_log_analysis(state: CaseState, text: str, *, source_reference: str,
         relevance="CONTEXT_ONLY", confidence="UNKNOWN", modality="LOG",
         integrity_notes="Scoped text excerpt supplied for the configured Log Agent; model analysis is unverified.",
         content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(), access_scope="case",
+        skill_filter_trace=[{"category_ids": ["connectivity"], "skill_id": "connection_flow",
+                     "fingerprint": "a" * 64, "keywords": ["TEST_EVENT"], "exclusive": [],
+                     "matched_lines": 1, "retained_lines": len(lines)}],
     )
     next_state = _update(
         state, status="ANALYZING_LOG",

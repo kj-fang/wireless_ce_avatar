@@ -8,7 +8,6 @@ Monitors running_avatar.json written by the app instance on startup.
 import ctypes
 import json
 import logging
-import glob
 import os
 import subprocess
 import sys
@@ -89,39 +88,6 @@ class TrayManager:
         self.logger = self._init_log()
         self.logger.info(f'TrayManager initialized | base={self.base} | cwd={os.getcwd()} | instance_file={self.instance_file} | frozen={getattr(sys, "frozen", False)}')
 
-    #tool path to the driver download tool exe
-    def _tool_exe_patterns(self) -> list[str]:
-        if getattr(sys, 'frozen', False):
-            meipass = getattr(sys, '_MEIPASS', '')
-            candidates = []
-            if meipass:
-                candidates.append(
-                    os.path.join(meipass, 'services', 'driver_download', 'downloadDriver_*.exe')
-                )
-            # In onedir builds, bundled files may be located next to the executable.
-            candidates.extend([
-                os.path.join(self.base, 'services', 'driver_download', 'downloadDriver_*.exe'),
-                os.path.join(self.base, '_internal', 'services', 'driver_download', 'downloadDriver_*.exe'),
-            ])
-        else:
-            candidates = [
-                os.path.join(self.base, 'services', 'driver_download', 'downloadDriver_*.exe'),
-            ]
-
-        return [pattern for pattern in candidates if pattern]
-
-    #resolve the most recently modified tool exe matching the patterns
-    def _resolve_tool_exe_path(self) -> str:
-        matches = []
-        patterns = self._tool_exe_patterns()
-        self.logger.info(f'Resolving tool executable from patterns: {patterns}')
-        for pattern in patterns:
-            matches.extend(glob.glob(pattern))
-        self.logger.info(f'Tool executable matches: {matches}')
-        if not matches:
-            return ''
-        return max(matches, key=os.path.getmtime)
-
     def _init_log(self) -> logging.Logger:
         logger = logging.getLogger('TrayManager')
         logger.setLevel(logging.INFO)
@@ -172,34 +138,25 @@ class TrayManager:
         self.logger.debug(f'[SCAN] live_instances count={len(live_instances)}')
         return live_instances
 
-    def _launch_instance(self):
+    def _launch_instance(self, extra_args=()):
         try:
             launch_flags = getattr(subprocess, 'CREATE_NEW_CONSOLE', 0)
             if getattr(sys, 'frozen', False):
-                cmd = [sys.executable]
+                cmd = [sys.executable, *extra_args]
                 self.logger.info(f'[LAUNCH] frozen mode — cmd={cmd}')
                 subprocess.Popen(cmd, creationflags=launch_flags)
             else:
                 app_path = os.path.join(self.base, 'app.py')
-                cmd = [sys.executable, app_path]
+                cmd = [sys.executable, app_path, *extra_args]
                 self.logger.info(f'[LAUNCH] dev mode — cmd={cmd} cwd={self.base}')
                 subprocess.Popen(cmd, creationflags=launch_flags, cwd=self.base)
             self.logger.info('[LAUNCH] New instance launched successfully')
         except Exception as error:
             self.logger.error(f'[LAUNCH] Launch failed: {error}')
 
-    # launch the driver download tool exe if it exists
-    def _launch_tool_exe(self):
-        exe_path = self._resolve_tool_exe_path()
-        if not exe_path:
-            self.logger.error(f'Tool executable not found. Tried patterns: {self._tool_exe_patterns()}')
-            return
-
-        try:
-            subprocess.run(["explorer", exe_path], check=False)
-            self.logger.info(f'Launched tool executable: {exe_path}')
-        except Exception as error:
-            self.logger.error(f'Tool launch failed: {error}')
+    # app.py starts a new instance on this page, or navigates the running instance's browser to it
+    def _open_download_driver(self):
+        self._launch_instance(['--download-driver'])
 
     def _show_message(self, title: str, text: str, style: int) -> int:
         try:
@@ -371,7 +328,7 @@ class TrayManager:
             ),
             pystray.MenuItem(
                 'Driver Download Tool',
-                lambda icon, item: self._launch_tool_exe(),
+                lambda icon, item: self._open_download_driver(),
                 enabled=True
             ),
             pystray.MenuItem(

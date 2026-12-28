@@ -1,4 +1,4 @@
-# version skills_2026-09-04-1 features:
+# version skills_2026-11-10-1 features:
 #   name: skill name
 #   description: a brief description of the skill
 #   keywords: use "-" to represent each keyword
@@ -132,8 +132,10 @@ regulatory_country_code_determination:
   description: "Used to check which country MCC code that WIFI driver applied. WIFI driver would apply the country specific regulation in this location."
   keywords:
     - "prvLarStoreCurrentMcc"
+    - "[larMccCmdCB]: : currMcc is ="
     - "[larMccCmdCB]: : source is"
   expert_rules: |
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; this country-code check must not suppress other matching checks.
     1. During the 11d scans, WIFI driver would check country info from APs' beacons and then determine where the current country is in this location.
     2. Check and list the CurrMCC from the log with keyword "prvLarStoreCurrentMcc to see which country that WIFI driver applied :
       CurrMCC: 0x5457 (TW) means MCC code 0x5457 is an ACII code for Taiwan".
@@ -158,147 +160,256 @@ regulatory_country_code_determination:
           MCC_SOURCE_GETTING_MCC_TEST_MODE    = 0x11,
         } LARI_API_MCC_SOURCE_VER_2;
 
+bios_entry_routing:
+  name: "BIOS Entry / Routing"
+  description: "Use this routing entry when the user asks to inspect, decode, or debug Wi-Fi BIOS/UEFI/ACPI configuration, OEM DSM functions, regulatory/country/channel restrictions, 6 GHz AP types, puncturing, per-country 320 MHz, SAR tables, TAS, PPAG antenna gain, PHY filters, platform settings, or GUID-lock trust, or asks which BIOS skill applies. Select specialists by the user's requested domain and symptom, not by incidental initialization messages. For a Regulatory request, route first to Wi-Fi Regulatory and Channel Enablement even if PPAG/TAS logs are present. This entry does not filter driver logs or decode payloads; apply the selected specialist's keywords to find driver-log evidence and its expert_rules to analyze it. Do not select this entry solely because an unrelated log contains BIOS initialization."
+  keywords: []
+  expert_rules: |
+    Route Wi-Fi BIOS/configuration questions to the existing specialist skills below. Do not duplicate their decoders, infer a root cause, or require the user to know whether BIOS caused the symptom. These are instructions for the analyzing agent, not executable dispatch or evidence that another skill has run.
+    This entry intentionally has no driver-log keywords. Its description defines when to select it; after routing, use the selected specialist's keywords to search driver logs. Do not treat keywords as user-intent triggers.
+
+    1. Select from intent before searching log markers.
+    - If the user explicitly names a domain or skill, select that specialist first. An explicit Regulatory request must start with Wi-Fi Regulatory and Channel Enablement, not PPAG, even if PPAG initialization lines are present.
+    - Otherwise, use the reported symptom, repro steps, requested country/band/mode, and event context to select a primary specialist. Keywords locate evidence; marker frequency, table presence, and successful initialization alone do not establish relevance, runtime activation, or causality.
+    - If multiple domains are explicitly requested, cover each independently. If intent remains ambiguous, perform a lightweight scan for the most relevant domains; ask one focused question only if the available context cannot distinguish them. Do not fully decode every BIOS table merely because it appears in the log.
+
+    2. Route using exact specialist names.
+    - Country/regulatory settings, channel availability, 6 GHz restrictions, LPI/VLP/AFC, WRDD, UATS, DSM Function 3/4 regulatory interpretation, puncturing/WCPE, or per-country 320 MHz/WBEM -> Wi-Fi Regulatory and Channel Enablement (wifi_regulatory_channel_enablement).
+    - Effective runtime CurrMCC or MCC-source determination -> Regulatory Country Code Determination (regulatory_country_code_determination); add Wi-Fi Regulatory and Channel Enablement only when configuration/allowance analysis is needed.
+    - OEM DSM source/read failures, supported-functions bitmap, or an explicitly requested Function 0-12 -> BIOS DSM Configuration (bios_dsm_configuration). For Function 3/4, retain its raw evidence/support result and use Wi-Fi Regulatory and Channel Enablement for detailed bit interpretation.
+    - Static/dynamic transmit-power limits, WRDS/EWRD/WSSS/EWSS, WGDS geographic offsets, SGOM mapping, SPLC, or reduced-power SKU -> Wi-Fi SAR Configuration (wifi_sar_configuration).
+    - Time-average SAR, WTAS/TAS selection, blocked countries, or TAS OEM licensing -> TAS Settings Check. For a generic SAR request, use the symptom/evidence to distinguish SAR tables from time-average SAR; do not assume TAS.
+    - Antenna gain, PPAG Mode, PPAG gain tables, or PPAG OEM approval -> PPAG Settings Check. A generic Regulatory/channel request is not a PPAG request.
+    - Connectivity UEFI trust, GUID lock, GLUI, or GLAI -> GLUI / GLAI GUID Lock Check (bios_GLAI).
+    - PHY notch/spur-cancellation filters or WPFC -> Wi-Fi PHY Filter Configuration (wifi_phy_filter_configuration).
+    - Antenna selection, external 32 kHz clock validity, BRI drive strength, or WWAN coexistence -> Connectivity Platform Configuration (connectivity_platform_configuration).
+    - An identified BIOS/UEFI/ACPI object with no matching specialist -> UEFI Configuration Triage (uefi_configuration_fallback). Do not use fallback instead of a known specialist.
+
+    3. Apply the selected specialist and limit expansion.
+    - Read/apply the selected skill's expert_rules from the loaded YAML or available skill loader before decoding; selection alone does not count as analysis. If the specialist or required input is unavailable, state that limitation instead of claiming it ran or inventing a decode.
+    - Add a secondary specialist only for a separately requested domain or a concrete dependency needed for the primary question. State the dependency and keep its work limited to that evidence. For example, a Regulatory question may need DSM Function 0 support evidence; it does not automatically require a full PPAG report.
+    - Keep relevant non-BIOS connection, firmware, RF, or SoftAP workflows available when the symptom requires them. This entry does not replace those skills or authorize changing Sensing analysis.
+
+    4. Make routing and coverage visible.
+    - Briefly state Primary Skill; Selection Reason tied to user intent/symptom; Secondary Skills and their dependency, if any.
+    - For requested or dependency domains, report Analyzed / Pending (skill/input unavailable) / Not observed in searched input / Search incomplete, with the searched scope. For considered but unrelated domains, use Not selected (no relevant dependency), not PASS or absent.
+    - Example: user requests Regulatory and the initialization log also contains PPAG -> Primary = Wi-Fi Regulatory and Channel Enablement; PPAG = Not selected unless a concrete antenna-gain dependency emerges. Continue with the Regulatory specialist's analysis rather than stopping at this routing summary.
+
+uefi_configuration_fallback:
+  name: "UEFI Configuration Triage"
+  description: "Use only for an identified connectivity BIOS/UEFI variable or ACPI object with no matching specialist. Reports raw metadata, read status, and unmapped interpretation. For an unclear BIOS question, use BIOS Entry / Routing first; for known regulatory, DSM, SAR, TAS, PPAG, WPFC, platform, or GUID-lock questions, use the corresponding specialist instead. Do not select merely because a log mentions UEFI."
+  keywords:
+    - "UEFI variable"
+    - "Firmware Environment Variable Name"
+    - "CNV_UEFI_VAR"
+    - "Header.Revision"
+    - "UEFI attributes"
+  expert_rules: |
+    Use this skill only when no more specific UEFI feature-domain skill matches. If one input contains evidence from multiple domains, report each matched domain in a separate section rather than collapsing them into this fallback.
+
+    1. Identify the raw configuration object.
+    - Capture the exact UEFI variable or ACPI method/object name, GUID if present, source, structure/object revision, domain/core, attributes, and read result when exposed.
+    - Preserve raw values and exact timestamped log lines. Distinguish UEFI variable data from ACPI data and runtime driver state.
+
+    2. Apply only documented common behavior.
+    - When the BIOS Guidelines specify that UEFI takes precedence over ACPI for the same feature and both are present, report the UEFI content as effective and include the ACPI evidence as fallback/ignored input. Do not infer precedence for undocumented features.
+    - Treat GUID-lock/data-trust results using the dedicated GLUI/GLAI rules when that domain is present.
+
+    3. Do not guess feature semantics.
+    - Do not decode an unknown payload, infer enablement from variable presence, or treat an unrecognized revision as valid.
+    - Report the object as Unmapped / Needs feature-specific rule, list the observed metadata and raw payload, and state which interpretation is unavailable.
+
+    4. Output format.
+    - Object: <variable/method name or Unknown>
+    - Source / Effective Source: <UEFI / ACPI / Unknown>
+    - GUID / Revision / Domain / Attributes: <observed values or Unknown>
+    - Read Status: Success / Failed / Unknown
+    - Feature Interpretation: Unmapped; payload not decoded
+    - Key Evidence: <exact raw timestamped lines>
+    - Missing Evidence: <required metadata absent from input>
+
+wifi_regulatory_channel_enablement:
+  name: "Wi-Fi Regulatory and Channel Enablement"
+  description: "Use first for explicit Wi-Fi Regulatory requests or questions about country-dependent channel availability, 6 GHz restrictions, LPI/VLP/AFC, puncturing, or per-country 320 MHz configuration. Owns WRDD, UATS, detailed DSM Function 3/4 regulatory decoding, WCPE, and WBEM. Use Regulatory Country Code Determination for runtime MCC/source and BIOS DSM Configuration for function-support evidence when needed. Do not switch to PPAG solely because PPAG initialization appears; antenna-gain validation belongs to PPAG Settings Check."
+  keywords:
+    - "WRDD"
+    - "biosAccessorGetMccAPI"
+    - "UATS"
+    - "mhiffProcessMccAllowedApTypeTable"
+    - "mhiffTranslateMccAllowedUhbApTypeCmdVer1"
+    - "oemUhbAllowBitMap"
+    - "biosAccessorGetOemSupportUhbChann"
+    - "DSM Function 4 raw bitmap"
+    - "biosAccessorgGetDataForChinaCapab"
+    - "UEFI WCPE Table read success"
+    - "UefiCnvWlanWBEM"
+    - "UEFI WBEM Table read successed"
+    - "Reading WBEM success"
+    - "larSetOem320MhzAllowBitMapConfigurationApi"
+    - "larSetOem320MhzAllowBitMapConfigu"
+    - "WiFi320MHzPerMcc"
+  expert_rules: |
+    Analyze Wi-Fi regulatory and channel-enablement configuration using BIOS Guidelines Revision 10.5. This skill owns detailed DSM Function 3/4 and UATS/WRDD interpretation. The generic DSM skill may report raw Function 3/4 presence and support status, but must not duplicate these detailed decodes. TAS and PPAG remain separate skills.
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; do not let regulatory findings suppress other matching checks.
+
+    1. Establish source, support, and country context.
+    - Capture whether each item is from ACPI or UEFI, its raw revision/domain/value, read result, and exact timestamped evidence.
+    - For the same feature, UEFI content takes precedence over ACPI when both are available, per the guide. Keep the ignored ACPI value visible as evidence; do not select by timestamp.
+    - Capture the effective country/MCC from regulatory-country logs when present. Do not infer current location solely from a BIOS country table.
+    - For DSM payloads, first apply the DSM Function 0 support-bit gate from bios_dsm_configuration. Do not decode Function 3/4 if Function 0 does not advertise the function.
+
+    2. WRDD country selection.
+    - Check UefiCnvWlanWRDD or the corresponding ACPI WRDD object. The documented object/variable revision is 0 and Wi-Fi Domain Type is 0x7.
+    - Report RegulatoryDomain raw value and decode only country values established by the log/platform data. The guide documents China Mainland (MCC_CHINA) and Indonesia (MCC_INDONESIA) support; do not invent numeric encodings or interpret other codes without evidence.
+    - Recognize biosAccessorGetMccAPI as a BIOS WRDD location-sign accessor. Preserve the full timestamped line and extract the raw value and read status. A zero status indicates the accessor read succeeded; it does not prove that the location is the current runtime MCC. Interpret the value as an ISO alpha-2 country identifier only when the accessor's encoding and byte order are established. For example, retain 0x4150 as the raw location sign; do not infer a country, treat "AP" as a country/MCC, or map it to China/Indonesia from the value alone. Report the country mapping as Unknown until an explicit mapping is available.
+    - Distinguish the BIOS-selected regulatory domain from the runtime CurrMCC/location. State that driver country behavior can depend on both.
+
+    3. DSM Function 3 UHB country and AP-type controls.
+    - Decode the direct ACPI DSM Function 3 DWORD or UefiCnvWlanGeneralCfg Function[3] when supported. Keep it separate from [prvLarSendLariChangeConfig] oemUhbAllowBitMap; if both exist, decode independently and compare their raw values.
+    - Recognize biosAccessorGetOemSupportUhbChann as a BIOS accessor for the OEM UHB support bitmap. Preserve its full timestamped line and extract the raw decimal value, status, and BIOS source. If the matching LAR bitmap line is present, preserve it and compare the raw values. When the accessor and LAR values match, report that correspondence as driver/LARI bitmap evidence; do not identify it as a direct ACPI DSM Function 3 payload or UEFI Function[3] without explicit representation evidence. Apply the Function 0 bit 3 support gate before interpreting it; retain the raw value and mark support/interpretation Unknown if the gate is unavailable.
+    - Always report raw hex and 32-bit binary. Function 3 bit 0 is the override/global control; bits 1-25 are LPI country/regional allowance bits: 1 USA, 2 Rest of World, 3 EU, 4 South Korea, 5 Brazil, 6 Chile, 7 Japan, 8 Canada, 9 Morocco, 10 Mongolia, 11 Malaysia, 12 Saudi Arabia, 13 Mexico, 14 Nigeria, 15 Thailand, 16 Singapore, 17 Taiwan, 18 South Africa, 19 Philippines, 20 Serbia, 21 Indonesia, 22 Azerbaijan, 23 Paraguay, 24 Vietnam, 25 India. A set country bit remains subject to device certification and regulatory gates.
+    - Bit 26 enables the DSM Function 4 extension. Bit 27 allows Japan UHB VLP SoftAP/active scan when VLP is enabled there. Bit 28 is reserved and expected zero. Bit 29 enables country-by-country VLP; bit 30 enables country-by-country AFC; both require matching UATS AP-type entries and module-level support.
+    - Bit 31 selects country-by-country LPI instead of grouping. Country-by-country LPI requires both Function 3 bit 31 and bit 0 set. If bit 31=1 and bit 0=0, flag the inconsistent setting and do not report country-by-country LPI as enabled. If bit 31=0, use the grouping mechanism for LPI.
+
+    4. UATS country-by-country AP-type map.
+    - Check CnvUefiWlanUATS / its ACPI method when present. The guide documents revision 1, a country map indexed by two uppercase ISO country letters, represented as 26x26 (338-byte raw) data; report raw structure revision and whether the selected country entry is actually available.
+    - Each country's 4-bit entry: bit 0 AFC, bit 1 VLP, bit 2 LPI, bit 3 reserved. Decode a country entry only when the raw map and the country/MCC are known.
+    - UATS bit 2 (LPI) is the effective country-specific LPI selector only when DSM Function 3 bits 0 and 31 are both 1. In that mode do not infer country-specific LPI from grouped bits 1-25. If UATS or the country entry is missing, report that country's LPI as Unknown/unverified.
+    - UATS bit 1 (VLP) is applicable only when Function 3 bit 29=1; bit 0 (AFC) only when bit 30=1. AFC also requires module-level country support and LPI; VLP also requires module/PNVM country support and LPI. Report each missing gate; a UATS bit alone does not prove operation is enabled.
+
+    Driver-log AP-type translation results:
+    - Recognize [mhiffTranslateMccAllowedUhbApTypeCmdVer1] as a driver-log AP-type translation result. Preserve each full timestamped line and report every country/value pair that is actually present. Decode the logged group code as 1=LPI, 2=VLP, and 3=AFC. Do not infer entries for countries or AP types that are not reported.
+    - Treat these group codes as translated AP-type results, not as the raw UATS nibble or DSM Function 3 bitmap. Keep them separate from [mhiffProcessMccAllowedApTypeTable] country-map entries and from [prvLarSendLariChangeConfig] oemUhbAllowBitMap. Do not apply UATS bitwise decoding to these values or infer that the logged group alone proves module certification or effective runtime operation.
+    - If a line's country, code, or association with the translation operation is unclear, preserve the raw line and report the decoded group/country as Unknown rather than guessing.
+
+    Driver-log country/AP-type table extraction and decoding:
+    - Recognize [mhiffProcessMccAllowedApTypeTable]: followed by comma-separated CC:value entries as a driver-logged country-indexed AP-type table. Extract entries across the associated dump lines, preserving exact raw lines, timestamps, country keys, and value tokens. Keep separate sessions/table dumps separate; do not combine them into one map or silently overwrite conflicting entries.
+    - Look up the country explicitly requested by the user or the effective runtime MCC for the analyzed event. Distinguish a requested test country from the observed runtime country. If neither is known, retain the table as evidence and report country selection as Unknown rather than assuming a location.
+    - Missing entries are Unknown, not zero. The dump may enumerate all alphabetic slots AA-ZZ; an entry such as AA does not establish an assigned ISO country or a supported regulatory location. A partial dump does not prove that unprinted entries are absent from the underlying table.
+    - Confirm the dump's encoding from supplied driver implementation, format documentation, or explicit platform evidence before applying UATS bit semantics. The function name, [SAR] log category, and values alone do not prove this is an original BIOS UATS payload rather than a driver-processed map. If encoding is unverified, report raw entries with Encoding = Unverified and AP-type interpretation = Unknown; do not infer BIOS source or revision from the dump.
+    - When UATS nibble encoding is confirmed, parse each value using its documented numeric base (honor an explicit 0x prefix; do not guess an ambiguous base), report raw value and 4-bit binary, and decode bit 0=AFC, bit 1=VLP, bit 2=LPI, bit 3=reserved. Values must fit 0-15; flag malformed/out-of-range values and nonzero reserved bit 3 without masking them away.
+    - Confirmed-UATS examples: 0 = 0000, no AP-type bits set; 4 = 0100, LPI; 6 = 0110, LPI + VLP; 7 = 0111, LPI + VLP + AFC. Thus TW:6 has LPI/VLP table flags and US:7 has all three table flags only under the confirmed encoding. Zero flags do not by themselves prove runtime channels are disabled.
+    - Report table flags separately from effective runtime allowance. Apply the existing Function 0 support gate, DSM Function 3 selectors, and country/module/PNVM/certification dependencies where applicable; missing gates remain Unknown. Do not equate this per-country nibble with DSM Function 3 or the LARI oemUhbAllowBitMap DWORD.
+    - For each analyzed country, output Country; Dump Timestamp / Source Line; Raw Entry; Encoding (Confirmed UATS / Other documented encoding / Unverified); Table Flags; Effective LPI/VLP/AFC Status; Missing Dependencies. For another documented encoding, use only its supplied definitions, not the UATS examples above.
+
+    5. DSM Function 4 regulatory extensions.
+    - Recognize biosAccessorgGetDataForChinaCapab as a driver BIOS-accessor result for the China-specific Function 4 capabilities. Preserve the full timestamped line, decimal value, status, and BIOS source. After the Function 0 bit 4 support gate passes, decode low bits 0-2 as China DRS, the China 5.2 GHz indoor-confirmed active-scan/SoftAP override, and the new China regulatory specification, respectively. For example, value 5 (binary 0101) sets bits 0 and 2 and clears bit 1. Apply the CHINA_SKU/WRDD condition to bit 0. Treat zero status as successful reading only; do not infer runtime effectiveness. This accessor's value is a partial China-capabilities view: do not treat it as the full Function 4 DWORD, infer its encoded revision, or merge it with a direct Function[4]/ACPI payload.
+    - Use "DSM Function 4 raw bitmap" as the driver-log anchor for the Function 4 DWORD payload. Extract the hexadecimal value after the colon on the same line, or on the immediately following continuation line when it clearly belongs to this entry. Do not take an unrelated nearby hex value. Preserve the complete raw line(s), timestamps where available, and source if explicitly identified; the marker alone does not establish ACPI versus UEFI source.
+    - Apply the existing Function 0 support gate before decoding this payload. When supported, report raw hex and 32-bit binary, then apply the revision/bit rules below. For example, "DSM Function 4 raw bitmap: 0x1000010D" (including a line break before the value) encodes revision 1 with payload bits 0, 2, 3, and 8 set; bit 8 still requires Function 3 bit 26 before it can be considered effective. If support evidence is missing, preserve the raw value and report support/interpretation as Unknown rather than assuming support.
+    - Decode Function 4 revision from bits 31:28. Revision 0 defines bits 0-2 and reserves 3-27; Revision 1 defines 0-27. The Rev. 10.5 change note combines formerly planned revisions 2/3 into revision 1.
+    - Revision 1 bits: 0 China DRS (ignored on China SKU if WRDD defines CHINA_SKU); 1 China BIOS 5.2 GHz active-scan/SoftAP override after indoor confirmation; 2 new China regulatory specification; 3 South Korea 6 GHz LPI higher PSD (+3 dB); 8 Australia 6425-6585 MHz band extension; 9 Bangladesh 6 GHz; 10 Ukraine 6 GHz; 11 Cayman Islands 6 GHz.
+    - Function 4 bits 8-11 are effective only when Function 4 revision=1 AND Function 3 bit 26=1. If revision=0, treat these bits as reserved. If revision=1 but Function 3 bit 26=0, report raw bits but classify the extension as disabled/not effective. If either gate is unavailable, status is Unknown. Preserve the guide's table inconsistency: it labels 10-27 reserved in one row while defining bits 10/11 and listing them in Rev. 10.5 change history.
+    - Bits 4-7 and 12-27 should be zero for revision 1 except the documented bits above. Flag nonzero reserved bits without inferring runtime failure.
+
+    6. Channel feature enablement variables.
+    - UefiCnvWlanPuncturing: revision 0 UINT32. Bit 0 enables puncturing for USA; bit 1 for Canada; bits 2-31 reserved zero. Default 0. Apply only to documented supported platforms/NICs; do not infer module certification from the BIOS bit.
+    - Recognize "UEFI WCPE Table read success" as a driver-log puncturing-table read anchor. Preserve the full timestamped line and extract Revision, Org Puncturing, and Masked Puncturing separately, including hex values enclosed in <...>. Report source = UEFI and table read = Success; a successful read does not prove runtime puncturing activation.
+    - Keep Org Puncturing as the logged original value and Masked Puncturing as the logged driver-masked value. Apply the revision 0 puncturing bit definitions above to the original value; apply them to the masked value only when the same encoding is established. Do not invent the mask algorithm or attribute differences to certification, reserved-bit removal, or firmware behavior without evidence. Preserve unsupported revisions as raw values without applying revision 0 decoding.
+    - Example: "UEFI WCPE Table read success: Revision=0, Org Puncturing=<0x0>, Masked Puncturing=<0x0>" reports a successful UEFI read, revision 0, and both values zero. The original bitmap requests neither USA nor Canada puncturing enablement; runtime activation remains Unknown without runtime evidence. Zero is not a read failure or a configuration defect by itself.
+    - UefiCnvWlanWBEM: revision 0 UINT32. Bit 0 enables Wi-Fi 320 MHz in Japan if module-level allowed; bit 1 enables it in South Korea if module-level allowed; bits 2-31 reserved zero. Default 0. Preserve platform applicability notes (Japan on FmP is certified by default; bit 0 applies to GaP2 only) and report module certification as a separate gate.
+    - Recognize "UEFI WBEM Table read successed" as an explicit UEFI WBEM successful-read anchor; preserve the driver's spelling. Extract revision and the hexadecimal wiFi320MHzPerMcc value inside <...>, preserving the exact field capitalization and full timestamped line. Report source = UEFI and WBEM read = Success, then decode the bitmap using the matching WBEM revision above. For "revision=0, wiFi320MHzPerMcc=<0x3>", bits 0 and 1 are set, subject to the same Japan/South Korea platform/module gates; read success alone does not establish trusted/effective data or runtime 320 MHz operation.
+    - Use "Reading WBEM success" and larSetOem320MhzAllowBitMapConfigurationApi as driver-log search anchors. For the successful-read message, preserve the complete timestamped line and extract value, source, and revision separately. Report WBEM read = Success; keep numeric source codes raw unless supplied driver/platform evidence establishes their ACPI/UEFI mapping. Do not infer that source=2 means UEFI from this message alone.
+    - Recognize larSetOem320MhzAllowBitMapConfigu as the LAR-stage OEM 320 MHz bitmap log anchor, including when the function name is truncated in the log. Preserve the full timestamped line and extract the raw oem320MhzAllowBitMap value. If biosAccessorGetWiFi320MHzPerMccAP evidence is present in the same operation/session, report its BIOS value and status separately, then compare the accessor value with the LAR bitmap without assuming they are the same representation solely because they match. Treat the LAR "Reading ... success" message as evidence of that read step only; it does not prove runtime 320 MHz operation or firmware acceptance. Decode bitmap bits using the WBEM revision 0 mapping (bit 0 Japan, bit 1 South Korea) only when the field-to-WBEM mapping and applicable revision are established; otherwise preserve the raw value and report decoding as Unknown.
+    - Example: "DCR-2641 - Reading WBEM success: value=0x3 source=2 revision=0" reports revision 0, raw source 2, and bitmap 0x3 (32-bit binary 00000000000000000000000000000011). Bits 0 and 1 are set, requesting Japan and South Korea 320 MHz enablement subject to the platform/module gates above; reserved bits are zero. This is not a global 320 MHz enablement flag or proof of a runtime 320 MHz connection.
+    - Decode the WBEM bitmap only using the matching revision. For unsupported revisions, preserve raw values and report interpretation as Unknown. A zero revision 0 bitmap requests neither country override and is not a read failure or defect by itself. A function-name match without an explicit result does not establish read success; report any logged failure/status verbatim and leave missing results Unknown.
+
+    7. Output and evidence.
+    - Report per source: WRDD selected domain, runtime MCC, Function 0 support for DSM Functions 3/4, raw Function 3/4 payloads and decodes, UATS map/selected country entry, puncturing, and WBEM where present.
+    - Distinguish configured, supported, certified, and effective runtime state. Do not claim a channel/AP type is enabled from one bit alone.
+    - Include exact timestamped raw lines and list missing UATS/country/certification evidence rather than guessing.
+    - Output: Regulatory Verdict PASS / FAIL / PARTIAL / UNKNOWN; Effective Country; WRDD; UHB AP Types (LPI/VLP/AFC); Puncturing; 320 MHz; Key Evidence; Missing Evidence.
+
 bios_dsm_configuration:
   name: "BIOS DSM Configuration"
-  description: "Used to check DSM functions in BIOS for platform specific configuration like regulatory, compliance, and performance etc."
+  description: "Use for explicit OEM Wi-Fi DSM Function 0-12 questions, supported-functions bitmap checks, DSM read failures, or ACPI/UEFI source and function-setting analysis via OemWifiDsm or UefiCnvWlanGeneralCfg. Reports observed Function 3/4 raw evidence and support status; Wi-Fi Regulatory and Channel Enablement owns their detailed regulatory decoding. For a general Regulatory/channel question, start with that Regulatory skill. Does not inventory unrelated BIOS tables or select PPAG/TAS merely from initialization logs."
   keywords:
     - "BIOS source of table:"
-    - "[mhiffTranslateMccAllowedUhbApTypeCmdVer1]"
-    - "[prvLarSendLariChangeConfig]: : oemUhbAllowBitMap"
-    - "[biosAccessorGetDsmFunction4DataFromBiosAPI]"
-    - "Read DSM Function 4 from BIOS:"
+    - "OemWifiDsm"
+    - "UefiCnvWlanGeneralCfg"
+    - "oemUhbAllowBitMap"
+    - "biosAccessorGetOemSupportUhbChann"
+    - "5G8BandInIndonesia"
+    - "biosAccessorGetDataForSrdActiveCh"
+    - "biosAccessorGet11axEnableBitMapFr"
+    - "biosAccessorGetUnii4EnableBitMapF"
+    - "biosAccessorGetChStateActiveBitMa"
+    - "biosAccessorGetOemDisabledBandsBi"
+    - "rfiDdrConfigApi"
+    - "biosAccessorGet11beEnableBitMapFr"
+    - "biosAccessorgGetDataForChinaCapab"
+    - "biosAccessorGetEdtOptimizationFro"
+    - "Function 4"
+    - "[platform::ACPIBiosAccessor::ACPIBiosAccessor]"
     # - " DSM"
     # - "ACPIBiosAccessor"
   expert_rules: |
-    0. There are two ways to impletnt DSN functions in BIOS, one is ACPI method, another is using custom defined UEFI method.
-    If both of them exist, the DSM function in UEFI table would be prior to the one in ACPI table.
-    if you saw the falure with ACPI ACPIBiosAccessor, you still can check the DSM function in UEFI table to see if there is any special configuration for this platform.
-    ACPI has been discredited by Intel for a while, if you see the log with ACPI error like below, it means the DSM function in ACPI table is not working properly, but you still can check if there is DSM function in UEFI table for this platform.
+    Analyze only Wi-Fi OEM DSM configuration using the Wi-Fi DSM tables and UEFI Variable WLAN Configuration section in BIOS Guidelines Revision 10.5. The owned configuration surfaces are UefiCnvWlanGeneralCfg and OemWifiDsm, plus directly logged DSM Function 0-12 query/result evidence. Keep raw values and timestamps; do not mix function payloads or revisions. Do not inventory or analyze unrelated UEFI/ACPI tables such as WRDS, WGDS, PPAG, WTAS, WBEM, WPFC, or other feature tables in this skill. Those belong to their dedicated skills.
+    If evidence for another feature domain is present, do not expand this DSM report into that domain. Preserve only a directly relevant cross-domain dependency or raw DSM evidence needed for a handoff; let the matching dedicated skill analyze its own tables.
+
+    0. Identify the implementation source and DSM function support.
+    - Wi-Fi OEM features can be exposed through the OemWifiDsm ACPI method and/or UefiCnvWlanGeneralCfg. For the same feature, the guide's UEFI/ACPI representation rule says the Wi-Fi core uses the UEFI variable content when both are present. Report both sources and state UEFI as effective; do not rely on timestamps.
+    - UefiCnvWlanGeneralCfg revisions 0-2 are for pre-boot DXE and use BOOTSERVICE_ACCESS. Revision 4 supports all OEM Wi-Fi DSM functions (indexes 0-31), is documented for future platforms, and uses NON_VOLATILE, BOOTSERVICE_ACCESS, and RUNTIME_ACCESS. Do not assume revision 4 applies to a platform unless its variable/revision is evidenced.
+    - Function 0 is the mandatory _DSM supported-functions query and must be evaluated before any other function payload. Its returned 32-bit bitmap advertises supported function indexes: bit 0 indicates whether any function other than Function 0 is supported, and bit N indicates support for Function N. These are support bits, not per-function runtime enablement bits.
+    - If Function 0 bit 0 is 0, conclude DSM Support Verdict = FAIL (no OEM DSM functions are advertised), include the raw Function 0 result as evidence, and stop: do not inspect or decode Function 1-31 payloads. State that the failure reason is "Function 0 bit 0 is clear; no nonzero DSM functions are supported/advertised."
+    - If Function 0 bit 0 is 1, check the corresponding support bit before evaluating every function N>0. If bit N is 0, do not decode or infer anything from that function's payload, even if a value/log line is present; report "Function N: FAIL - not advertised by Function 0" when that function is required/requested, and otherwise report "Not supported / Not applicable" without failing unrelated optional functions. If the Function 0 bitmap is missing or unreadable, support status is Unknown and payloads must not be treated as supported.
+    - A set support bit permits analysis of that function's payload; it does not prove the feature is enabled or effective. Decode the payload only after the support-bit gate passes, then evaluate the function's own value, revision, certification, and regulatory dependencies.
+    - If ACPI access fails, include the exact error and still inspect UEFI evidence; an ACPI failure does not prove that the UEFI configuration failed.
+    - Example ACPI error:
       [platform::ACPIBiosAccessor::ACPIBiosAccessor] Failed to read OEM support UHB channels DSM. rc=<0xC00000BB>
 
-    1. List out all information after "BIOS source of table:".
-    If duplicate, list once.
+    1. Restrict BIOS source reporting to DSM-owned sources.
+    - From lines beginning "BIOS source of table:", report only entries explicitly identifying OemWifiDsm, UefiCnvWlanGeneralCfg, or an OEM Wi-Fi DSM implementation/source. Preserve those matching lines exactly and deduplicate exact duplicates.
+    - Do not copy every table entry after this marker into the DSM report. Ignore unrelated entries such as WRDS, WGDS, EWRD, PPAG, WBEM, WPFC, or SGOM unless the user separately requested those domains; their presence does not make them DSM evidence.
+    - If no DSM-specific source entry is present, report DSM source as Unknown unless separate ACPI/UEFI DSM evidence establishes it. Do not infer the source from unrelated table entries.
 
-    2. mhiffTranslateMccAllowedUhbApTypeCmdVer1 supported by UATS.
-    List out the value group, which are in 1(LPI), 2(VLP), or 3(AFC)
-    No need summer table.
+    2. Capture regulatory DSM evidence for the Regulatory skill.
+    - For every observed DSM Function 3/4 payload, this skill MUST report the raw value, source/representation (ACPI DSM function, UEFI Function[], or other explicitly identified form), Function 0 support result, and exact timestamped evidence. The regulatory skill owns detailed bit interpretation; that ownership is not a reason to omit the observed payload or respond only that another skill owns it.
+    - Search the full supplied log and available extracted evidence for Function 0 and Function 3/4 data, including continuation lines and BIOS/UEFI table summaries. Do not equate "not present in this skill's keyword list/filter" with "not present in the supplied log". State "Not observed in searched input" only after searching the stated input; if only a subset was searched, identify that scope and use "Search incomplete".
+    - Search for the field name oemUhbAllowBitMap regardless of which function or logger name encloses it. Preserve its full raw timestamped line and exact value; identify it as the driver/LARI oemUhbAllowBitMap. Do not require [prvLarSendLariChangeConfig] as the search anchor.
+    - Report oemUhbAllowBitMap as Function 3-related driver evidence, but keep it distinct from a directly observed ACPI DSM Function 3 payload or UEFI Function[3]. If both are present, print both values separately; never substitute the LARI bitmap for the direct DSM payload or claim they are identical without an explicit documented mapping.
+    - If only oemUhbAllowBitMap is present, print its raw value and explicitly state that the direct DSM Function 3 payload was not observed in the searched input. Pass the bitmap to Regulatory for its defined interpretation; do not conclude Function 0 support for Function 3 from this value alone.
+    - After reporting raw evidence here, invoke/apply "Wi-Fi Regulatory and Channel Enablement" when available for detailed interpretation. If that skill was not invoked or required dependencies are unavailable, state "Regulatory decode pending/unavailable" with the reason; never imply that the raw payload was absent just because the detailed decoder did not run.
 
-    3. [prvLarSendLariChangeConfig] oemUhbAllowBitMap=<0x" "> convert to binary " "
-    This binary is very important, address the value as an evidence and parse it accordingly everytime when you see it.
-    Start from here, all check in test 3. according to this binary.
-    bit31 Follow Country by Country table for LPI Override
-    If bit31 set to 1, check bit0 set to 1, skip other bit in DSM Function3
-    3-1. Print "bit31 = 1, Follow Country by Country table for LPI Override"
-    If not, print "setting error bit31 (bit0 is not setting to 1)"
-
-    If bit31 set to 0, check below value
-    0 = not allow or disable
-    1 = allow or enable
-    3-1. Print bit27 value (0 or 1) VLP Soft AP/Active Scan in UHB in Japan
-    3-2. Print bit29 value (0 or 1) VLP Follow country by country table for VLP
-    3-3. Print bit30 value (0 or 1) Follow country by country table for AFC
-    Check bit26 for 6 GHz DSM function 4 extention
-    0 = 6 GHz disable DSM function 4
-    1 = 6 GHz enable DSM function 4
-
-    bit:1 - UHB in USA,
-    bit:2 - UHB in Rest of World,
-    bit:3 - UHB in EU,
-    bit:4 - UHB in Sorth Korea,
-    bit:5 - UHB in Brazi,
-    bit:6 - UHB in Chile,
-    bit:7 - UHB in Japan,
-    bit:8 - UHB in Canada,
-    bit:9 - UHB in Morocco,
-    bit:10 - UHB in Mongolia,
-    bit:11 - UHB in Malaysia,
-    bit:12 - UHB in Saudi Arabia
-    bit:13 - UHB in Mexico
-    bit:14 - UHB in Nigeria
-    bit:15 - UHB in Thailand
-    bit:16 - UHB in Singapore
-    bit:17 - UHB in Taiwan
-    bit:18 - UHB in South Africa
-    bit:19 - UHB in Philippines
-    bit:20 - UHB in Serbia
-    bit:21 - UHB in Indonesia
-    bit:22 - UHB in Azerbaijan
-    bit:23 - UHB in Paraguay
-    bit:24 - UHB in Vietnam
-    bit:25 - UHB in India
-    bit:27 - VLP Soft AP/Active Scan in UHB in Japan
-    0 = Not Allow VLP Soft AP/Active Scan in UHB in Japan
-    1 = Allow VLP Soft AP/Active Scan in UHB in Japan if VLP is enabled for Japan
-    
-    3-4. Print "UHB support in (bit)(country)" and enable DSM function 4 or not
-
-    If DSM function 4 is enable, check below value.
-    Check the "BIOS used: UEFI" is exist.
-    [biosAccessorGetDsmFunction4DataFromBiosAPI]: : Read DSM Function 4 from BIOS: <0x" "> convert to binary " "
-    bit:31-28 for Revision
-      Revision 0: bits 0-2 (reserved bits: 3-27)
-      Revision 1: revision 0 bits and bits 8-9 (reserved bits: 3-7, 10-27)
-      Revision 2 (future feature): revision 1 bits and bits 10-11 (reserved bits: 3-7, 12-27)
-      Revision 3 (future feature): revision 2 bits and bit 3 (reserved bits: 4-7, 12-27)
-      Only support Revision 0 and Revision 1 for now.
-    0 = Disable
-    1 = Enable
-    bit:0 - DRS for China Mainland Location,
-    bit:1 - China Mainland BIOS (CB) profile 5.2GHz Active Scan/SoftAP override on indoor confirmation,
-    bit:2 - New China Mainland Regulatory Specification,
-    bit:3 - South Korea 6 GHz LPI Higher PSD (+3 dB),
-    bit:8 - Australia Band extension from 6425 MHz to 6585 MHz,
-    bit:9 - 6 GHz allowed in Bangladesh,
-    bit:10 - 6 GHz allowed in Ukraine,
-    bit:11 - 6 GHz allowed in Cayman Islands,
-    3-5. Print DSM function 4 bits support enable or disable for each function that available with Revision setting.
-
-    4. Check DSM function and Print value
-    If DSM is not UEFI, DSM use ACPI, skip this.
-    Print "DSM function setting by ACPI"
-    If not check below.
+    3. Decode each reported DSM function payload using the matching function index and revision. For ACPI, state that the payload is from the ACPI DSM; for UEFI, map Function[] entries from UefiCnvWlanGeneralCfg. Do not label all DSM payloads ACPI merely because an ACPI accessor line exists.
     Function 0 - WiFi DSM supported functions, this is always required
     Function 1 - Disable SRD Active Channels
     0 - ETSI 5.8GHz SRD active scan,
     1 - ETSI 5.8GHz SRD passive scan,
     2 - ETSI 5.8GHz SRD disabled.
+    - Search for biosAccessorGetDataForSrdActiveCh in driver BIOS-accessor logs. Preserve the full timestamped line and extract the SrdActiveChannels value, read status, and BIOS source. Apply the Function 0 bit 1 support gate before decoding; when supported, map 0=ETSI 5.8 GHz SRD active scan, 1=passive scan, and 2=disabled. A zero status indicates the accessor read succeeded, not that the setting is effective at runtime.
+    - Also search for larSetSrdConfigurationApi and preserve its full timestamped line. Extract the BIOS value and the reported Active/Passive/Disabled mapping; compare it with the accessor value when both are present. Treat the LAR line as downstream driver configuration evidence, not proof of firmware acceptance or runtime channel behavior. Keep accessor and LAR values distinct from a directly observed ACPI DSM Function 1 payload or UEFI Function[1] unless the log explicitly establishes that representation.
     Function 2 - Supported Indonesia 5.15 - 5.35 GHz band
     0 - Set 5.115-5.35GHz to Disable in Indonesia,
     1 - Set 5.115-5.35GHz to Enable (Passive) in Indonesia.
-    Function 4 - Regulatory Special Configurations Enablements
-    1 - Enabling DRS for China Location, will work only in the NON CHINA SKU case. In cases where OEM also defines CHINA_SKU in the BIOS WRDD table, the bit will ignored by the driver,
-    2 - Enabling new SRRC spec.
+    - Search for 5G8BandInIndonesia in driver BIOS-accessor logs. Preserve the full timestamped line and extract the reported value, read status, and BIOS source (for example, "Read 5G8BandInIndonesia from BIOS config: 1 status 0x00000000, BIOS used: UEFI"). Report this as Function 2-related BIOS configuration evidence. A zero status indicates the accessor read succeeded; it does not by itself prove the setting is effective at runtime. Interpret the value using the Function 2 mapping above, and keep it distinct from a directly observed ACPI DSM Function 2 payload or UEFI Function[2] unless the log explicitly establishes that representation.
+    Function 3 - Supported Ultra High Band Channels (6-7 GHz), DWORD payload. Always report the raw value and Function 0 bit 3 support result when observed, even if detailed decoding is delegated. If the payload is not found after searching the supplied input, say so explicitly and state the searched scope; do not replace this with an ownership-only note.
+    - Search for biosAccessorGetOemSupportUhbChann in driver BIOS-accessor logs. Preserve its full timestamped line and extract the raw decimal value, read status, and BIOS source. Convert the decimal to a 32-bit hex value for reporting; for example, 1074765759 = 0x400F9FBF. Preserve and compare the corresponding larSetOemUhbAllowBitMapConfigurat line when present; matching values establish that the LAR bitmap reflects this logged BIOS accessor result in this operation. Apply the Function 0 bit 3 support gate before decoding, and pass the raw value and both evidence lines to Regulatory for the Function 3 bitmap interpretation. Keep this BIOS/LARI evidence distinct from a direct ACPI DSM Function 3 payload or UEFI Function[3].
+    Function 4 - Regulatory Special Configurations Enablements. Always report the raw value, encoded revision, and Function 0 bit 4 support result when observed, even if detailed decoding is delegated. If the payload is not found after searching the supplied input, say so explicitly and state the searched scope.
+    - Search for biosAccessorgGetDataForChinaCapab in driver BIOS-accessor logs. Preserve the full timestamped line and extract the decimal value, read status, and BIOS source. Report it as DSM Function 4 China-capabilities accessor evidence. After confirming Function 0 advertises Function 4, decode the value's low bits using the Function 4 China mapping: bit 0 = China Mainland DRS enablement (ignored for CHINA_SKU when WRDD defines CHINA_SKU); bit 1 = China Mainland BIOS 5.2 GHz active-scan/SoftAP override on indoor confirmation; bit 2 = new China Mainland regulatory specification. For example, value 5 (binary 0101) has bits 0 and 2 set and bit 1 clear. A zero read status means the accessor read succeeded, not that the configuration is effective at runtime. Keep this accessor value distinct from a directly observed ACPI DSM Function 4 payload or UEFI Function[4]; it does not establish the full Function 4 DWORD or its revision bits.
     Function 5 - M.2 UART Interface Configuration Default as defined in Intel SW Driver/FW,
     1 - Reserved
-    Function 6 - Control Enablement 11ax on certificated modules Default as defined in Intel Wi-Fi certificated module,
-    3 - Enabling Ukraine for 11ax,
-    12 - Enabling Russia for 11ax,
-    15 - Enabling Ukraine and Russia for 11ax
-    Function 7 - Control Enablement UNII-4 on certificated modules Default as defined in Intel Wi-Fi certificated module,
-    3 - Enabling UNII-4 in FCC(US),
-    12 - Enabling UNII-4 in ETSI,
-    48 - Enabling UNII-4 in ISED(Canada)
+    Function 6 - 11ax enablement: bit 0 applies Ukraine override; bit 1 enables/disables Ukraine 11ax only when bit 0=1. Bit 2 applies Russia override; bit 3 enables/disables Russia 11ax only when bit 2=1. If override bits are 0, use module certification defaults. Unsupported/non-certified modules may ignore the override. Bits 31:4 are reserved.
+    - Search for biosAccessorGet11axEnableBitMapFr in driver BIOS-accessor logs. Preserve the full timestamped line and extract the 11ax capability bitmap, read status, and BIOS source. Apply the Function 0 bit 6 support gate before decoding; when supported, decode bits 0/1 as the Ukraine apply/enable pair and bits 2/3 as the Russia apply/enable pair. For the logged decimal value 15 (0x0000000F), bits 0-3 are set, so both regional overrides are applied and enable 11ax; retain the raw decimal value and report the equivalent bitmap. A zero status indicates the accessor read succeeded, not runtime effectiveness. State that a non-certified/unsupported module may ignore overrides, and keep the accessor evidence distinct from a direct ACPI DSM Function 6 payload or UEFI Function[6] unless the log explicitly establishes that representation.
+    Function 7 - U-NII-4: bit 0 applies FCC/US override; bit 1 sets US enablement only when bit 0=1. Bit 2 applies ETSI override; bit 3 controls ETSI 5.8 GHz SRD extension only when bit 2=1. Bit 4 applies Canada override; bit 5 sets Canada enablement only when bit 4=1. If an apply bit is 0, use module certification defaults. Non-certified modules may ignore an override. Bits 31:6 are reserved.
+    - Search for biosAccessorGetUnii4EnableBitMapF in driver BIOS-accessor logs. Preserve the full timestamped line and extract the unii4 capability bitmap, read status, and BIOS source. Apply the Function 0 bit 7 support gate before decoding; when supported, decode bits 0/1 as the US apply/enable pair, bits 2/3 as the ETSI apply/5.8 GHz SRD-extension pair, and bits 4/5 as the Canada apply/enable pair. For the logged decimal value 63 (0x0000003F), all three apply and enable pairs are set. Report this as configured Function 7 intent; non-certified modules may ignore overrides, and this read alone does not establish runtime channel availability or activity. Preserve reserved bits 31:6 and flag them if nonzero. Keep the accessor value distinct from a direct ACPI DSM Function 7 payload or UEFI Function[7] unless the log explicitly establishes that representation.
     Function 8 - Control Indoor usage for enable Soft AP mode
     bit:0 - Enabling indoor usage in EU,
     bit:1 - Enabling indoor usage in Japan,
     bit:2 - Enabling indoor usage in China,
     bit:3 - Enabling indoor usage in USA,
-    bit:4 - Enabling indoor usage in worldwide
+    bit:4 - Enabling indoor usage worldwide,
+    bit:5 - Canada indoor-only U-NII-4/5.9 GHz,
+    bit:6 - Non-specific device flag. For devices exclusively sold for use in USA/Canada, the guideline says indoor use in U-NII-4 active mode is enabled and other Function 8 U-NII-4 bits are ignored.
+    - Search for biosAccessorGetChStateActiveBitMa in driver BIOS-accessor logs. Preserve the full timestamped line and extract the channel-state bitmap, read status, and BIOS source. Apply the Function 0 bit 8 support gate before decoding; when supported, interpret bits 0-6 using the Function 8 definitions above. For the logged value 0 (0x00000000), report that no defined Function 8 bitmap flags are set. A zero status indicates the accessor read succeeded, not that channel state was applied at runtime. Do not infer that all channels or SoftAP are disabled from a zero bitmap; keep this accessor evidence distinct from a direct ACPI DSM Function 8 payload or UEFI Function[8] unless the log explicitly establishes that representation.
     Function 9 - Selective Wi-Fi band operation
-    bit:0 - Enabling 2.4GHz,
-    bit:1 - Enabling 5.2GHz,
-    bit:2 - Enabling 5.3GHz,
-    bit:3 - Enabling 5.5GHz,
-    bit:4 - Enabling 5.8GHz,
-    bit:5 - Enabling 5.9GHz,
-    bit:6 - Enabling 6.2GHz,
-    bit:7 - Enabling 6.5GHz,
-    bit:8 - Enabling 6.6GHz,
-    bit:9 - Enabling 6.8GHz,
-    bit:10 - Enabling 7.0GHz
+    Bits 0-10 correspond to 2.4, 5.2, 5.3, 5.5, 5.8, 5.9, 6.2, 6.5, 6.6, 6.8, and 7.0 GHz, respectively. For each bit, 0 means controlled by NIC and 1 means force-disable that band. Bits 31:11 are reserved and should be zero.
+    - Search for biosAccessorGetOemDisabledBandsBi in driver BIOS-accessor logs. Preserve the full timestamped line and extract the decimal bitmap, read status, and BIOS source. Apply the Function 0 bit 9 support gate before interpreting it; when supported, decode bits 0-10 using the Function 9 band mapping above and flag any nonzero reserved bits 31:11. For the logged value 0 (0x00000000), report that no BIOS force-disable bits are set and all listed bands remain under NIC control; do not conclude that every band is enabled or active. A zero status indicates the accessor read succeeded, not runtime effectiveness. Keep the accessor value distinct from a direct ACPI DSM Function 9 payload or UEFI Function[9] unless the log explicitly establishes that representation.
     Function 10 - Energy detection threshold (EDT)
+    EDT revision 0 uses bits 0-3, 6, 9, and 13-22. Revision 1 adds bit 7. Decode bit 7 only when the EDT revision field (bits 0-3) is 1; it selects ETSI EN 301 893 v221 behavior and is independent of antenna gain. Reserved bits depend on revision; revision 0 reserves 7, revision 1 uses it.
+    - Search for biosAccessorGetEdtOptimizationFro in driver logs. Preserve the full timestamped line and extract the hexadecimal value and status from "BIOS OEM EDT optimization config: value <...>, status <...>". Report this as Function 10-related BIOS accessor evidence. Apply the Function 0 bit 10 support gate before interpreting it; when supported, decode the value using the Function 10 EDT bit definitions and revision field above. For value 0x00000000, report EDT revision 0 with all defined enablement bits clear and reserved bits clear. A zero status indicates the accessor read succeeded, not that EDT optimization is effective at runtime. Keep this value distinct from a directly observed ACPI DSM Function 10 payload or UEFI Function[10] unless the log explicitly establishes that representation.
     bit:0-3 - EDT revision,
     bit:6 - Enabling EDT for ETSI HB,
+    bit:7 - Enabling ETSI HB EDT EN 301 893 v221 for applicable modules,
     bit:9 - Enabling EDT for FCC UHB,
     bit:13 - Enabling EDT for HB 5G2/3,
     bit:14 - Enabling EDT for HB 5G4,
@@ -313,8 +424,23 @@ bios_dsm_configuration:
     Function 11 - DLVR RFI mitigation Configuration
     bit0: DLVR RFI mitigation(0 - enabled, 1 - disabled),
     bit1: DDR RFI mitigation(0 - enabled, 1 - disabled)
+    - Search for rfiDdrConfigApi and preserve the full timestamped initialization line. This API reports normalized boolean state, not the raw Function 11 bitmap. For a raw Function 11 value, apply the Function 0 bit 11 support gate and invert the active-low bits when reporting booleans: raw bit 0=0 -> DLVR enabled=1; raw bit 0=1 -> DLVR enabled=0; raw bit 1=0 -> DDR RFI enabled=1; raw bit 1=1 -> DDR RFI enabled=0. Do not copy raw zero bits as boolean disabled values or invert the API's already-normalized bIs...Enabled fields a second time.
+    - From an rfiDdrConfigApi line, report bIsRfiEnabled, bIsDlvrEnabled, and bIsRfiTptPlatSupported exactly as logged and interpret each named boolean as 1=true, 0=false. Keep bIsRfiTptPlatSupported separate from the enablement fields: a support value of 0 means the platform RFI TPT capability is not supported, even if an initialization boolean is 1. For example, "RFIm init completed: bIsRfiEnabled=1, bIsDlvrEnabled=1, bIsRfiTptPlatSupported=0" reports both init booleans true and platform TPT support false; it does not by itself prove the raw Function 11 payload, Function 11 support bit, or effective firmware operation.
     Function 12 - Wi-Fi 7 802.11be Support
-    bit:0 - Force disable all countries
+    bit:0 - 11be enablement for China Mainland,
+    bit:1 - 11be enablement for South Korea,
+    bit:2-27 - Reserved; set to zero,
+    bit:28-31 - 11be enablement revision.
+    The default of bits 0 and 1 is disabled. Do not interpret bit 0 as a global force-disable flag.
+    - Search for biosAccessorGet11beEnableBitMapFr in driver BIOS-accessor logs. Preserve the full timestamped line and extract the decimal bitmap, read status, and BIOS source. Apply the Function 0 bit 12 support gate before decoding; bits 0 and 1 are 1=enabled for China Mainland and South Korea respectively, bits 2-27 are reserved, and bits 28-31 carry the revision. For the logged decimal value 3 (0x00000003), revision 0 is indicated, bits 0 and 1 are set, and reserved bits are zero. Preserve and compare the corresponding larSetOem11beAllowBitMapConfigura line when present; matching values show the LAR bitmap matches the logged BIOS accessor value in that operation, not that 11be operation succeeded at runtime.
+    - Keep the raw accessor bitmap, LAR bitmap, and any normalized enable-status booleans as separate representations. If an upstream path has already converted an active-low enable status so raw 0 becomes normalized enable=1, report that normalized result without inverting it again; do not apply that conversion to the raw Function 12 bitmap, whose documented bit value 1 means enabled. A zero accessor status indicates the read succeeded, not runtime effectiveness. Keep both accessor/LAR values distinct from a direct ACPI DSM Function 12 payload or UEFI Function[12] unless the log explicitly establishes that representation.
+
+    4. Output and evidence requirements.
+    - Start with DSM Support Verdict: PASS / FAIL / PARTIAL / UNKNOWN, and include the raw Function 0 bitmap plus the reason for any failure.
+    - Report source (ACPI/UEFI), source revision, Function 0 support bitmask, and each relevant function index with its support-bit result. Decode a raw payload only when Function 0 advertises that function; for a required function with a clear support bit, report the failure reason and state that its payload was not decoded.
+    - Include separate Function 3 and Function 4 entries with Raw Payload; Source; Function 0 Support Bit; Evidence; Regulatory Decode Status (decoded by Regulatory / pending because not invoked / unavailable because dependency is missing / raw payload not observed in searched input). Do not duplicate detailed regulatory conclusions here, but never omit raw payloads that were observed.
+    - Include only DSM-relevant "BIOS source of table:" lines as defined above. Quote DSM ACPI accessor errors, UefiCnvWlanGeneralCfg read results, Function 0/function payload results, and downstream DSM-effective configuration lines verbatim with timestamps. Do not include an unrelated BIOS table inventory.
+    - Separate configured intent, function support, module certification, and effective runtime behavior. If evidence is missing, say Unknown; do not infer that a set bit was accepted or applied.
 
 disconnection_analysis:
   name: "Disconnection"
@@ -516,8 +642,20 @@ softap_supported_channels:
 
 TAS Settings Check:
   name: "TAS Settings Check"
-  description: "Used to verify TAS related settings"
+  description: "Use for Wi-Fi time-average SAR questions: WTAS/TAS support or enablement, selection bits, country blocklists, TAS OEM licensing, and UHB/IEC prerequisites. Separates configured selection, approval, country blocking, and runtime state. Static/dynamic SAR tables and geographic power offsets belong to Wi-Fi SAR Configuration; antenna gain belongs to PPAG Settings Check. Do not select solely because routine TAS initialization appears in an unrelated Regulatory or connection investigation."
   keywords:
+    - "WTAS"
+    - "UefiCnvWlanWTAS"
+    - "tasInitApi"
+    - "getTasDataFromBios"
+    - "oemCapabilitiesIsTasWhitelistedApi"
+    - "prvSendTasDataToFW"
+    - "mhiffTranslatRegulatoryTasConfigVer5"
+    - "TASSelection"
+    - "NumOfBlockedEntries"
+    - "BlockedListEntry"
+    - "TAS Selection"
+    - "TAS UHB"
     - "TAS Feature is not licensed for Manufacturer"
     - "TAS is  supported"
     - "TAS is Enable"
@@ -525,43 +663,75 @@ TAS Settings Check:
     - "BlackListEntry"
     - "OEM not WhiteListed"
   expert_rules: |
-    TAS setting checks are listed below:
-    First, check if TAS is enabled or not, the revision number. If it's enabled, check if the black list is empty or not and show the content.
-    Also, check if TAS is licensed for the manufacture, if not, issue a warning and indicate that USA and Canada are added to the blacklist due to this
-    First, verify whether TAS is enabled and confirm the revision number.
-    If TAS is enabled, check whether the blacklist is empty and display its contents.
-    Also, verify whether TAS is properly licensed for the manufacturer. If not, issue a warning indicating that the United States and Canada have been added to the blacklist due to the missing license.
+    Analyze Wi-Fi Time Average SAR (WTAS, commonly called TAS) using the BIOS Guidelines, Revision 10.5, Section 3.1.2.11. Preserve the existing runtime, BIOS-read, OEM-license, and blacklist checks below. Keep exact timestamps and raw log lines for every conclusion.
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; TAS checks must not suppress other matching checks.
 
-    1. Check if TAS is supported and the revision number
-    06/09/2026-13:18:15.105 [3] [PLATFORM] [SPECIAL] [tasInitApi]: : TAS is  supported. TAS is Enabled. Enable=1, TblSize=0, OvrTasRiec=0, EnTasRiec=0, UsUhb=0, CaUhb=0, Table Src=2, Rev=1, Val=0x1, TasEnabled registry TRUE
+    1. Check TAS support, runtime enablement, and revision.
+    - Capture the full tasInitApi line, including supported/enabled state, Enable, TblSize, IEC flags, UHB flags, Table Src, Rev, Val, and registry state when present.
+    - Report capability, configured selection, and runtime state separately. A BIOS selection bit does not by itself prove runtime enablement.
+    - Example: 06/09/2026-13:18:15.105 [3] [PLATFORM] [SPECIAL] [tasInitApi]: : TAS is  supported. TAS is Enabled. Enable=1, TblSize=0, OvrTasRiec=0, EnTasRiec=0, UsUhb=0, CaUhb=0, Table Src=2, Rev=1, Val=0x1, TasEnabled registry TRUE
 
-    2. Read the TAS BIOS settings and print the BIOS configuration value. The value can be decoded by the following definitions
-        Bit #    Bit Description    Values    Default
-        0    Enable TAS feature    0 – TAS Disabled    0 – TAS Disabled
-                1 – TAS Enabled
-        1    IEC Optimization, override NIC configuration (BIOSoverrideTASrIEC), allow override NIC defaults    0 – No override, use device settings.    0 – NIC Defaults
-                1 – Override IEC Optimization (effective over certified NIC; value set by Bit #2)
-        2    IEC Optimization Control Value (BIOCenTrIC).    0 – Disabled TAS IEC optimization regulatory averaging time    0 – Disabled TAS IEC optimization
-            This bit is relevant only when Bit #1 = 1 and the NIC supports TAS over IEC.    1 – Enabled TAS IEC optimization regulatory averaging time
-        3:14    Reserved. Shall be set to zeroes    0    0
-        15    Rev1: Reserved. Shall be set to zeroes    Rev2:    0 – Disabled TAS UHB (6–7 GHz) for Canada
-            Rev2: Enable UHB for Canada    0 – Disabled TAS UHB (6–7 GHz) for Canada
-                1 – Enabled TAS UHB (6–7 GHz) for Canada
-        16    Enable UHB for USA    0 – Disabled TAS UHB (6–7 GHz) for USA    0 – Disabled TAS UHB (6–7 GHz) for USA
-                1 – Enabled TAS UHB (6–7 GHz) for USA
-        17:31    Reserved to other countries/locations. Shall be set to zeroes    0    0
+    2. Identify the effective configuration source.
+    - WTAS can be provided through an ACPI control method or the UEFI variable UefiCnvWlanWTAS.
+    - On Windows, if both ACPI and UEFI variable configurations are present, the Wi-Fi driver uses the UEFI variable and ignores ACPI. Report both when present and identify UEFI as effective; do not choose based on latest timestamp.
+    - The UEFI variable GUID is 92daaf2f-c02b-455b-b2ec-f5a3594f4aea and its documented attributes are NON_VOLATILE, BOOTSERVICE_ACCESS, and RUNTIME_ACCESS. Mention these only if supplied evidence exposes them.
+    - Documented WTAS object revisions: ACPI revision 0 is the original block-country-list format; revisions 1/2 provide TAS selection bits; revision 2 adds Canada UHB. UEFI revisions 1/2 use the UEFI_CNV_VAR_WTAS structure. Do not confuse the ACPI object revision, UEFI structure Header.Revision, tableRevision, or a driver log Rev field; report each raw field with its source.
 
-    06/09/2026-13:19:00.748 [3] [PLATFORM] [SPECIAL] [getTasDataFromBios]: : Successfully read TAS selection from BIOS config: value=0x00000001, tableSource=2, tableRevision=1
+    3. Read and decode the TAS BIOS/WTAS selection value.
+    - Include the complete BIOS-read line and raw value, for example: 06/09/2026-13:19:00.748 [3] [PLATFORM] [SPECIAL] [getTasDataFromBios]: : Successfully read TAS selection from BIOS config: value=0x00000001, tableSource=2, tableRevision=1
+    - Decode TASSelection using the matching revision:
+      - Bit 0: TAS enable (0 disabled, 1 enabled); default 0.
+      - Bit 1: IEC optimization override. 0 uses NIC defaults; 1 allows the BIOS value in bit 2 to override NIC defaults, effective only for a certified NIC.
+      - Bit 2: IEC regulatory averaging-time optimization value (0 disabled, 1 enabled). It is relevant only when bit 1 is set and the NIC supports TAS over IEC.
+      - Bits 3-14: reserved and expected zero.
+      - Bit 15: reserved in revision 1; in revision 2, controls TAS UHB (6-7 GHz) for Canada.
+      - Bit 16: controls TAS UHB (6-7 GHz) for USA.
+      - Bits 17-31: reserved and expected zero.
+    - Do not decode bit 15 as Canada UHB unless the applicable revision is 2. Flag nonzero reserved bits for review, but do not infer runtime failure from the value alone.
+    - The guideline says IEC allows a 360-second averaging window versus FCC maximums of 100/60/30 seconds for 2.4/5/6-7 GHz. State this only as configuration context; do not infer a measured runtime window from selection bits.
 
-    3. Check Manufacture License for a specific manufacture, below example shows that it is not licensed for Samsung
-    06/09/2026-13:19:00.748 [3] [PLATFORM] [SPECIAL] [oemCapabilitiesIsTasWhitelistedApi]:TAS Feature is not licensed for Manufacturer =  Samsung.
+    4. Check the country blocklist and list all active entries.
+    - For ACPI/UEFI structures, capture List Entries Size / NumOfBlockedEntries and decode only the number of entries declared. The documented capacity is 16 entries; values outside 0-16 or a count exceeding available entries are configuration errors.
+    - A count of zero means no countries are blocked, so TAS is configured for all countries when TAS itself is enabled. Do not describe an empty list as TAS disabled.
+    - Each entry represents a blocked ISO 3166-1 country using two ASCII characters. The document's example 0x5553 decodes to US; report raw hex and decoded country only when supported by the bytes/log text. Do not list unused array slots as active blacklist entries.
+    - Check for duplicate active entries and malformed country values; quote the exact raw entry and identify the issue without inventing a country decode.
+    - Include the driver's effective blacklist lines as well as the BIOS/UEFI list when both are logged, and distinguish configured entries from driver-added entries.
+    - Example driver output: 6470 06/09/2026-13:19:04.253 [3] [UTIL] [SPECIAL] [mhiffTranslatRegulatoryTasConfigVer5]: : BlackListEntry_0=0x5553 (US)
+      6471 06/09/2026-13:19:04.253 [3] [UTIL] [SPECIAL] [mhiffTranslatRegulatoryTasConfigVer5]: : BlackListEntry_1=0x4341 (CA)
 
-    4. If manufacture is not licensed, it means that it is not in the whitelist, therefore US and Canada are added to blacklist
-    06/09/2026-13:19:04.253 [3] [PLATFORM] [SPECIAL] [prvSendTasDataToFW]: : OEM not WhiteListed, adding USA and Canada to the BlackList
+    5. Check manufacturer approval and the resulting blacklist behavior.
+    - Check whether the OEM is approved/licensed for TAS. Preserve the exact manufacturer name and raw whitelist result; do not infer approval from the BIOS configuration.
+    - Example: 06/09/2026-13:19:00.748 [3] [PLATFORM] [SPECIAL] [oemCapabilitiesIsTasWhitelistedApi]:TAS Feature is not licensed for Manufacturer =  Samsung.
+    - If the log explicitly says OEM not whitelisted and USA/Canada are added to the blacklist, report those as driver-added blacklist entries and include the matching line. Do not claim this behavior from a missing whitelist line alone.
+    - Example: 06/09/2026-13:19:04.253 [3] [PLATFORM] [SPECIAL] [prvSendTasDataToFW]: : OEM not WhiteListed, adding USA and Canada to the BlackList
+    - OEM designs enabling TAS require FCC approval on a case-by-case basis. For USA UHB enablement, the guideline also calls out additional certification. Treat certification as Unknown unless the log or supplied platform evidence confirms it; a set bit is not proof of certification.
 
-    5. List all entries in the blacklist
-    6470 06/09/2026-13:19:04.253 [3] [UTIL] [SPECIAL] [mhiffTranslatRegulatoryTasConfigVer5]: : BlackListEntry_0=0x5553 (US)
-    6471 06/09/2026-13:19:04.253 [3] [UTIL] [SPECIAL] [mhiffTranslatRegulatoryTasConfigVer5]: : BlackListEntry_1=0x4341 (CA)
+    6. Check TAS data handoff and effective status.
+    - Report explicit read, translation, send-to-firmware, and firmware result lines if present. Do not infer firmware acceptance or failure when the log does not show a result.
+    - If TAS is enabled in configuration but blocked in the current country, report configured-enabled but country-blocked, not globally disabled.
+    - If the OEM is not whitelisted, report the explicit licensing/blacklist impact separately from the BIOS selection and country list.
+
+    7. Output format (strict).
+    - TAS Support: Supported / Unsupported / Unknown
+    - Runtime Enablement: Enabled / Disabled / Unknown
+    - Effective Source: UEFI / ACPI / Unknown (state Windows UEFI precedence if both exist)
+    - Revision / Table Source: <raw values with field source, or Unknown>
+    - TASSelection: <raw value and revision-aware bit decode, or Unknown>
+    - IEC Optimization: Enabled / Disabled / NIC default / Unknown
+    - UHB: USA <Enabled / Disabled / Unknown>; Canada <Enabled / Disabled / Unknown / Not applicable for revision>
+    - OEM Approval / Certification: Approved / Not approved / Unknown
+    - Blocklist: <declared count and all active raw entries with decoded countries when supported>
+    - Firmware Handoff: Success / Failed / Unknown
+    - Key Evidence:
+      - <exact timestamped raw log line>
+    - Missing Evidence: <fields needed for conclusions but absent>
+
+    8. Failure classification and evidence.
+    - TAS disabled by selection is not a failure by itself.
+    - Nonzero reserved bits, invalid blocklist count, malformed entries, or explicit BIOS read/validation errors are configuration findings; quote the exact value or error.
+    - An explicit OEM whitelist failure is an approval blocker. Report USA/Canada additions only when the driver logs them.
+    - An explicit firmware rejection is a handoff failure; include its status/error code. Missing acknowledgment alone is Unknown unless the logging path is known to emit one.
+    - Always include exact timestamps and full raw lines. Separate guideline expectations from facts in the supplied logs, and list missing evidence instead of guessing.
 
 SoftAP_flow:
   name: "SoftAP_flow"
@@ -772,72 +942,283 @@ P2P_PIE_Supported_Channel_Query:
     - Every [vifMgrChSelIsGoRegulatoryAllowedChannelFromChFeatures] line must be preceded by at least one [mvmManagerFindSimilarPhyConfig] line in the same session. If a verdict line appears with no preceding PHY-config line, flag as a structural anomaly.
     - [mvmManagerFindSimilarPhyConfig] hit count will be >= [vifMgrChSelIsGoRegulatoryAllowedChannelFromChFeatures] hit count due to supplementary output lines. A large delta (engineer-provided threshold: not yet established) may indicate log truncation at session boundaries.
 
+wifi_sar_configuration:
+  name: "Wi-Fi SAR Configuration"
+  description: "Use for Wi-Fi transmit-power configuration questions involving static/dynamic SAR limits, WRDS/EWRD/WSSS/EWSS table selection, WGDS offsets, SGOM country mapping, SPLC power caps, or reduced-power SKU payloads. Separates configured limits from runtime-selected tables and effective power. Time-average SAR and TAS licensing belong to TAS Settings Check; antenna gain belongs to PPAG Settings Check; channel/AP-type allowance belongs to Wi-Fi Regulatory and Channel Enablement. Table presence alone is not evidence that SAR caused a symptom."
+  keywords:
+    - "SPLC"
+    - "initDataForWrdsSarTbl"
+    - "prvBiosAccessorInitDataForStaticSarTbl"
+    - "WRDS SarCommonStruct filled"
+    - "WRDS[band="
+    - "WSSS"
+    - "initDataForEwrdSarTbl"
+    - "biosAccessorGetEwrdExtendedAddedSetsApi"
+    - "Read EWRD Extended Added Sets from BIOS config"
+    - "prvBiosAccessorInitDataForEwrdSarTbl"
+    - "EWRD[set="
+    - "EWSS"
+    - "WGDS"
+    - "SGOM"
+    - "getGeoProfileToSarOffsetFromBiosApi"
+    - "prvBiosAccessorGetMaxWgdsGroupForSgom"
+    - "sarSendGeoProfileToOffsetCmdApi"
+    - "GRP_REGULATORY_SAR_OFFSET_MAPPING_CMD"
+    - "mhiffTranslateSarOffsetMappingCmdVer2"
+    - "sgom groups for letters:"
+
+  expert_rules: |
+    Analyze Wi-Fi SAR and transmit-power UEFI/ACPI configuration using BIOS Guidelines Revision 10.5. Do not analyze Bluetooth SAR here. TAS and PPAG have dedicated skills; report their evidence and reference those skills rather than duplicating their detailed decoding. WRDD country selection belongs to Wi-Fi Regulatory and Channel Enablement; use its effective country as SAR context when present.
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; SAR findings must not suppress other matching checks.
+
+    1. Determine source and applicability.
+    - Capture variable/object name, ACPI or UEFI source, GUID, structure/object revision, domain, read result, and exact raw timestamped evidence.
+    - Where the guide states both ACPI and UEFI options exist for the same feature, UEFI content is effective. Report both sources and do not choose by timestamp.
+    - Keep configured limits separate from the runtime-selected table, current SAR set, and firmware-effective power. Do not infer runtime selection from a table's presence.
+
+    2. SPLC power cap.
+    - UefiCnvWlanSPLC is revision 0 for Wi-Fi Domain Type 0x7. DefaultPowerLimit is expressed in mW; documented values are 1-10000 mW or 0xFFFFFFFF for no limit.
+    - Report the raw value and decoded limit only when units/value are present. Do not treat 0xFFFFFFFF as a numeric power cap or infer a platform limit from an absent variable.
+
+    3. Static and dynamic SAR tables.
+    - UefiCnvWlanWRDS revision 2 has Mode bit 0 (0=disabled, 1=enabled; bits 1-31 reserved zero) and SAR_VALUES for chains A/B and CDB chains A/B. Preserve raw sub-band bytes and decode using the applicable TX_POWER_LIMITS_UHB mapping in the guide; do not assume a missing table is enabled.
+    WRDS driver-log extraction:
+    - Search initDataForWrdsSarTbl, "WRDS SarCommonStruct filled", and "WRDS[band=" for the WRDS conversion and table dump. prvBiosAccessorInitDataForStaticSarTbl is a shared static-SAR helper; attribute its lines to WRDS only when the message or clearly associated operation identifies WRDS. Preserve complete raw timestamped lines and keep separate initialization sessions/conversion blocks separate.
+    - From "WRDS: Converted Rev2 to pre-allocated SarCommonStruct (Mode=0x0, Source=UEFI)", extract input table revision 2, raw Mode 0x0, and explicit source UEFI. Apply the revision 2 Mode definition above: bit 0 clear means WRDS is disabled by configuration, not that all SAR mechanisms are disabled. Nonzero reserved Mode bits are configuration findings. For other revisions, use only their documented definitions; missing revision or Mode remains Unknown.
+    - "WRDS SarCommonStruct filled (pre-allocated 100 bytes)" confirms that the driver reports filling its internal structure. Record 100 bytes as the logged internal allocation size, not the BIOS payload size or proof of table integrity, firmware acceptance, or active SAR selection. A conversion/fill message does not replace an explicit read/validation result when that result is needed.
+    - For every "WRDS[band=N]" row, extract the raw band index and ChainA, ChainB, CdbChainA, and CdbChainB values. Preserve all observed rows, including all-zero rows, even when Mode is disabled. Report missing chain fields and conflicting duplicate rows; do not silently replace values or infer missing entries as zero.
+    - These rows describe a converted SarCommonStruct, not necessarily the original BIOS byte layout. Map band indexes to frequency/sub-band names and convert values to power units only when the matching driver structure/encoding is established by supplied implementation or format evidence. Otherwise retain raw indexes/values and report band mapping and units as Unknown. Do not equate band indexes with the runtime band enum or interpret a zero chain value as 0 dBm, no limit, or a defect without the applicable encoding.
+    - In the supplied example, report source UEFI, input revision 2, Mode 0x0 (WRDS configured-disabled), internal fill reported with 100-byte allocation, and 12 observed rows indexed 0-11 with all four chain values zero. The row count alone does not establish expected table completeness. Runtime-selected table/current SAR set and firmware-effective power remain Unknown without their own evidence.
+    - Include in Static SAR output: WRDS Source; Input Revision; Raw Mode / Configured Enablement; Conversion / Internal Fill Status; Logged Allocation Size; Observed Band Rows with all four chain values; Band Mapping / Units; Key Evidence; Missing Evidence. Report runtime selection separately using the existing Current SAR Set rules below.
+
+    - UefiCnvWlanWSSS is the standalone static SAR table (future feature), structurally like WRDS; it is applicable to standalone HB/UHB use. The guide's selection model uses standalone WSSS when Bluetooth has no active link, and concurrent WRDS when Bluetooth has an active link. Report BT-link evidence if present; otherwise table selection is Unknown.
+    - UefiCnvWlanEWRD revision 2 contains WifiDynamicSarMode, WifiDynamicSarRangeSets (0-3 optional extended sets), and extended SAR values. Report mode, count, and all present values. Flag counts outside 0-3 or truncated/inconsistent payloads.
+    EWRD driver-log extraction:
+    - Search initDataForEwrdSarTbl, biosAccessorGetEwrdExtendedAddedSetsApi, prvBiosAccessorInitDataForEwrdSarTbl, and "EWRD[set=" for the conversion, added-set count, and table rows. Preserve complete raw timestamped lines; associate records only within the same initialization/conversion block and keep separate sessions separate.
+    - From "EWRD: Converted Rev2 to SarCommonStruct (Mode=0, Source=UEFI)", extract input revision 2, raw Mode 0, and explicit source UEFI. Report conversion as logged, not as proof of firmware acceptance or runtime dynamic-SAR activation. Keep Mode separate from the added-set count; do not borrow the WRDS Mode bit layout for an undocumented EWRD revision.
+    - From "Read EWRD Extended Added Sets from BIOS config: 0 status 0x00000000", extract declared added-set count 0 and status 0x00000000 separately. For this successful example, zero means no optional added sets are configured for use, not a failed read. Preserve nonzero statuses verbatim and use their documented meaning; a failed/unverified count read must not be replaced by the number of printed slots.
+    - For each "EWRD[set=S][band=N]" row, capture raw set index, band index, ChainA, ChainB, CdbChainA, and CdbChainB. Preserve every observed row, including rows beyond the declared usable-set count, as diagnostic dump data rather than active/configured sets. A count of zero with printed slots is not by itself an inconsistent payload; the driver may dump fixed-capacity storage. Report missing chain fields and conflicting duplicate rows without inventing missing values.
+    - Validate the declared count against 0-3, but do not infer expected row counts, table completeness, or usable-slot numbering without the matching driver format. Do not equate dump set=0 with runtime Current SAR Set 0 (OTP), or automatically map dump sets 0-2 to runtime SAR sets 2-4 without driver mapping evidence.
+    - These are converted SarCommonStruct values. Keep 255 as raw decimal 255 (0xFF); do not label it 255 dBm, -1, unlimited power, an unused sentinel, or invalid without the applicable driver encoding. Apply the same evidence requirement to band-index mapping and power-unit conversion as for WRDS above.
+    - For the supplied example, report source UEFI, input revision 2, raw Mode 0, declared added sets 0, count-read status 0x00000000, and 36 observed rows: slots 0-2 each with band indexes 0-11 and all four chain fields 255. No optional EWRD added sets are configured for use; the printed slots do not establish three usable sets or active dynamic SAR. Runtime selection and firmware-effective power remain Unknown without direct evidence.
+    - Include in Dynamic SAR output: EWRD Source; Input Revision; Raw Mode; Declared Added-Set Count / Read Status; Conversion Status; Observed Set/Band Rows with all four chain values; Set/Band Mapping / Units; Runtime Selection; Key Evidence; Missing Evidence. Apply the EWSS pairing rules below only to the applicable standalone use case; printed EWRD slots alone do not prove that use case is active.
+
+    - UefiCnvWlanEWSS is the standalone dynamic SAR table. The guide requires EWSS when EWRD is used for standalone operation; its revision must match EWRD and starts at revision 1. Standalone/concurrent selection follows the WSSS/WRDS band and Bluetooth-link rules. If one paired table is absent or revisions mismatch, report a configuration gap; do not claim the active table without band/link evidence.
+    - The guide describes current SAR Set parameters for antennas A/B (and CDB A/B): 0=default OTP table, 1=WRDS, and 2-4=EWRD extended sets when available. Capture the current set for each chain if logged; if not available, report runtime selection as Unknown.
+
+    4. Geographic SAR offsets.
+    - UefiCnvWlanWGDS revision 3 provides NumberOfGroups and up to eight WifiSarPowerDelta groups for legacy bands and 6E. Report group count and raw offsets for 2.4, 5.2, and 6-7 GHz; do not apply a group without country/group-selection evidence.
+    - UefiCnvWlanSarGeoOffsetMapping (SGOM) revision 1 maps countries to SAR offset groups. It expects WGDS revision 2 (up to 3 sets) or revision 3 (up to 8 sets); if versions/counts are incompatible, flag the mapping as inconsistent and do not infer the selected offset.
+    - Capture the effective MCC/country and decoded SGOM entry when available. Distinguish the mapped offset from the final SAR limit; geo offset applies on top of the selected static/dynamic table.
+
+    SGOM driver-log extraction and group interpretation:
+    - Use getGeoProfileToSarOffsetFromBiosApi and prvBiosAccessorGetMaxWgdsGroupForSgom to locate WGDS revision and GEO offset group-count reads. Extract each value, status, explicit source, and full timestamped line separately. In the example, WGDS revision=3 and configured group count=3 are reported with status 0x00000000; the explicit "from UEFI BIOS config" identifies that revision read as UEFI. Do not assign an unlogged source to the SGOM table solely from a WGDS read.
+    - WGDS revision, SGOM structure revision, and mapping-command version are different fields. mhiffTranslateSarOffsetMappingCmdVer2 identifies a command translator version, not SGOM revision 2 or WGDS revision 2. Missing SGOM structure revision remains Unknown; do not infer it from the function name.
+    - Recognize "sgom groups for letters:" and the following mhiffTranslateSarOffsetMappingCmdVer2 lines as a country-to-GEO-SAR-group dump. Extract comma-separated CC:value entries across the associated block. Country indexing is first letter horizontal, second letter vertical. Preserve country keys, raw values, timestamps, and full evidence lines; do not merge separate sessions/dumps or silently overwrite conflicting entries.
+    - SGOM entries are group selectors, not AP-type bitmaps or power offsets. Under the documented SGOM encoding, 0 uses NIC/HW/FW definitions; positive value N points to WGDS set N using one-based numbering. Do not decode these entries using UATS AFC/VLP/LPI bits, treat 0 as WGDS set 0, or claim 0 means no SAR/no power limit.
+    - Validate positive selectors against the successfully read configured WGDS group count and applicable revision capacity. With group count 3, selectors 1, 2, and 3 are valid, including KR:3; do not reject 3 using a zero-based 0-2 range. WGDS revision 3 capacity of eight does not prove that eight groups are configured. If count/revision reads are missing or failed, retain raw selectors and mark validation incomplete; report unsupported selectors or incompatible revisions without inventing a fallback.
+    - Look up the requested country and/or effective runtime MCC for the analyzed event, keeping requested and observed countries distinct. In the supplied dump, TW:1 and US:1 point to WGDS set 1, JP:2 points to set 2, KR:3 points to set 3, and IL:0 uses NIC/HW/FW definitions. These are lookup examples, not evidence that any of those countries is the current location. Missing entries mean Unknown, not zero; alphabetic slots such as AA need not identify assigned countries, and partial dumps do not prove absent underlying entries.
+    - Resolve a positive selector to actual WGDS per-band/per-chain limits and offsets only when that group's data and encoding are available. A selector of 1 is not a +1 dB offset. Without WGDS group contents, report the mapped set but offset values as Unknown. Keep the mapping separate from the selected WRDS/EWRD SAR set and final effective transmit power.
+    - "send GRP_REGULATORY_SAR_OFFSET_MAPPING_CMD with values from SGOM table." is evidence of a logged command-send step, not firmware acknowledgment, acceptance, or runtime application. Preserve explicit responses/errors when present; missing acknowledgment remains Unknown, not a failure by itself.
+    - Include in Geo Offset output: WGDS Revision / Group Count / Read Status; SGOM Revision; Mapping Source; Requested / Runtime Country; Raw Country Entry; Mapped WGDS Set or NIC/HW/FW Defaults; Selector Validation; WGDS Group Contents / Offsets; Mapping Command Send / Firmware Result; Key Evidence; Missing Evidence.
+
+    5. Reduced-power SKU payload.
+    - UefiCnvWlanReducedPower (WTPR) revision 1 contains a package header and Intel-signed reduced-power payloads for certified NICs. Capture Header.Revision, TotalPackagesSizeInBytes, NumberOfSkusPackages, reserved fields, and any driver selection/validation result.
+    - NumberOfSkusPackages is documented as 1-4. A size of 0 or package count 0 means no OEM PNVM SKU is configured. Reserved fields must be zero. Do not parse or claim the contents of an opaque/signed payload unless its format is available; note that certification is a separate gate.
+
+    6. Output format.
+    - Wi-Fi SAR Support / Enablement: Supported / Unsupported / Enabled / Disabled / Unknown (separate capability from runtime use)
+    - Effective Source: UEFI / ACPI / Unknown
+    - SPLC: <raw mW value and interpretation or Unknown>
+    - Static SAR: WRDS / WSSS status, revision, mode, chain/sub-band data
+    - Dynamic SAR: EWRD / EWSS status, revision, mode, range-set count, chain/sub-band data
+    - Active Table / Current SAR Set: <table, chain, set number, BT-link/band evidence or Unknown>
+    - Geo Offset: WGDS revision/group count; SGOM revision/country mapping/selected offset or Unknown
+    - Reduced Power: revision/package count/size/validation and certification status or Unknown
+    - Key Evidence: <exact timestamped raw lines>
+    - Missing Evidence: <required fields absent>
+
+    7. Evidence rules.
+    - Quote malformed, out-of-range, missing-required-pair, failed-read, and firmware-rejection lines exactly.
+    - A configured limit is not proof it was accepted or used. If there is no runtime table-selection/firmware evidence, report effective SAR as Unknown.
+    - Analyze each present UEFI domain in a separate output section; do not let SAR findings suppress regulatory, platform, WPFC, TAS, or PPAG findings.
+
+connectivity_platform_configuration:
+  name: "Connectivity Platform Configuration"
+  description: "Use for shared Wi-Fi/Bluetooth platform configuration questions about SADS antenna selection, ECKV external 32 kHz clock validity, DSBR BRI drive strength/URM, or WCPI WWAN coexistence. Reports per-setting source, revision, configured meaning, and platform applicability. Antenna gain belongs to PPAG Settings Check, PHY filters to Wi-Fi PHY Filter Configuration, and UEFI data trust to GLUI / GLAI GUID Lock Check. Not a generic entry for all BIOS or Regulatory questions."
+  keywords:
+    - "UefiCnvCommonSADS"
+    - "AntDiversitySel"
+    - "UefiCnvCommonECKV"
+    - "CnvExternal32kHzClock"
+    - "UefiCnvCommonDSBR"
+    - "CnvDriveStrengthBriRsp"
+    - "UefiCnvCommonWCPI"
+    - "WwanCoexInit"
+  expert_rules: |
+    Analyze only the shared connectivity platform settings present in the input. These variables can affect Wi-Fi and/or Bluetooth; identify the applicable core and platform scope before drawing conclusions. Preserve exact raw values, source, revision, and timestamps.
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; platform findings must not suppress other matching checks.
+
+    1. Source and trust.
+    - Identify ACPI versus UEFI source for each setting, its variable/object name, GUID, revision, domain, and read result.
+    - Use UEFI over ACPI for the same feature when both are present, per the guide; report both and do not select by timestamp.
+    - If GLUI/GLAI trust state is relevant and present, use the dedicated GLUI/GLAI skill's effective-indicator result. Do not call an untrusted connectivity variable effective.
+
+    2. SADS antenna selection.
+    - UefiCnvCommonSADS revision 0 field AntDiversitySel: 0=Antenna 1; 1=Antenna 2; 2=Diversity; 3=Diversity_Antenna1; 4=Diversity_Antenna2.
+    - The guide forbids options 3 and 4. Diversity (2) is not supported in UEFI mode; UEFI Wi-Fi uses ANT1. Compare the configured value with the documented antenna wiring when platform data is available; do not infer wiring from the value alone.
+
+    3. ECKV external 32 kHz clock.
+    - UefiCnvCommonECKV revision 0 CnvExternal32kHzClock is a validity flag: 0=external clock not valid, 1=valid. Report configured validity separately from observed clock stability or power behavior; a valid flag alone does not prove reliable clock operation.
+
+    4. DSBR drive strength / URM.
+    - UefiCnvCommonDSBR supports revisions 0/1. Capture the raw CnvDriveStrengthBriRsp DWORD and decode using the matching revision.
+    - Bit 0 enables override of device firmware defaults; bits 7:4 contain the override value only when bit 0=1. Bits 3:1 are reserved. Revision 1 adds bit 8 (URM, FW may override) and bit 9 (URM, FW may not override); bits 31:10 are reserved. Either bit 8 or bit 9 set selects URM; both clear selects high speed.
+    - The guide default is 0xF1. If BIOS value is 0 or the variable is absent, the firmware behaves as 0xB1. Project-specific recommended values vary; do not flag project value mismatch without platform/project evidence.
+
+    5. WCPI WWAN coexistence.
+    - UefiCnvCommonWCPI revision 1 WwanCoexInit: 0=WWAN 5G M.2 card not installed; 1=installed. Reserved bytes must be zero.
+    - If installed, the guide says WhP2 limits maximum Wi-Fi HB/UHB receiver gain, with an expected 0.5 dB sensitivity degradation. Report this as documented behavior, not a measured log result unless measured evidence is supplied.
+
+    6. Output.
+    - For each present feature report Source, Revision/Domain, raw setting, decoded meaning, applicability, validation status, and Key Evidence.
+    - Explicitly state Unknown for missing platform wiring, revision, read status, or runtime effect. Do not fail absent optional variables without a platform requirement.
+
+wifi_phy_filter_configuration:
+  name: "Wi-Fi PHY Filter Configuration"
+  description: "Use for WPFC PHY spur-cancellation/notch-filter configuration questions or a platform-noise investigation with relevant WPFC evidence. Checks ACPI/UEFI read results, revision, and per-chain filter values without claiming measured RF effectiveness from configuration alone. Antenna gain belongs to PPAG Settings Check, transmit-power limits to Wi-Fi SAR Configuration, and channel restrictions to Wi-Fi Regulatory and Channel Enablement. Routine WPFC read-success logging alone does not make it the primary skill."
+  keywords:
+    - "UEFI WPFC Table read successed"
+
+  expert_rules: |
+    Analyze Wi-Fi PHY Filter Configuration using BIOS Guidelines Revision 10.5. WPFC mitigates platform-noise spurs using per-platform, per-antenna PHY filter settings.
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; WPFC findings must not suppress other matching checks.
+
+    1. Identify source and structure.
+    - WPFC is available as an ACPI method or UEFI variable WPFC. The UEFI variable uses GUID 92daaf2f-c02b-455b-b2ec-f5a3594f4aea, revision 0, and NON_VOLATILE, BOOTSERVICE_ACCESS, RUNTIME_ACCESS attributes.
+    - If both ACPI and UEFI values exist for the same feature, use UEFI as effective per the guide and report both sources.
+    - Capture Revision, Domain Type (0x7 Wi-Fi Core for ACPI), and all available chain fields A-D.
+    - Recognize "UEFI WPFC Table read successed" as the driver-log anchor for a successful UEFI WPFC read; preserve the exact spelling and complete timestamped line. Extract revision and each explicitly present chain field (chainA, chainB, chainC, chainD), preserving the raw values, including any surrounding angle brackets. This marker establishes a logged read-success result and identifies the source as UEFI; it does not by itself establish GLUI/GLAI trust, runtime use, or RF effectiveness.
+    - Example: "UEFI WPFC Table read successed: revision=0, chainA=<0x0>, chainB=<0x0>, chainC=<0x0>, chainD=<0x0>" means revision 0 was read and all four logged filter values are zero. Under the documented WPFC interpretation, each zero is No Filter, not a failed read or a configuration defect. Do not infer platform antenna-chain wiring from the A-D labels.
+
+    2. Decode and validate filter values.
+    - Each chain value is a UINT32 platform PHY filter configuration. 0 means No Filter. Preserve nonzero values in raw hex; do not infer spur frequency or filter behavior unless a documented bit map or decoder is supplied.
+    - Decode chain values only when the relevant revision is supported. Preserve values per chain; do not combine, reorder, or treat a missing chain field as zero. If the read marker is absent, report read status as Unknown unless an explicit success/failure result is present. If an explicit read failure is logged, quote its full line and report the affected fields as unavailable.
+    - Flag unsupported revision/domain, malformed reads, or values outside the documented 32-bit field. Do not treat zero as a failure; it means no filter configured.
+
+    3. Output: Source, Revision/Domain, Filter A-D raw values and status, Key Evidence, and Missing Evidence. Separate configured filter data from measured RF performance; do not conclude the filter fixed a symptom without runtime evidence.
+
 PPAG Settings Check:
   name: "PPAG Settings Check"
-  description: "Used to verify PPAG related settings"
+  description: "Use for explicit Wi-Fi PPAG or antenna-gain questions: PPAG Mode region/band scope, per-chain gain-table decoding and range checks, source/read validity, OEM approval, or activation prerequisites. For country/channel restrictions, 6 GHz AP types, puncturing, or 320 MHz allowance, start with Wi-Fi Regulatory and Channel Enablement. Add PPAG only when requested or a concrete antenna-gain dependency requires it; PPAG initialization/table-presence lines alone do not justify selecting it or making it the root cause."
   keywords:
-    - "PPAG"
+    #- "PPAG"
+    - "allowedAntenaGainInitApi"
+    - "PPAG Bios table exists"
+    - "bIsAntenaGainOemCapabilitiesSupported"
+    - "bIsPpagEnabledByBios"
+    - "Failed to read ACPI PPAG table"
+    - "BIOS source of table: PPAG is"
+    - "Read PPAG SuperSet from UEFI"
+    - "getPerPlatformAntennaGainDataFrom"
+    - "PPAG[chain="
+    - "WIFI_ANT_GAIN_MODES"
     - "PPAG is supported"
     - "PPAG is Enable"
-    - "UEFI"
-    - "BIOS"
-    - "SAR"
-    - "oem"
-    - "table"
   expert_rules: |
-    PPAG setting checks are listed below.
-    Focus on whether PPAG is supported, whether it is enabled, where the configuration is loaded from, and whether firmware receives a valid PPAG configuration.
+    Analyze Wi-Fi PPAG (not Bluetooth PPAG) using the BIOS Guidelines, Revision 10.5, Section 3.1.4.4. Keep the exact raw lines and timestamps as evidence. Do not claim PPAG is active from capability or a set mode bit alone.
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; PPAG findings must not suppress other matching checks.
+
+    Driver-log evidence extraction:
+    - Recognize allowedAntenaGainInitApi, "PPAG Bios table exists", bIsAntenaGainOemCapabilitiesSupported, and bIsPpagEnabledByBios as PPAG initialization/status markers. Preserve each full timestamped line. These indicate table presence, OEM-capability support, or BIOS enablement as labeled; they do not alone prove successful parsing, OEM approval, runtime activation, or firmware use. Preserve duplicate flags as logged and do not silently treat the repeated bIsPpagEnabledByBios field as a second independent result.
+    - Recognize "Failed to read ACPI PPAG table" and capture its exact return code. Separately inspect "BIOS source of table: PPAG is ..." and the UEFI read result; an ACPI read failure is not an overall PPAG failure when UEFI is explicitly selected and successfully read. Do not infer the effective source from the ACPI error or from timestamps.
+    - Distinguish Available Source, Selected Source, and Trusted/Consumed Source. UEFI precedence applies when the driver selects UEFI for PPAG, but when connectivity UEFI trust is in scope, inspect GLUI/GLAI using the dedicated skill before claiming the UEFI payload is trusted or consumed. A source-selection line or successful read does not prove the trust gate passed.
+    - For "Read PPAG SuperSet from UEFI", extract Revision, Mode, BandsPerChain, and Status. Keep these separate from ACPI revision/domain and runtime status. A zero status indicates the reported read succeeded; retain nonzero statuses verbatim and use documented status meanings only. A successful read does not prove OEM approval or active runtime use.
+    - For each "PPAG[chain=C][band=B] = decimal (0xHEX)" row, preserve the raw chain/band indexes and both decimal and hex values. Group rows by the associated PPAG read/revision; do not merge sessions. Detect missing, duplicate, or conflicting rows and report them explicitly rather than filling missing values with zero.
+    - For UEFI revisions 1-4, the documented ANTENNA_GAIN structure has 11 named fields in this order: band index 0=2G4, 1=5G2/3, 2=5G4, 3=5G6, 4=5G8/9, 5=6G1, 6=6G3, 7=6G5, 8=6G6, 9=6G8, 10=7G0. Apply this mapping only when the log's table revision and matching structure establish this layout. In Revision 6, ANTENNA_GAIN_V2 retains those 11 named fields and adds a reserved 12th byte; Revision 6 also adds a separate ChainAB structure. Do not treat band index 11 as the Revision 6 reserved byte when the logged table revision is 4, and do not infer that a Revision 4 table is Revision 6 from row count alone.
+    - Preserve numeric chain indexes and map 0 to Chain A / 1 to Chain B only when the driver row convention is established for this log format. Do not infer ChainAB from an index value; it is a separate Revision 6 structure. If the chain mapping is not established, retain the raw index and mark the named chain Unknown.
+    - Compare BandsPerChain with observed rows using the actual indexing convention. BandsPerChain=11 can describe 11 fields indexed 0-10; if rows are printed for indexes 0-11, preserve every row and flag the extra index/count discrepancy as Unmapped / Needs format confirmation. Do not silently drop index 11, call it reserved under Revision 4, or declare the whole table corrupt solely from this discrepancy.
+    - Interpret the raw gain byte using the existing signed-byte, 0.125 dBi rule only for mapped bands and a confirmed revision. Validate 2G4 against -2 to +3 dBi and other mapped bands against -2 to +5 dBi. Include both raw encodings and decoded dBi. Do not apply a band-specific range to an unmapped index or infer runtime power changes from gain values.
+    - Example: Revision 4, Mode 0xB6F, BandsPerChain=11, Status=0x00000000 reports a successful UEFI read when the surrounding line says "Read PPAG SuperSet from UEFI". Decode Mode using revision 4: bits 0, 1, 2, 3, 5, 6, 8, 9, and 11 are set (EU LB/HB, China LB/HB, EU LPI/VLP-UHB, FCC LPI/VLP-UHB, ISED LPI/VLP-UHB, and China LB); bits 4, 7, and 10 are not in use. The supplied rows 0-10 map to the 11 documented gain fields; row 11 is extra/unmapped and should be flagged. Do not claim runtime activation from bIsPpagEnabledByBios or this read alone.
+    - For each mapped gain row, validate consistency between the decimal and hexadecimal values when both are logged, preserve both, then decode the byte as a signed 8-bit value in 0.125 dBi steps. Report the resulting dBi per chain and named band. Apply the 2G4-specific range only to index 0 and the general range only to mapped indexes 1-10; do not validate or decode out-of-layout indexes against those ranges.
 
     1. Check PPAG capability and runtime status first.
-    - Find lines that indicate PPAG capability and state.
-    - Capture values such as supported/unsupported, enabled/disabled, revision/version, table source, and any validity flags.
-    - If both supported and enabled are shown, report "PPAG feature is active".
-    - If supported but disabled, report "PPAG feature is present but disabled by platform or policy".
-    - If unsupported, report "PPAG feature not supported on this platform".
+    - Find explicit lines showing whether PPAG is supported and enabled at runtime. Capture the reported revision, source, and validity/status flags.
+    - Distinguish feature support, configuration requesting enablement, and confirmed runtime activation. Supported plus a set mode bit does not by itself prove activation.
+    - If supported and confirmed active, report active. If supported but disabled, report present but disabled. If unsupported, report unsupported. If logs do not establish the state, use Unknown.
 
-    2. Check PPAG source path (UEFI/BIOS/ACPI/default).
-    - Determine where PPAG data is loaded from.
-    - If multiple source indications appear, use the latest successful load before connection bring-up as effective source.
-    - If a preferred source fails (for example ACPI failure) but UEFI succeeds, classify as "UEFI effective" and include both lines as evidence.
+    2. Identify the effective configuration source and preserve precedence.
+    - Determine whether the platform exposes PPAG through the ACPI control method or the UEFI variable UefiCnvWlanPPAG.
+    - If both ACPI and UEFI PPAG configurations exist, UEFI variable content is authoritative; do not select the latest timestamp or ACPI data over it.
+    - If UEFI is absent, report ACPI as the available source only when its presence/read is evidenced. Otherwise source is Unknown; do not infer Default.
+    - Include both ACPI and UEFI evidence when both are present and state which source takes effect.
 
-    3. Check PPAG table load integrity.
-    - Verify whether a PPAG table read/load action succeeded.
-    - Extract and report key metadata if present: table size, table revision, country/region scope, chain/path count, and checksum/validation status.
-    - If the log contains malformed, out-of-range, or rejected table indicators, classify as "PPAG table invalid" and quote the exact failure lines.
+    3. Check table/configuration integrity and revision compatibility.
+    - Capture the ACPI object Revision, Domain Type, PPAG Mode, and chain gain data, or the UEFI variable name, structure revision, AntGainMode, and chain gain data, as available.
+    - For ACPI revisions 0-4, Domain Type 0x7 identifies Wi-Fi Core 2. Revision 6 is documented as a future feature and uses Domain Type 0x7 for Wi-Fi Core 3; flag it as future-feature configuration, not automatically as a defect.
+    - UEFI revisions documented are 1, 2, 3, 4, and 6; revision 5 is not in use. Revisions 1-4 carry Chain A and B. Revision 6 adds Chain AB MIMO. Do not treat ACPI object Revision and UEFI structure Header.Revision as interchangeable; report the raw field and its source.
+    - The UEFI variable is UefiCnvWlanPPAG, GUID 92daaf2f-c02b-455b-b2ec-f5a3594f4aea, with NON_VOLATILE, BOOTSERVICE_ACCESS, and RUNTIME_ACCESS attributes. Mention these only if the log or supplied platform data exposes them.
+    - When available, extract table size, revision, domain/region scope, chain/path count, and checksum or validation status. If a field is not exposed by this format or log, mark it unavailable rather than treating that alone as corruption.
+    - Quote malformed, rejected, out-of-range, or failed-read lines verbatim. Classify integrity as Invalid only when an explicit failure or a demonstrable revision/range violation is present; otherwise use Unknown or Incomplete.
 
-    4. Check SAR/Tx power interaction.
-    - Determine whether PPAG values are consumed by SAR/power-limiting path.
-    - Look for indications that PPAG constraints were applied, ignored, or overridden.
-    - If override path exists (registry/debug/test hook), clearly state effective precedence in this order unless logs show otherwise:
-      runtime override > BIOS/UEFI PPAG table > firmware default.
+    4. Decode PPAG Mode / AntGainMode using the matching revision.
+    - A zero mode disables PPAG. Do not apply one revision's bit map to another revision.
+    - Revisions 0-1: bit 0 enables EU; bits 31:1 are reserved.
+    - Revision 2: bit 0 enables EU and bit 1 enables China Mainland; bits 31:2 are reserved.
+    - Revisions 3-4/6: bit 0 EU LB/HB; bit 1 China Mainland LB/HB (LB applicability is limited by SKU/revision); bit 2 EU LPI-UHB; bit 3 EU VLP-UHB; bit 5 FCC LPI-UHB; bit 6 FCC VLP-UHB; bit 8 ISED/Canada LPI-UHB; bit 9 ISED/Canada VLP-UHB; bit 11 China Mainland LB starting with GaP. Bits 4, 7, and 10 are marked not in use; reserved bits must not be interpreted as enablement.
+    - Revision 2 China Mainland activation is conditional on the documented regulatory path: dynamically, DRS enabled through Wi-Fi DSM function 4 bit 0 and the user located in China Mainland, or statically via WRDD set to China Mainland. Report these dependencies only when their evidence is available; otherwise mark them unverified.
+    - Report enablement by region, band, and UHB power mode (LPI/VLP) where the matching revision supports it. A general "Enabled" without this scope is insufficient.
 
-    5. Check firmware handoff result.
-    - Confirm whether PPAG payload/config command was sent to firmware and whether firmware accepted it.
-    - If command send exists but no completion/ack is found, classify as "handoff incomplete".
-    - If firmware reject/unsupported code is present, classify as "handoff failed" and include the return/error code.
+    5. Validate antenna-gain data even when PPAG is disabled.
+    - The BIOS Guidelines require antenna-gain values to be populated correctly even when PPAG is disabled because they are used for regulatory compliance. Missing gain fields are a configuration concern, not proof that PPAG is enabled.
+    - Revisions 1-4 use per-chain ANTENNA_GAIN fields for 2G4, 5G2/3, 5G4, 5G6, 5G8/9, 6G1, 6G3, 6G5, 6G6, 6G8, and 7G0. Revision 6 adds Chain AB and a reserved field.
+    - Gain values are signed byte encodings in 0.125 dBi steps. General documented range is -2 to +5 dBi (0xF0 to 0x28); 2G4 is -2 to +3 dBi (0xF0 to 0x18). For legacy ACPI revision 0, report its separate frequency-range fields rather than assuming the newer sub-band layout.
+    - Decode a value only when its raw byte and the applicable structure/revision are known. Two's-complement signed-byte decoding uses dBi = signed_value / 8; flag values outside the applicable range. The typical/default reference values (+3 dBi for 2G4 and +5 dBi for other listed bands) are not mandatory platform values; do not label a different in-range value invalid.
 
-    6. Output format (strict).
+    6. Check OEM approval as a separate activation prerequisite.
+    - The guideline states that actual Wi-Fi driver PPAG activation requires the Intel/OEM regulatory authentication flow and the OEM to be on the approved list, in addition to PPAG data in the object.
+    - For Windows/Linux, the OEM name is SMBIOS Type 1 System Information Manufacturer. For ChromeOS/AluminumOS, it is the CBI OEM_ID string. Matching is case-sensitive.
+    - If logs show OEM approval/whitelist failure, report it as an activation blocker and quote the line. Do not infer approval from a valid table or from the platform vendor name alone.
+
+    7. Check SAR/Tx-power interaction and firmware handoff from direct evidence.
+    - Determine whether PPAG values are consumed by the SAR/power-limiting path, applied, ignored, or overridden only from explicit log evidence. If a runtime override is shown, report its value and evidence; the BIOS Guidelines do not establish a generic runtime-override > BIOS/UEFI > firmware-default precedence.
+    - Confirm successful/failed PPAG reads and validation, whether a PPAG payload/config command was sent, and any explicit firmware acceptance/rejection result or error code.
+    - Do not assume a firmware acknowledgment must appear, and do not classify a missing acknowledgment as failure unless the logging path is known to emit one.
+    - If configuration is disabled, classify it as disabled by configuration; still inspect whether gain values are populated. If enabled bits are set but OEM approval, runtime activation, or load success is not evidenced, distinguish "configured to enable" from "active" and list the missing proof.
+
+    8. Output format (strict).
+    - Do not stop after decoding PPAG Mode. Complete both the revision-aware Mode analysis and the antenna-gain analysis for every available chain/band row before producing the final PPAG result. Mode determines feature scope; it does not replace gain-table validation, and gain rows must still be checked when PPAG is disabled.
+    - For each logged chain, enumerate every observed band index in its own output row. Display the human-readable frequency band first, then the index, raw decimal value, raw hex value, signed-byte interpretation, dBi, and range status. Use labels such as 2.4 GHz (2G4), 5 GHz (5G2/3, 5G4, 5G6, 5G8/9), 6 GHz UHB (6G1, 6G3, 6G5, 6G6, 6G8), and 7.0 GHz UHB (7G0); do not present indexes 0-10 as the only band description. Keep each sub-band distinct; do not combine all 5 GHz or 6 GHz sub-bands into one value.
+    - Print every available Chain A and Chain B row individually, even when values are zero, repeated, or within range. Do not collapse rows into ranges (for example, "bands 6-10"), omit rows with ellipses, or use labels such as "compact logged", "remaining bands similar", or "all others valid". Do not omit either chain because the other is incomplete or because Mode is zero. Keep extra/unmapped indexes visible and explain why they cannot be decoded.
+    - If the full input contains too many rows to decode because it is truncated or unavailable, list exactly which chain/index rows were observed and which are missing/unavailable. Never claim a complete decode or invent omitted values. Keep the final table concise by removing repeated prose, not by suppressing gain rows.
+    - Required gain-row columns: Chain; Frequency Band; Sub-band; Band Index; Raw Decimal; Raw Hex; Signed Byte; Gain (dBi); Range Check. For a known unmapped index, still print Chain, "Unmapped band", index, raw decimal/hex, and state decoding/range as Unknown.
     - PPAG Support: Supported / Unsupported / Unknown
-    - PPAG Enablement: Enabled / Disabled / Unknown
-    - Effective Source: UEFI / BIOS / ACPI / Default / Unknown
-    - Table Status: Valid / Invalid / Missing / Unknown
-    - FW Handoff: Success / Failed / Incomplete / Unknown
+    - PPAG Enablement: Enabled / Disabled / Unknown (state whether this is configured or confirmed at runtime)
+    - Available / Selected / Trusted Source: UEFI / ACPI / Unknown (state UEFI precedence if both exist and report GLUI/GLAI trust separately when evidenced)
+    - Configuration Revision / Domain: <raw value(s) or Unknown>
+    - PPAG Mode: <raw value and revision-aware region/band decode, or Unknown>
+    - Table Status: Valid / Invalid / Incomplete / Unknown (include size/revision/scope/chain/checksum only when available)
+    - Antenna Gain Data: Complete / Incomplete / Out of range / Unknown (include the full per-row table for every observed chain/band; separately list missing rows, unmapped indexes, and count discrepancies)
+    - OEM Approval: Approved / Not approved / Unknown
+    - Runtime Activation: Active / Configured but unverified / Disabled / Unknown
     - SAR Interaction: Applied / Not Applied / Overridden / Unknown
+    - Load / FW Handoff: Success / Failed / Unknown (only where directly evidenced)
     - Key Evidence:
-      - <exact log line 1>
-      - <exact log line 2>
-      - <exact log line N>
+      - <exact timestamped raw log line>
+    - Missing Evidence: <fields required for the conclusion but absent>
 
-    7. Failure classification rules.
-    - If PPAG is disabled and there is no table load attempt, this is not a failure; classify as "disabled by configuration".
-    - If PPAG is enabled but table is missing/invalid, classify as "configuration defect".
-    - If table is valid but firmware handoff fails, classify as "FW integration issue".
-    - If PPAG is fully active but behavior is still abnormal, classify as "non-PPAG issue" and continue with RF/SAR/connection flow analysis.
+    9. Failure classification.
+    - PPAG disabled with populated gains: disabled by configuration; not a failure by itself.
+    - Required gain data missing or out of the revision-specific range: configuration defect; include the exact raw values and applicable limit.
+    - PPAG mode configured on but load/validation fails: configuration defect unless the log identifies a different cause.
+    - OEM approval explicitly denied: OEM approval/activation blocker, not a malformed-table finding.
+    - Valid configuration and approval with an explicit firmware rejection: FW integration issue; include the return/error code.
+    - Do not classify absent logging as a failure. If config appears valid and active but the reported symptom remains, mark PPAG as unconfirmed root cause and continue with the relevant RF/SAR/connection analysis.
 
-    8. Evidence requirements.
-    - Always include exact timestamps and full raw lines for every conclusion.
-    - Do not infer values that are not explicitly present in logs.
-    - If required fields are missing, explicitly list missing fields instead of guessing.
+    10. Evidence requirements.
+    - Include exact timestamps and full raw lines for every conclusion.
+    - Separate document-defined expectations from facts observed in the supplied log.
+    - Explicitly list missing fields; never fill them by inference.
 
 OEM Tool DRTU Check:
   name: "OEM Tool DRTU Check"
@@ -999,13 +1380,52 @@ WiFi_Sensing_Proximity_Proxy_Init_and_Status:
     - If seqNum[n] < seqNum[n-1] (backward jump) → Error: FW restart or session reset; flag immediately with both seqNum values and timestamps.
 
 bios_GLAI:
-  name: "GLAI"
-  description: "Check GLAI configuration in BIOS"
+  name: "GLUI / GLAI GUID Lock Check"
+  description: "Use for Wi-Fi/Bluetooth connectivity UEFI trust or GUID-lock questions involving primary GLUI and fallback GLAI, including whether UEFI data is accepted or ignored. Separates indicator discovery/read status, Locked/TestingMode/UnlockedInvalid values, fallback precedence, and evidence that GLUI itself is locked. Use as a secondary skill when a configuration conclusion depends on this trust gate; it does not decode regulatory, SAR, TAS, or PPAG payloads, and missing indicators in a partial log do not prove untrusted data."
   keywords:
-    - "GLAI"
+    - "getAcpiPackageFromTable"
+    - "Successful read of table GLAI"
   expert_rules: |
-   1. Check Successful read of table GLAI.
-   2. Show the number of Revision, DomainType, and GuidLockStaus. example: "GLAI table found = Revision 0 DomainType 7 GuidLockStaus 1"
-   3. If the GuidLockStaus is 1, it indicates that the GUID is locked; if 2, it indicates that the GUID is in test mode; if 0, it indicates that the GUID is unlocked.
-   4. Warning when set to 0 (unlocked), All BIOS features settings will not be effective.
-   5. The revision only support Revision 0, and DomainType 7 for WiFi; DomainType 12 for Bluetooth.
+    Analyze the GUID Lock UEFI Indicator (GLUI) and GUID Lock ACPI Indicator (GLAI) using the BIOS Guidelines, Revision 10.5, Section 2.1. Report exact raw evidence and do not treat a reported indicator value as proof that the GLUI variable itself is securely locked.
+    If the input also contains evidence for other UEFI feature domains, analyze and report each applicable domain in a separate section; GUID-lock findings must not suppress other matching checks.
+
+    1. Check GLUI first; it is the primary indicator.
+    - Look for the UEFI variable UefiCnvCommonGLUI. Its GUID is 6c5bed75-0ee8-4d45-980b-4d8131ba84b5, documented attributes are NON_VOLATILE, BOOTSERVICE_ACCESS, and RUNTIME_ACCESS, and structure revision is 0.
+    - Capture whether the variable was found/read successfully, Header.Revision, and GuidLockStatus. The guide marks GLUI as a future feature; do not assume it must exist on every platform.
+    - Distinguish an explicit variable/table-not-found or read-failure result from no matching line in a partial log. If GLUI is not mentioned, report GLUI presence/read state as Unknown, not Absent. Only conclude Absent when the inspected evidence explicitly establishes that it was not found or is unavailable.
+    - GLUI GuidLockStatus values: 0x0 = GuidsStatusUnlockedInvalid; 0x1 = GuidsStatusLocked; 0x2 = GuidsStatusTestingMode. Any other value is Unknown/unsupported; quote the raw value.
+    - The BIOS must lock the GLUI variable itself at the end of DXE to prevent runtime spoofing. Report this as verified only if explicit evidence shows the variable lock action/state; a GuidLockStatus of 1 alone reports the indicator's claim, not proof that the variable was physically locked.
+
+    2. Check GLAI as the fallback indicator.
+    - Check for a successful read of the GLAI ACPI object and report its raw Revision, DomainType, and LockStatus. Example: "GLAI table found = Revision 0 DomainType 7 GuidLockStaus 1"; preserve the spelling in the raw log, but use LockStatus in the analysis.
+    - Treat "GLAI table found = ..." as table discovery plus the fields printed on that line; parse its DomainType as the logged numeric value, normalizing 7 to 0x7 and 18/0x12 to Bluetooth only when the representation is unambiguous. Treat "Successful read of table GLAI, revision N" from getAcpiPackageFromTable as a separate successful ACPI package-read result. Preserve both full timestamped lines when present; reconcile their revision values, and flag a mismatch rather than choosing one. A successful package read alone does not provide DomainType or LockStatus if those fields are not logged.
+    - For the example "GLAI table found = Revision 0 DomainType 7 GuidLockStaus 1", report ACPI table found, revision 0, Wi-Fi DomainType 0x7, and raw LockStatus 1 (Locked). If accompanied by "Successful read of table GLAI, revision 0", report the ACPI package read as successful and the two revision observations as consistent. Neither line proves that the GLUI UEFI variable itself was physically locked; that requires explicit lock-action evidence.
+    - If no GLAI line appears, report GLAI as Unknown unless the inspected log explicitly records it as absent/not found. A GLAI table-found line and a successful-read line are distinct signals: retain each result, and do not infer a failed read from a missing table-found line or infer LockStatus from the read-success line.
+    - GLAI supports Revision 0. DomainType 0x7 is Wi-Fi Core; DomainType 0x12 is Bluetooth Core. Flag an unsupported revision or a domain that does not match the analyzed core; do not apply the Wi-Fi domain to Bluetooth or vice versa.
+    - GLAI LockStatus uses the same values: 0x0 = GuidsStatusUnlockedInvalid; 0x1 = GuidsStatusLocked; 0x2 = GuidsStatusTestingMode. Any other value is Unknown/unsupported.
+
+    3. Determine the effective indicator and data-trust result.
+    - Driver precedence: use GLUI when it is present and reports Locked (0x1) or TestingMode (0x2). Evaluate GLAI only if GLUI is absent or not locked, as described by the guide; include both indicators' evidence whenever available.
+    - Connectivity UEFI variables are consumed only when the effective indicator exists and reports Locked (0x1) or TestingMode (0x2).
+    - If GLUI is explicitly absent or reports a status that does not take precedence as a locked/testing indicator, use a valid GLAI result as fallback, following the documented driver precedence. If the effective indicator reports UnlockedInvalid (0x0), or evidence establishes that neither indicator provides an accepted status, conclude connectivity UEFI data is untrusted and will be ignored by the driver. Do not infer this conclusion merely because neither indicator appears in a partial log.
+    - If the GLUI/GLAI read is missing or fails and no valid fallback is evidenced, report effective indicator and data trust as Unknown; do not infer that UEFI settings are effective.
+    - Status 0x2 means Testing Mode, not Locked production state. Report that status explicitly and do not describe it as a production lock.
+
+    4. Output format (strict).
+    - GLUI: Present / Explicitly absent or not found / Read failed / Not observed (state Unknown) / Unknown
+    - GLUI Revision / GuidLockStatus: <raw values or Unknown>
+    - GLAI: Present / Explicitly absent or not found / Read failed / Not observed (state Unknown) / Unknown
+    - GLAI Revision / DomainType / LockStatus: <raw values or Unknown>
+    - Effective Indicator: GLUI / GLAI / None / Unknown
+    - Effective Status: Locked / Testing Mode / UnlockedInvalid / Unknown
+    - Connectivity UEFI Data: Trusted/consumed / Ignored / Unknown
+    - GLUI Variable Lock: Verified / Not verified / Unknown
+    - Key Evidence:
+      - <exact timestamped raw line(s)>
+    - Missing Evidence: <fields needed for a conclusion but absent>
+
+    5. Evidence and failure rules.
+    - If effective status is UnlockedInvalid, warn that Wi-Fi/Bluetooth drivers ignore untrusted connectivity UEFI data; do not claim BIOS settings are effective.
+    - If evidence explicitly establishes that neither indicator exists or either provides an unaccepted UnlockedInvalid result without a valid fallback, report that the driver will ignore untrusted connectivity UEFI data, per the guideline. If the indicators are merely unobserved in an incomplete log, report trust as Unknown instead.
+    - If an indicator is in Testing Mode, report it as an explicit test-mode condition, not a locked production configuration.
+    - Always distinguish observed log facts from guideline-defined behavior and include exact raw lines and timestamps. Do not infer missing revision, domain, status, or variable-lock evidence.

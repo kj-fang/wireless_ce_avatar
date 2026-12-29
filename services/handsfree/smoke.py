@@ -751,6 +751,28 @@ def smoke_runner(tmp: Path) -> None:
               f"mode={bt_analysis.mode} log={bt_analysis.log_path} stages={bt_stages}")
 
         # BT archive with no ibtpci-/ibtusb- ETL (01038105): ask for the BT logs.
+        # The runner checks the real upload (bt_logs.zip) against its extract folder.
+        import zipfile
+        bt_zip, bt_ext = case_dir / "bt_logs.zip", case_dir / "bt_logs"
+
+        def _bt_upload(members: dict, on_disk: list, raw: bytes = b"") -> None:
+            shutil.rmtree(bt_ext, ignore_errors=True)
+            if raw:
+                bt_zip.write_bytes(raw)
+            else:
+                with zipfile.ZipFile(bt_zip, "w") as z:
+                    for name, data in members.items():
+                        z.writestr(name, data)
+            for name in on_disk:
+                (bt_ext / name).parent.mkdir(parents=True, exist_ok=True)
+                (bt_ext / name).write_bytes(members[name])
+
+        def _bt_dload(att_list, download_path, socketio):
+            yield [str(bt_zip), att_list[0][0], True]
+
+        adl.run_dload_threads = _bt_dload
+        bt_members = {"WifiDriverIHVSession.etl": b"\x00wifi", "sys.evt": b"\x00evt"}
+        _bt_upload(bt_members, list(bt_members))
         adc.process_single_zip = lambda *a, **k: (["WifiDriverIHVSession.etl"], [],
                                                   ["sys.evt"], [], [])
         bt_nolog = r.analyze_case("01234567")
@@ -767,6 +789,27 @@ def smoke_runner(tmp: Path) -> None:
               and "WifiDriverIHVSession.etl)" not in bt_nolog_plain,
               f"mode={bt_nolog.mode} reason={bt_nolog.log_request_reason} "
               f"{bt_nolog_plain[:500]}")
+
+        # decompose swallows extraction errors (PR #230 review): when any archive
+        # was not fully extracted, no public "no BT trace inside" reply.
+        def _bt_unverified(label: str) -> None:
+            res = r.analyze_case("01234567")
+            check(f"S4.bt3 {label} -> triage_only, not no_bt_inside",
+                  res.mode == "triage_only"
+                  and res.log_request_reason != "no_bt_inside"
+                  and res.error == "attachment decompose failed",
+                  f"mode={res.mode} reason={res.log_request_reason} error={res.error}")
+
+        adc.process_single_zip = lambda *a, **k: ([], [], [], [], [])
+        _bt_upload({}, [], raw=b"not an archive")
+        _bt_unverified("corrupt archive, nothing extracted")
+        adc.process_single_zip = lambda *a, **k: ([], [], ["sys.evt"], [], [])
+        _bt_upload({"sys.evt": b"\x00evt", "inner.zip": b"corrupt nested"},
+                   ["sys.evt", "inner.zip"])
+        _bt_unverified("corrupt nested archive, outer files extracted")
+        _bt_upload(bt_members, ["sys.evt"])
+        _bt_unverified("archive only partly extracted")
+        adl.run_dload_threads = _fake_dload
 
         cis.CaseService.process_case = staticmethod(_fake_process)
         adc.process_single_zip = _fake_zip_proc

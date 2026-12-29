@@ -1667,6 +1667,7 @@ class HandsfreeRunner:
         # BT classification mirrors Avatar's local-upload rule: an extracted
         # ibtpci-*.etl or ibtusb-*.etl is returned in bt_files.
         if analysis.wifi_or_bt == "bt":
+            extracted = False
             with self._stage(analysis, "check_bt_log"):
                 analysis.bt_case_valid = bool(bt_files)
                 if bt_files:
@@ -1680,12 +1681,32 @@ class HandsfreeRunner:
                 # An HLK package already in the archive is not asked for again.
                 extract_dir = (Path(case_ctx.case_download_dir)
                                / Path(downloaded[0][0]).stem.replace(" ", "_"))
-                hlk = ([p for p in extract_dir.rglob("*") if p.suffix.lower() in _HLK_PACKAGE_EXTS]
-                       if extract_dir.is_dir() else [])
+                files = ([p for p in extract_dir.rglob("*") if p.is_file()]
+                         if extract_dir.is_dir() else [])
+                if not bt_files:
+                    # decompose swallows extraction errors (corrupt, password-protected or
+                    # partly extracted archives), so check every archive it unpacked.
+                    from utils.attachment_decompose import _unpacked_state, find_compressed_files
+                    archives = [downloaded[0][0]] + [
+                        a for a in find_compressed_files(str(extract_dir))
+                        if "history" not in os.path.abspath(a).lower()]
+                    unverified = [Path(a).name for a in archives
+                                  if not _unpacked_state(a, str(extract_dir))[0]]
+                    extracted = not unverified
+                    if unverified:
+                        self.progress("check_bt_log",
+                                      "archive(s) not fully extracted: " + ", ".join(unverified))
+                hlk = [p for p in files if p.suffix.lower() in _HLK_PACKAGE_EXTS]
                 if hlk:
                     analysis.archive_contents["hlk"] = len(hlk)
                     analysis.pick_decision["contents"] = dict(analysis.archive_contents)
                     self.progress("check_bt_log", f"HLK package(s) found: {len(hlk)}")
+            if not analysis.bt_case_valid and not extracted:
+                # Contents unverified: a public "no BT trace inside" reply would be wrong.
+                analysis.mode = "triage_only"
+                analysis.ok = bool(analysis.triage)
+                analysis.error = "attachment decompose failed"
+                return analysis
             if not analysis.bt_case_valid:
                 # Same policy as Wi-Fi's no_wrt_inside: ask the customer for the
                 # BT logs (01038105: HLK archive with no BT ETL used to stop at triage_only).

@@ -240,9 +240,10 @@ async function update(refresh) {
   }
   busy = false;
   const r = d.report;
-  // While the server check is under way the answer has no names yet. What is
-  // on screen stays until the check has answered, so nothing flickers.
-  if (r && d.stamp !== shownStamp && !(d.people_pending && shownStamp)) { shownStamp = d.stamp; shownAsOf = r.as_of; render(r); }
+  // An answer without names is drawn at once, also while the server check is
+  // still under way (people_pending): names must not stay on screen while
+  // nobody can say that this PC is the Beacon server.
+  if (r && d.stamp !== shownStamp) { shownStamp = d.stamp; shownAsOf = r.as_of; render(r); }
   $('refresh').disabled = d.loading;
   $('error').hidden = !d.error;
   $('error').textContent = d.error ? d.error + (shownAsOf ? ' The numbers below are from the last successful read.' : '') : '';

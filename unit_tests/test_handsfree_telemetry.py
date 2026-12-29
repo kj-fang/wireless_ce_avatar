@@ -435,6 +435,30 @@ class TestTelemetryReader(unittest.TestCase):
         self.assertIsNone(answer["report"])
         telemetry._server_view.assert_called_once()
 
+    def test_root_is_read_under_the_writers_lock(self):
+        """While the writers move from the local outbox to the share, the root
+        names the outbox for a moment with nothing saying so: wait for them."""
+        import threading
+        outbox = Path(tempfile.mkdtemp(prefix="telemetry_outbox_"))
+        self.addCleanup(shutil.rmtree, outbox, ignore_errors=True)
+        got = []
+        with gather._root_lock:
+            with patch.object(gather, "_root_cache", outbox):      # _outbox_root is already None
+                reader = threading.Thread(target=lambda: got.append(telemetry._root()))
+                reader.start()
+                reader.join(0.2)
+                self.assertEqual(got, [])                          # it waits; it does not take the outbox
+            # the patch is undone: the root is the share again, as after the writers' swap
+        reader.join(5)
+        self.assertEqual(got, [Path(self.tmp)])
+
+    def test_writers_that_hold_the_lock_too_long_are_not_waited_for(self):
+        backup = Path(tempfile.mkdtemp(prefix="telemetry_bkup_"))
+        self.addCleanup(shutil.rmtree, backup, ignore_errors=True)
+        with gather._root_lock, patch.object(telemetry, "_ROOT_LOCK_WAIT_S", 0.05), \
+                patch.object(telemetry.helpers, "get_load_path_cached", return_value=str(backup)):
+            self.assertEqual(telemetry._root(), backup)            # its own probe, never the outbox
+
     def test_failed_refresh_keeps_the_last_report(self):
         self._write("handsfree_events", "a", _processed("A", 1))
         telemetry._refresh()
@@ -557,9 +581,17 @@ class TestTelemetryServerCheck(unittest.TestCase):
             time.sleep(0.01)
         self.fail("the server check never finished")
 
+    def test_a_check_that_answers_at_once_serves_the_request_that_started_it(self):
+        self._settings(json.dumps({"server_host": self.scheduler._this_host()}))
+        self.assertEqual(telemetry._server_view(), (True, False))
+        self._settings(json.dumps({"server_host": "another-box-with-a-longer-name"}))
+        with patch.object(telemetry, "_SERVER_CHECK_MAX_AGE_S", -1):       # any answer is too old
+            self.assertEqual(telemetry._server_view(), (False, False))     # no names, nothing pending
+
     def test_a_request_gets_the_answer_of_a_background_check(self):
         self._settings(json.dumps({"server_host": self.scheduler._this_host()}))
-        self.assertEqual(telemetry._server_view(), (False, True))      # no names yet, ask again
+        with patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 0):
+            self.assertEqual(telemetry._server_view(), (False, True))  # no names yet, ask again
         self.assertEqual(self._settled(), (True, False))
         with patch.object(telemetry, "_is_server", side_effect=AssertionError("checked again")):
             self.assertEqual(telemetry._server_view(), (True, False))  # one answer serves a while
@@ -569,7 +601,8 @@ class TestTelemetryServerCheck(unittest.TestCase):
         telemetry._server_view()
         self.assertEqual(self._settled(), (True, False))
         self._settings(json.dumps({"server_host": "another-box-with-a-longer-name"}))
-        with patch.object(telemetry, "_SERVER_CHECK_MAX_AGE_S", -1):       # any answer is too old
+        with patch.object(telemetry, "_SERVER_CHECK_MAX_AGE_S", -1), \
+                patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 0):       # any answer is too old
             self.assertEqual(telemetry._server_view(), (False, True))  # the old yes is not used
             for _ in range(300):
                 if not telemetry._server_check["running"]:
@@ -587,7 +620,8 @@ class TestTelemetryServerCheck(unittest.TestCase):
             return True
 
         self.addCleanup(release.set)
-        with patch.object(telemetry, "_is_server", side_effect=hang):
+        with patch.object(telemetry, "_is_server", side_effect=hang), \
+                patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 0.05):
             started = time.monotonic()
             self.assertEqual(telemetry._server_view(), (False, True))
             self.assertEqual(telemetry._server_view(), (False, True))      # still within its time

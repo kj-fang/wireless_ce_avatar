@@ -57,6 +57,30 @@ class TelemetryUnavailable(RuntimeError):
 # reading
 # ---------------------------------------------------------------------------
 
+_ROOT_LOCK_WAIT_S = 30
+
+
+def _writers_root() -> Optional[Path]:
+    """The share the writers use, or None while they buffer locally or
+    have not resolved a root yet.
+
+    Read under the writers' own lock. When the share comes back they move
+    the buffered records up and then swap the root, in two steps: between
+    the two, the root still names the local outbox while nothing says so
+    any more. Without the lock a read at that moment would take the outbox
+    for the share. The writers hold the lock while they probe and drain;
+    if that takes too long, this gives up and the caller probes for itself,
+    which never yields the outbox."""
+    if not gather._root_lock.acquire(timeout=_ROOT_LOCK_WAIT_S):
+        return None
+    try:
+        if gather._root_cache is not None and gather._outbox_root is None:
+            return Path(gather._root_cache)
+        return None
+    finally:
+        gather._root_lock.release()
+
+
 def _root(force: bool = False) -> Path:
     """The shared Gather root, resolved without writing anything.
 
@@ -68,8 +92,9 @@ def _root(force: bool = False) -> Path:
     life of the process. ``force`` sets both aside and probes the primary
     and the backup share again: for a remembered root that stopped
     answering while the other share may still be up."""
-    if not force and gather._root_cache is not None and gather._outbox_root is None:
-        return Path(gather._root_cache)
+    writers = None if force else _writers_root()
+    if writers is not None:
+        return writers
     share = helpers.get_load_path_cached("gather_read", gather.GATHER_DIR_prim,
                                          gather.GATHER_DIR_bkup, label="telemetry",
                                          force=force)
@@ -182,6 +207,7 @@ def _load() -> tuple[list, list, int]:
 
 _SERVER_CHECK_TIMEOUT_S = 5       # a check that takes longer counts as a no
 _SERVER_CHECK_MAX_AGE_S = 5       # how long one answer of the check is used
+_SERVER_CHECK_GRACE_S = 0.25      # how long the request that starts a check waits for it
 _settings_cache: Optional[tuple] = None          # ((mtime_ns, size), settings)
 # The last server check and the one under way; times are time.monotonic().
 _server_check: dict[str, Any] = {"ok": False, "at": None, "started": 0.0, "running": False}
@@ -254,23 +280,27 @@ def _is_server() -> bool:
         return False
 
 
-def _check_server() -> None:
+def _check_server(done: threading.Event) -> None:
     ok = False
     try:
         ok = _is_server()
     finally:
         with _lock:
             _server_check.update(ok=ok, at=time.monotonic(), running=False)
+        done.set()
 
 
 def _server_view() -> tuple[bool, bool]:
-    """(names may go out, a check is under way), without waiting for anything.
+    """(names may go out, a check is under way).
 
     The role is checked in the background and one answer is used for
     _SERVER_CHECK_MAX_AGE_S, so a PC that lost the role stops getting names
-    within seconds, and a settings share that stalls never holds up a
-    request. Until a check has answered, the names stay out and the page is
-    told to ask again. A check that has not answered within
+    within seconds. The request that starts a check gives it
+    _SERVER_CHECK_GRACE_S: a settings file that answers does so in
+    milliseconds, and the names then go out with that same answer. No
+    request waits longer than that, so a settings share that stalls does
+    not hold the page up. Until a check has answered, the names stay out
+    and the page is told to ask again. A check that has not answered within
     _SERVER_CHECK_TIMEOUT_S is a no; no second one is started beside it."""
     try:
         from . import scheduler
@@ -287,13 +317,17 @@ def _server_view() -> tuple[bool, bool]:
         if _server_check["running"]:
             return False, now - _server_check["started"] <= _SERVER_CHECK_TIMEOUT_S
         _server_check.update(running=True, started=now)
+    done = threading.Event()
     try:
-        threading.Thread(target=_check_server, daemon=True,
+        threading.Thread(target=_check_server, args=(done,), daemon=True,
                          name="handsfree-telemetry-server-check").start()
     except RuntimeError:
         with _lock:
             _server_check.update(running=False)
         return False, False
+    if done.wait(_SERVER_CHECK_GRACE_S):
+        with _lock:
+            return bool(_server_check["ok"]), False
     return False, True
 
 
@@ -336,8 +370,9 @@ def _refresh() -> None:
 
 def snapshot(refresh: bool = False) -> dict:
     """What the page shows now; starts a background read when asked to, or
-    when the numbers are missing or older than MAX_AGE_SEC. Never waits:
-    not for the usage records and not for the server check.
+    when the numbers are missing or older than MAX_AGE_SEC. Never waits for
+    the usage records, and for the server check a moment at most
+    (_server_view).
 
     The report in memory is the whole one. What goes out is decided here,
     for each answer (for_this_pc): a report read while this PC was the

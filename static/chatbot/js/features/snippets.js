@@ -4,20 +4,14 @@
     const banner = document.createElement('div');
     banner.className = 'snippet-banner';
     banner.hidden = true;
-    const details = document.createElement('details');
-    const summary = document.createElement('summary');
-    const preview = document.createElement('pre');
-    details.append(summary, preview);
-    const clear = makeKeyLogButton('x', 'End fragment explanation', 'x');
-    banner.append(details, clear);
     area.insertBefore(banner, composer);
-    let selected = null;
+    let selected = [];
     let histories = {avatar: [], echo: []};
     let controller = null;
     let pendingAnswer = null;
     let generation = 0;
     let busy = false;
-    const DEFAULT_PROMPT = 'Please explain this log fragment.';
+    const DEFAULT_PROMPT = 'Please analyze the selected log lines together.';
 
     function recipient() { return window.__chatRecipient === 'echo' ? 'echo' : 'avatar'; }
     function setDefaultPrompt() {
@@ -123,26 +117,39 @@
         return lines.join('\n');
     }
     function refresh() {
-        banner.hidden = !selected;
-        if (selected) {
-            summary.textContent = `Fragment explanation (${recipient() === 'echo' ? 'Echo' : 'Avatar'}) | ${selected.name} | L${selected.rows[0].lineNumber}-L${selected.rows[selected.rows.length - 1].lineNumber} | ${selected.rows.length} lines`;
-            preview.textContent = formatRows(selected.rows);
-        }
+        banner.hidden = !selected.length;
+        banner.replaceChildren();
+        selected.forEach((snippet, index) => {
+            const item = document.createElement('div');
+            item.className = 'snippet-banner-item';
+            const details = document.createElement('details');
+            details.open = !!snippet.open;
+            details.addEventListener('toggle', () => { snippet.open = details.open; });
+            const summary = document.createElement('summary');
+            summary.textContent = `Selected log (${recipient() === 'echo' ? 'Echo' : 'Avatar'}) | ${snippet.name} | L${snippet.rows[0].lineNumber}-L${snippet.rows[snippet.rows.length - 1].lineNumber} | ${snippet.rows.length} lines`;
+            const preview = document.createElement('pre');
+            preview.textContent = formatRows(snippet.rows);
+            details.append(summary, preview);
+            const clear = makeKeyLogButton('x', 'Remove selected log fragment', 'x');
+            clear.disabled = busy;
+            clear.addEventListener('click', () => {
+                if (busy) return;
+                selected.splice(index, 1);
+                histories = {avatar: [], echo: []};
+                if (!selected.length) clearDefaultPrompt();
+                refresh();
+            });
+            item.append(details, clear);
+            banner.appendChild(item);
+        });
+        refreshKeyLogIcons();
+        document.dispatchEvent(new CustomEvent('chatbot:snippet-state-changed'));
         if (window.refreshChatRecipientAvailability) window.refreshChatRecipientAvailability();
         else document.querySelectorAll('[data-chat-mode]').forEach(button => { button.disabled = busy; });
         if (typeof validateUserInput === 'function') validateUserInput();
     }
-    clear.addEventListener('click', () => {
-        generation++;
-        if (controller) controller.abort();
-        if (pendingAnswer?.isConnected) setAnswerText(pendingAnswer, 'Fragment explanation cancelled.');
-        clearDefaultPrompt();
-        selected = null;
-        histories = {avatar: [], echo: []};
-        refresh();
-    });
     document.addEventListener('chatbot:recipient-changed', () => {
-        if (selected) setDefaultPrompt();
+        if (selected.length) setDefaultPrompt();
         refresh();
     });
     document.addEventListener('chatbot:context-changed', () => {
@@ -150,41 +157,47 @@
         generation++;
         if (controller) controller.abort();
         clearDefaultPrompt();
-        selected = null;
+        selected = [];
         histories = {avatar: [], echo: []};
         refresh();
     });
     window.ChatbotSnippets = {
-        get active() { return !!selected; },
+        get active() { return !!selected.length; },
         get busy() { return busy; },
         select(snippet) {
-            if (!snippet.rows.length || snippet.rows.length > 200 || snippet.rows.reduce((total, row) => total + row.text.length, 0) > 80000) return;
-            selected = {name: snippet.name, rows: snippet.rows.map(row => ({lineNumber: row.lineNumber, text: row.text}))};
+            if (busy || !snippet.rows.length) return;
+            const allRows = [...selected.flatMap(item => item.rows), ...snippet.rows];
+            if (allRows.length > 1000 || allRows.reduce((total, row) => total + row.text.length, 0) > 400000) {
+                return 'Select at most 1,000 lines and 400,000 characters in total. Nothing was added.';
+            }
+            selected.push({name: snippet.name, rows: snippet.rows.map(row => ({lineNumber: row.lineNumber, text: row.text}))});
             histories = {avatar: [], echo: []};
             setDefaultPrompt();
             refresh();
             document.getElementById('user-input').focus();
         },
         async send() {
-            if (!selected || busy || window.__echoChatBusy || isChatStreaming()) return;
+            if (!selected.length || busy || window.__echoChatBusy || isChatStreaming()) return;
             const input = document.getElementById('user-input');
             const question = input.value.trim() || DEFAULT_PROMPT;
             const target = recipient();
-            const snapshot = selected;
+            const snapshot = selected.slice();
             const history = histories[target];
             const contextGeneration = generation;
             busy = true;
             refresh();
             appendUserMsg(question);
             const userRow = document.getElementById('chat-window').lastElementChild;
-            const attachment = document.createElement('details');
-            attachment.className = 'snippet-message-attachment';
-            const heading = document.createElement('summary');
-            heading.textContent = `${target === 'echo' ? 'Echo' : 'Avatar'} | ${snapshot.name} | ${snapshot.rows.length} selected lines`;
-            const source = document.createElement('pre');
-            source.textContent = formatRows(snapshot.rows);
-            attachment.append(heading, source);
-            userRow.querySelector('.msg-bubble').appendChild(attachment);
+            snapshot.forEach(snippet => {
+                const attachment = document.createElement('details');
+                attachment.className = 'snippet-message-attachment';
+                const heading = document.createElement('summary');
+                heading.textContent = `${target === 'echo' ? 'Echo' : 'Avatar'} | ${snippet.name} | ${snippet.rows.length} selected lines`;
+                const source = document.createElement('pre');
+                source.textContent = formatRows(snippet.rows);
+                attachment.append(heading, source);
+                userRow.querySelector('.msg-bubble').appendChild(attachment);
+            });
             input.value = '';
             autoResize(input);
             const row = document.createElement('div');
@@ -194,7 +207,7 @@
             const body = document.createElement('div');
             body.className = 'msg-bubble snippet-answer';
             const label = document.createElement('strong');
-            label.textContent = `${target === 'echo' ? 'Echo' : 'Avatar'} | Fragment explanation`;
+            label.textContent = `${target === 'echo' ? 'Echo' : 'Avatar'} | Selected log analysis`;
             const skillMetadata = document.createElement('div');
             skillMetadata.className = 'snippet-skill-status';
             skillMetadata.setAttribute('role', 'status');
@@ -215,7 +228,7 @@
             try {
                 const response = await fetch(`${CHATBOT_API}/explain_snippet`, {
                     method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({recipient: target, message: question, snippet: snapshot, history}),
+                    body: JSON.stringify({recipient: target, message: question, snippets: snapshot.map(({name, rows}) => ({name, rows})), history}),
                     signal: controller.signal,
                 });
                 const payload = await response.json();

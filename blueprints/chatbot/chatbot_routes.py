@@ -101,6 +101,7 @@ from services.chatbot.issue_context import (
 )
 from services.chatbot.job_runtime import job_sse as _job_sse
 from services.chatbot.session import (
+    choose_tat_file,
     ensure_feedback_conversation_id as _shared_feedback_conversation_id,
     register_session_agent_store,
     resume_agent_for as _shared_resume_agent_for,
@@ -1262,6 +1263,17 @@ class AgentRoutes:
         return Response(content, mimetype="application/xml",
                          headers={"X-Tat-Name": quote(tat_names[0])})
 
+    def browse_tat_filter(self):
+        path = choose_tat_file()
+        if not path:
+            return jsonify({"success": True, "cancelled": True})
+        try:
+            with open(path, "r", encoding="utf-8-sig") as tat_file:
+                content = tat_file.read()
+        except (OSError, UnicodeError):
+            return jsonify({"success": False, "error": "Could not read the selected .tat filter."}), 400
+        return jsonify({"success": True, "name": os.path.basename(path), "content": content})
+
     def explain_snippet(self):
         from services.chatbot.echo import ask_echo_chat
         from services.chatbot.snippets import explain_snippet
@@ -2272,6 +2284,7 @@ class AgentRoutes:
             "preview_log": self.preview_log,
             "preview_log_chunk": self.preview_log_chunk,
             "default_tat_filter": self.default_tat_filter,
+            "browse_tat_filter": self.browse_tat_filter,
             "explain_snippet": self.explain_snippet,
             "echo_chat": self.echo_chat,
             "get_issue_context": self.get_issue_context,

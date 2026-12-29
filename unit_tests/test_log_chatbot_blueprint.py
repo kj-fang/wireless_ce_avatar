@@ -19,7 +19,7 @@ import queue
 import unittest
 from datetime import datetime, date
 from pathlib import Path
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, mock_open, patch
 
 import blueprints.chatbot.chatbot_routes as routes
 from blueprints.chatbot.chatbot_routes import log_chatbot_bp
@@ -49,6 +49,9 @@ ALL_RULES = {
     "/log_chatbot/history/get", "/log_chatbot/history/delete", "/log_chatbot/history/rename",
     "/log_chatbot/history/pin", "/log_chatbot/history/load", "/log_chatbot/back_to_avatar",
     "/log_chatbot/prepare", "/log_chatbot/browse_yaml",
+    "/log_chatbot/preview_log", "/log_chatbot/preview_log_chunk",
+    "/log_chatbot/default_tat_filter", "/log_chatbot/browse_tat_filter",
+    "/log_chatbot/explain_snippet", "/log_chatbot/echo_chat",
     "/log_chatbot/load_skills_yaml",
     "/log_chatbot/append_skills_yaml", "/log_chatbot/reload_from_shared",
     "/log_chatbot/skills", "/log_chatbot/get_issue_context",
@@ -271,7 +274,7 @@ class TestLogChatbotBlueprintStructure(_LogChatbotTestBase):
         self.assertIs(self.app.blueprints.get("log_chatbot"), log_chatbot_bp)
         self.assertEqual(log_chatbot_bp.url_prefix, "/log_chatbot")
         self.assertEqual(rules, ALL_RULES)
-        self.assertEqual(len(rules), 38)
+        self.assertEqual(len(rules), 44)
 
 
 # ======================================================================
@@ -365,6 +368,29 @@ class TestIndexAndBrowse(_LogChatbotTestBase):
 
         # Assert
         self.assertEqual(resp.get_json(), {"success": True, "path": ""})
+
+    def test_browse_tat_starts_in_logs_and_returns_contents(self):
+        self.patch_target("services.chatbot.session.threading", new=MagicMock(Thread=_SyncThread))
+        self.patch_target("utils.port_utils.get_logs_dir", return_value=r"C:\Downloads\IntelAvatar_files\logs")
+        self.patch_target("tkinter.Tk")
+        dialog = self.patch_target("tkinter.filedialog.askopenfilename", return_value=r"C:\filters\test.tat")
+        self.patch_target("builtins.open", new=mock_open(read_data="<filters/>"))
+
+        response = self.client.post("/log_chatbot/browse_tat_filter")
+
+        self.assertEqual(response.get_json(), {"success": True, "name": "test.tat", "content": "<filters/>"})
+        self.assertEqual(dialog.call_args.kwargs["initialdir"], r"C:\Downloads\IntelAvatar_files\logs")
+        self.assertEqual(dialog.call_args.kwargs["filetypes"][0], ("TAT filters", "*.tat"))
+
+    def test_browse_tat_cancel_and_read_error(self):
+        choose = self.patch_target(f"{ROUTES}.choose_tat_file", return_value="")
+        self.assertEqual(self.client.post("/log_chatbot/browse_tat_filter").get_json(),
+                         {"success": True, "cancelled": True})
+        choose.return_value = r"C:\filters\missing.tat"
+        self.patch_target("builtins.open", side_effect=OSError("unavailable"))
+        response = self.client.post("/log_chatbot/browse_tat_filter")
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(response.get_json()["success"])
 
     def test_browse_yaml_returns_selected_yaml(self):
         """The shared browse_yaml handler returns the picked YAML path.

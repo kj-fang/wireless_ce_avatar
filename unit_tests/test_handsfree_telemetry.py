@@ -211,6 +211,19 @@ class TestTelemetryReport(unittest.TestCase):
         self.assertEqual(self._report([_processed("A", 4), _processed("A", 3, outcome="error")])
                          ["path"]["cases"][0], 1)
 
+    def test_a_record_has_a_day_exactly_when_the_funnel_can_read_its_time(self):
+        for value in ("2026-12-16T09:00:00+08:00", "2026-12-16T09:00:00", "2026-12-16 09:00",
+                      "2026-12-16", "20261216T090000", 20261216, "2026-12-16T23:30:00-05:00"):
+            self.assertIsNotNone(gather._iso_ts(value), value)
+            self.assertEqual(telemetry._day(value), "2026-12-16", value)      # the record's own day
+        for value in ("2026-12-16Tgarbage", "2026-12-16 and more", "2026-12-16T25:00:00",
+                      "2026-02-30T09:00:00", "", None, 5, [], {}):
+            self.assertIsNone(gather._iso_ts(value), value)
+            self.assertEqual(telemetry._day(value), "", value)
+        r = self._report([_processed("A", 2), _processed("B", 0, outcome="error", at="2026-12-16Tgarbage")])
+        self.assertEqual((r["runs"]["failed"], r["runs"]["undated"], r["runs"]["last_failed_day"]), (1, 1, ""))
+        self.assertEqual(sum(d["failed"] for d in r["runs"]["daily"]), 0)
+
     def test_failed_post_is_counted_but_not_listed(self):
         r = self._report([_processed("A", 2)], [_post("A", 1, ok=False)])
         self.assertEqual((r["failed_posts"], r["posts"], r["path"]["drafts"][3]), (1, [], 0))

@@ -409,12 +409,17 @@ def snapshot(refresh: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 
 def _day(value: Any) -> str:
-    """The calendar day a record's time text starts with, as YYYY-MM-DD.
-    "" when it does not start with a date: one malformed record must not
-    take the whole report down, so it is counted but not placed on a day."""
+    """The calendar day of a record's time, as YYYY-MM-DD, in the record's
+    own UTC offset. "" when the time cannot be read: one malformed record
+    must not take the whole report down, so it is counted but not placed on
+    a day.
+
+    Read the way ``gather._iso_ts`` reads it, the whole value and not just
+    its first ten characters, so a record has a day exactly when it has a
+    time for the funnel and for the ordering here."""
     try:
-        return datetime.strptime(str(value or "")[:10], "%Y-%m-%d").date().isoformat()
-    except ValueError:
+        return datetime.fromisoformat(str(value)).date().isoformat()
+    except (TypeError, ValueError):
         return ""
 
 

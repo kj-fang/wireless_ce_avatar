@@ -3066,6 +3066,15 @@ def smoke_checklist_bt() -> None:
           and resolve_domain("weird thing", "bt") == FALLBACK_DOMAIN
           and _resolve_issue_domain("", "Bluetooth Audio", "", "bt") == "Audio"
           and _resolve_issue_domain("", "Bluetooth Audio", "") != "Audio")
+    check("S12.bt.j the 'yb' alias matches the word only: keyboard / playback are not Yellow Bang",
+          resolve_domain("Bluetooth keyboard", "bt") == FALLBACK_DOMAIN
+          and resolve_domain("Bluetooth playback", "bt") == FALLBACK_DOMAIN
+          and resolve_domain("Wi-Fi keyboard", "wifi") == FALLBACK_DOMAIN
+          and resolve_domain("YB after S4", "bt") == "Yellow Bang"
+          and resolve_domain("yb/lost on resume", "bt") == "Yellow Bang"
+          and resolve_domain("device shows YB", "wifi") == "Yellow Bang",
+          f"keyboard={resolve_domain('Bluetooth keyboard', 'bt')} "
+          f"playback={resolve_domain('Bluetooth playback', 'bt')}")
     f = _blank_fills("Audio", "No sound", "bt")
     check("S12.bt.c BT fills: BT general info + the sub-category's BT logs",
           len(f["general_info"]) == 12

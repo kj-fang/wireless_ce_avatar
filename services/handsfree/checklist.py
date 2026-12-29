@@ -102,7 +102,8 @@ def resolve_domain(name: str, radio: Optional[str] = "wifi") -> str:
         if d.lower() in low or low in d.lower():
             return d
     for alias, d in aliases.items():
-        if alias in low:
+        # "yb" sits inside ordinary words (keyboard, playback).
+        if (re.search(r"\byb\b", low) if alias == "yb" else alias in low):
             return d
     return FALLBACK_DOMAIN
 

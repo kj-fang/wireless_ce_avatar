@@ -35,7 +35,7 @@ _MAX_ATTACHMENTS = 25
 _MAX_DESC_CHARS = 4000
 
 READER_PROMPT = """\
-You are an Intel Wi-Fi support engineer reviewing an IPS case before log
+You are an Intel {product} support engineer reviewing an IPS case before log
 analysis. Read the ISSUE DESCRIPTION first, then the COMMENTS strictly in
 time order — later comments often supersede the original description (new
 repro, corrected time, newer log upload).
@@ -96,13 +96,13 @@ Your tasks:
     - "next_action": e.g. "Intel to analyze the WRT log uploaded in
       comment #4 for the 10:17 failure" or "Customer to provide the
       failure time and WRT logs Intel asked for in comment #2".
- 7. State the Intel Wi-Fi DRIVER VERSION the reported failure was observed
+ 7. State the Intel {product} DRIVER VERSION the reported failure was observed
     on, as stated most recently in the thread or the form (a newer driver
     the customer already tested and still failed on supersedes the original
     "Found In Build"; a driver the customer tested WITHOUT the failure is
     not it). Copy it as x.y.z.w (e.g. 23.150.0.4); "" when none is stated.
-    Never invent one.
- 8. State the LAST-KNOWN-GOOD Intel Wi-Fi DRIVER VERSION: the most recent
+    Never invent one.{driver_hint}
+ 8. State the LAST-KNOWN-GOOD Intel {product} DRIVER VERSION: the most recent
     driver on which the customer states the issue did NOT reproduce (a
     passing / previously working driver, e.g. "worked fine on 23.60.1.2",
     "no issue with the previous driver 24.30.0.5", "regression from
@@ -110,6 +110,12 @@ Your tasks:
     given). "Worked before" WITHOUT a version is not a version — return "".
     The version the failure was observed on (task 7) is never the
     last-known-good one. Never invent one.
+ 9. State whether the case is already RESOLVED: "resolved" ONLY when the
+    LATEST comments say the issue no longer reproduces / the fix or new
+    driver was verified as passing, or someone states the case can be
+    closed, and no open failure is still being reported; otherwise "open"
+    (a workaround, a fix still being tested, or silence is "open").
+
 Output ONLY a valid JSON object (no markdown, no code fences):
 {{
   "clean_description": "<one-paragraph current issue statement>",
@@ -125,7 +131,8 @@ Output ONLY a valid JSON object (no markdown, no code fences):
   "action_owner": "<'intel' | 'customer' | 'unknown'>",
   "next_action": "<one sentence>",
   "driver_version": "<x.y.z.w the failure was observed on, or ''>",
-  "last_good_version": "<version the issue did NOT reproduce on, or ''>"
+  "last_good_version": "<version the issue did NOT reproduce on, or ''>",
+  "case_status": "<'open' | 'resolved'>"
 }}
 
 === SUBJECT ===
@@ -143,6 +150,11 @@ Output ONLY a valid JSON object (no markdown, no code fences):
 === ATTACHMENTS (candidate log uploads) ===
 {attachments_block}
 """
+
+
+# BT cases often state both drivers (00983386: "Intel WLAN/BT: 23.160").
+_BT_DRIVER_HINT = ("\n    Bluetooth case: when the thread lists both a Wi-Fi and a Bluetooth "
+                   "driver version, use the Bluetooth one (tasks 7 and 8).")
 
 
 # A usable issue time states the clock time to the minute: "12:14",
@@ -506,7 +518,8 @@ def read_case_history(llm, *, subject: str, description: str,
                       request_classification: Optional[dict] = None,
                       failure: Optional[dict] = None,
                       images: Optional[list] = None,
-                      image_use: Optional[dict] = None) -> Optional[dict]:
+                      image_use: Optional[dict] = None,
+                      radio: str = "wifi") -> Optional[dict]:
     """One LLM call. Returns the parsed reader dict, or None on any failure;
     the reason then goes into `failure["error"]` when the caller passes a
     dict, so the run can say why it stopped.
@@ -518,7 +531,7 @@ def read_case_history(llm, *, subject: str, description: str,
 
     from .checklist import load_checklist, resolve_domain
 
-    checklist = load_checklist()
+    checklist = load_checklist(radio)
     domains_block = "\n".join(
         f"    - {name}" + (f": {d.get('description', '')}" if d.get("description") else "")
         for name, d in checklist["domains"].items())
@@ -543,6 +556,8 @@ def read_case_history(llm, *, subject: str, description: str,
         attachments_block=_format_attachments(attachment_list),
         domains_block=domains_block,
         subcats_block=subcats_block,
+        product="Bluetooth" if radio == "bt" else "Wi-Fi",
+        driver_hint=_BT_DRIVER_HINT if radio == "bt" else "",
     )
     if image_use is not None:
         image_use.update({"sent": 0, "rows": 0})
@@ -550,8 +565,8 @@ def read_case_history(llm, *, subject: str, description: str,
         raw = llm.chat(
             messages=[{"role": "user", "content": _with_pictures(
                 prompt, by_mark, getattr(llm, "model", ""), image_use)}],
-            system_content=("You are a meticulous Wi-Fi support engineer. "
-                            "Output strict JSON only."),
+            system_content=(f"You are a meticulous {'Bluetooth' if radio == 'bt' else 'Wi-Fi'} "
+                            "support engineer. Output strict JSON only."),
         )
         res = _extract_json(raw)
     except Exception as e:
@@ -612,7 +627,7 @@ def read_case_history(llm, *, subject: str, description: str,
         "attachment_reason": str(res.get("attachment_reason") or ""),
         "reasoning": str(res.get("reasoning") or ""),
         "missing_info": missing,
-        "issue_domain": resolve_domain(res.get("issue_domain")),
+        "issue_domain": resolve_domain(res.get("issue_domain"), radio),
         "issue_subcategory": str(res.get("issue_subcategory") or "").strip(),
         # the driver the failure was seen on, x.y.z.w only ("latest" -> "")
         "driver_version": (lambda m: m.group(0) if m else "")(
@@ -620,6 +635,8 @@ def read_case_history(llm, *, subject: str, description: str,
         # the last driver the issue did NOT reproduce on (x.y[.z[.w]]; a
         # statement without a version -> ""), never the failing one itself
         "last_good_version": _last_good_version(res),
+        "case_status": ("resolved" if str(res.get("case_status") or "").strip().lower()
+                        == "resolved" else "open"),
     }
 
 

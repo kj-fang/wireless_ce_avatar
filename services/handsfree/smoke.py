@@ -552,7 +552,7 @@ def smoke_runner(tmp: Path) -> None:
                                       description="Wi-Fi connect/disconnect analysis",
                                       keywords=["DEAUTH"], tat_path=None,
                                       expert_rules="Check deauth before blaming driver.")},
-        analyze_desc=lambda prompt_path, ctx: {
+        analyze_desc=lambda prompt_path, ctx, **kw: {
             "Issue summary": {"Symptom": ["disconnects after association"]},
             "Next action": {"Recommendation": ["n/a"]},
             "Classification": {"issue_type": "Connectivity", "confidence": 0.9},
@@ -687,6 +687,15 @@ def smoke_runner(tmp: Path) -> None:
               and "check_case_info" not in down_stages and "download" not in down_stages,
               f"mode={down.mode} error={down.error!r} stages={down_stages} "
               f"reader calls={sum(1 for c in reader_calls if 'meticulous' in c)}")
+        d_down = compose(down)
+        check("S9.llm LLM outage: the stage table shows read_case_history FAILED (triage that "
+              "answered stays OK) and the draft has no customer-facing checklist or issue-time ask",
+              any(s.name == "read_case_history" and not s.ok and "case-reader" in s.detail
+                  for s in down.stages)
+              and all(s.ok for s in down.stages if s.name == "triage")
+              and CHECKLIST_TAG not in d_down["plain"]
+              and "exact date and time" not in d_down["plain"],
+              f"stages={[(s.name, s.ok, s.detail[:60]) for s in down.stages]}")
         back = r.analyze_case("01234567")
         check("S4.r2 the same case analyses normally once the reader answers again",
               back.mode != "error" and bool(back.case_reader.get("clean_description")),
@@ -740,6 +749,67 @@ def smoke_runner(tmp: Path) -> None:
               and "agent_analysis" in bt_stages,
               f"valid={getattr(bt_analysis, 'bt_case_valid', None)} "
               f"mode={bt_analysis.mode} log={bt_analysis.log_path} stages={bt_stages}")
+
+        # BT archive with no ibtpci-/ibtusb- ETL (01038105): ask for the BT logs.
+        # The runner checks the real upload (bt_logs.zip) against its extract folder.
+        import zipfile
+        bt_zip, bt_ext = case_dir / "bt_logs.zip", case_dir / "bt_logs"
+
+        def _bt_upload(members: dict, on_disk: list, raw: bytes = b"") -> None:
+            shutil.rmtree(bt_ext, ignore_errors=True)
+            if raw:
+                bt_zip.write_bytes(raw)
+            else:
+                with zipfile.ZipFile(bt_zip, "w") as z:
+                    for name, data in members.items():
+                        z.writestr(name, data)
+            for name in on_disk:
+                (bt_ext / name).parent.mkdir(parents=True, exist_ok=True)
+                (bt_ext / name).write_bytes(members[name])
+
+        def _bt_dload(att_list, download_path, socketio):
+            yield [str(bt_zip), att_list[0][0], True]
+
+        adl.run_dload_threads = _bt_dload
+        bt_members = {"WifiDriverIHVSession.etl": b"\x00wifi", "sys.evt": b"\x00evt"}
+        _bt_upload(bt_members, list(bt_members))
+        adc.process_single_zip = lambda *a, **k: (["WifiDriverIHVSession.etl"], [],
+                                                  ["sys.evt"], [], [])
+        bt_nolog = r.analyze_case("01234567")
+        from .composer import compose as _compose
+        bt_nolog_plain = _compose(bt_nolog)["plain"]
+        check("S4.bt2 BT archive without BT ETL -> request_logs (no_bt_inside), reply "
+              "names what it holds and asks for the BT trace + listed logs",
+              bt_nolog.mode == "request_logs" and bt_nolog.bt_case_valid is False
+              and bt_nolog.log_request_reason == "no_bt_inside"
+              and "agent_analysis" not in [s.name for s in bt_nolog.stages]
+              and "it contains Wi-Fi driver (WPP) traces, Windows event logs but no Intel "
+                  "Bluetooth driver trace (ibtpci / ibtusb ETL)" in bt_nolog_plain
+              and "Logs to collect" in bt_nolog_plain
+              and "WifiDriverIHVSession.etl)" not in bt_nolog_plain,
+              f"mode={bt_nolog.mode} reason={bt_nolog.log_request_reason} "
+              f"{bt_nolog_plain[:500]}")
+
+        # decompose swallows extraction errors (PR #230 review): when any archive
+        # was not fully extracted, no public "no BT trace inside" reply.
+        def _bt_unverified(label: str) -> None:
+            res = r.analyze_case("01234567")
+            check(f"S4.bt3 {label} -> triage_only, not no_bt_inside",
+                  res.mode == "triage_only"
+                  and res.log_request_reason != "no_bt_inside"
+                  and res.error == "attachment decompose failed",
+                  f"mode={res.mode} reason={res.log_request_reason} error={res.error}")
+
+        adc.process_single_zip = lambda *a, **k: ([], [], [], [], [])
+        _bt_upload({}, [], raw=b"not an archive")
+        _bt_unverified("corrupt archive, nothing extracted")
+        adc.process_single_zip = lambda *a, **k: ([], [], ["sys.evt"], [], [])
+        _bt_upload({"sys.evt": b"\x00evt", "inner.zip": b"corrupt nested"},
+                   ["sys.evt", "inner.zip"])
+        _bt_unverified("corrupt nested archive, outer files extracted")
+        _bt_upload(bt_members, ["sys.evt"])
+        _bt_unverified("archive only partly extracted")
+        adl.run_dload_threads = _fake_dload
 
         cis.CaseService.process_case = staticmethod(_fake_process)
         adc.process_single_zip = _fake_zip_proc
@@ -1109,6 +1179,39 @@ def smoke_runner(tmp: Path) -> None:
               f"mode={analysis6.mode} times={analysis6.issue_times} "
               f"missing={analysis6.missing_info} stages={[s.name for s in analysis6.stages]}")
 
+        # Issue-time exemption list: HLK (01038105) and registry-value
+        # (01037537) issues continue without an issue time.
+        from .runner import _issue_time_exempt
+        exempt_runs = {}
+        for tag, extra in (("hlk", {"issue_domain": "HLK"}),
+                           ("registry", {"issue_domain": "Others", "clean_description":
+                                         "The registry value DmaRemappingCompatible is 1 instead of 2."})):
+            reply = json.loads(time_gap_reply)
+            reply.update({"issue_times": [], "missing_info": [
+                {"item": "issue_time", "reason": "no failure time stated"}]}, **extra)
+            fake_llm.chat_text = lambda messages, system_content=None, _r=json.dumps(reply): _r
+            exempt_runs[tag] = r.analyze_case("01234567")
+        from .checklist import _blank_fills as _bfx, deterministic_fills as _dfx
+        fills_x = _bfx("HLK")
+        _dfx(exempt_runs["hlk"], fills_x)
+        rep_time = next((e for e in fills_x["general_info"]
+                         if "reproduction time" in e["item"].lower()), {})
+        check("S9.x HLK / registry-value issues are exempt from the issue-time gate "
+              "(gap retracted, pipeline continues past pick_zip, General Info "
+              "reproduction time ticked 'not required'); others are not",
+              rep_time.get("provided") and "not required" in rep_time.get("value", "")
+              and all(a.mode != "request_info"
+                  and "pick_zip" in [s.name for s in a.stages]
+                  and a.issue_time_exempt
+                  and any(g.get("item") == "issue_time" and g.get("action") == "retracted"
+                          for g in a.time_decision.get("gaps", []))
+                  for a in exempt_runs.values())
+              and _issue_time_exempt("HLK").startswith("HLK")
+              and "registry" in _issue_time_exempt("Others", "", "HKLM\\SYSTEM\\... wrong value")
+              and _issue_time_exempt("Connectivity", "disconnects after resume") == "",
+              str({k: (a.mode, a.issue_time_exempt, [s.name for s in a.stages][-3:])
+                   for k, a in exempt_runs.items()}))
+
         # Precise time, but the only log covers another window (fixture log
         # is 06/20 10:16-10:44): public request for a matching log, no agent.
         wrong_time_reply = json.loads(reader_reply)
@@ -1193,9 +1296,44 @@ def smoke_runner(tmp: Path) -> None:
             return case_ctx
         cis.CaseService.process_case = staticmethod(_fake_process_bt_oem)
         analysis8 = r.analyze_case("01234567")
-        check("S11.f non-Wi-Fi/BT subcategory is unsupported",
-              analysis8.mode == "unsupported",
-              f"mode={analysis8.mode}")
+
+        # Unsupported subcategory, but the text reads Wi-Fi or BT (00983386):
+        # analyzed by that radio and every draft asks CFE/customer to fix the
+        # subcategory; non-wireless or both-radio text stays unsupported.
+        def _fake_process_wired(case_ctx: CaseContext) -> CaseContext:
+            case_ctx = _fake_process(case_ctx)
+            case_ctx.subcategory = "Ethernet/Wired LAN"
+            case_ctx.subject = "RJ45 port link drops after resume"
+            return case_ctx
+        cis.CaseService.process_case = staticmethod(_fake_process_wired)
+        analysis8w = r.analyze_case("01234567")
+        check("S11.f non-Wi-Fi/BT subcategory with non-wireless text is unsupported",
+              analysis8w.mode == "unsupported" and analysis8w.subcategory_hint == "",
+              f"mode={analysis8w.mode} hint={analysis8w.subcategory_hint!r}")
+
+        def _fake_process_both(case_ctx: CaseContext) -> CaseContext:
+            case_ctx = _fake_process(case_ctx)
+            case_ctx.subcategory = "OEM Tools"
+            case_ctx.subject = "Wi-Fi and Bluetooth both missing after BIOS update"
+            return case_ctx
+        cis.CaseService.process_case = staticmethod(_fake_process_both)
+        analysis8b = r.analyze_case("01234567")
+        from .runner import _looks_wireless
+        from .composer import compose_plain
+        draft8 = compose_plain(analysis8)
+        from dataclasses import replace as _replace8
+        draft8q = compose_plain(_replace8(analysis8, mode="question", question_answer="Yes."))
+        check("S11.g misfiled subcategory + Wi-Fi/BT text -> analyzed as that radio, draft "
+              "asks CFE/customer to update the subcategory; both radios -> unsupported + hint",
+              analysis8.mode != "unsupported" and analysis8.wifi_or_bt == "wifi"
+              and "please update" in analysis8.subcategory_hint.lower()
+              and analysis8.subcategory_hint.splitlines()[0] in draft8
+              and analysis8.subcategory_hint.splitlines()[0] in draft8q
+              and analysis8b.mode == "unsupported"
+              and "please correct the IPS subcategory" in analysis8b.error
+              and _looks_wireless("[EPSON] Yellow mark in Bluetooth device issue") == "Bluetooth",
+              f"oem mode={analysis8.mode} radio={analysis8.wifi_or_bt} "
+              f"hint={analysis8.subcategory_hint!r} both={analysis8b.error!r}")
 
         # --- S13: failure-path reply policy (2026-10-02) --------------------
         cis.CaseService.process_case = staticmethod(_fake_process)
@@ -1310,6 +1448,45 @@ def smoke_runner(tmp: Path) -> None:
               and "Customer to upload the WRT log" in drafts[0]["draft_plain"]
               and drafts[0]["confidence"] is None,
               str([(d["mode"], d["draft_plain"][:80]) for d in drafts]))
+
+        # Thread says the issue is fixed (01034956): reviewer note only.
+        resolved_reply = json.loads(reader_reply)
+        resolved_reply.update({
+            "issue_times": [], "case_status": "resolved",
+            "next_action": "Intel to close the case: passing after the BT driver upgrade"})
+        fake_llm.chat_text = lambda messages, system_content=None: json.dumps(resolved_reply)
+        cis.CaseService.process_case = staticmethod(_fake_process)
+        store14r = HandsfreeStore(tmp / "handsfree_s14r")
+        orch._analyze_and_enqueue(store14r, "01234567")
+        drafts_r = [store14r.get(d["draft_id"])
+                    for d in store14r.list_drafts(include_closed=True)]
+        a14r = drafts_r[0]["analysis"] if drafts_r else {}
+        check("S14.r thread reports the case resolved -> 'resolved' note only, no "
+              "request_info for the missing issue time, stopped before pick_zip",
+              [d["mode"] for d in drafts_r] == ["resolved"]
+              and "pick_zip" not in [s["name"] for s in a14r.get("stages", [])]
+              and "reports this case as resolved" in drafts_r[0]["draft_plain"]
+              and "passing after the BT driver upgrade" in drafts_r[0]["draft_plain"],
+              str([(d["mode"], d["draft_plain"][:80]) for d in drafts_r]))
+
+        resolved_q = dict(resolved_reply, request_type="question",
+                          customer_question="Can you close the case now?")
+        fake_llm.chat_text = lambda messages, system_content=None: json.dumps(resolved_q)
+        store14r3 = HandsfreeStore(tmp / "handsfree_s14r3")
+        orch._analyze_and_enqueue(store14r3, "01234567")
+        drafts_r3 = [store14r3.get(draft["draft_id"])
+                 for draft in store14r3.list_drafts(include_closed=True)]
+        analysis_r3 = drafts_r3[0]["analysis"] if drafts_r3 else {}
+        stages_r3 = [stage["name"] for stage in analysis_r3.get("stages", [])]
+        check("S14.r3 resolved thread whose latest comment is a question -> 'resolved' note "
+              "naming the question; no Echo answer or driver check",
+              [draft["mode"] for draft in drafts_r3] == ["resolved"]
+              and "answer_question" not in stages_r3 and "driver_check" not in stages_r3
+              and "also asks (not answered by Beacon): Can you close the case now?"
+                  in drafts_r3[0]["draft_plain"],
+              f"modes={[draft['mode'] for draft in drafts_r3]} stages={stages_r3}")
+
+        fake_llm.chat_text = lambda messages, system_content=None: json.dumps(waiting_reply)
         # Intel spoke but asked for nothing (internal status note only, as in
         # _fake_process): the reader's "customer owns" is not trusted.
         cis.CaseService.process_case = staticmethod(_fake_process)
@@ -2921,6 +3098,185 @@ def smoke_checklist() -> None:
           and "WRT Log" not in seen.get("prompt", "")
           and "FW usniffer" in seen.get("prompt", "")
           , seen.get("prompt", "")[:400])
+
+
+def smoke_checklist_bt() -> None:
+    print("[S12.bt] Bluetooth debug checklist selected by wifi_or_bt")
+    import types
+    from .runner import CaseAnalysis, _resolve_issue_domain
+    from .checklist import (FALLBACK_DOMAIN, _blank_fills, build_fills,
+                            load_checklist, resolve_domain)
+    from .composer import compose
+
+    bt = load_checklist("bt")
+    check("S12.bt.a BT JSON: 8 domains + 12 general questions, Wi-Fi file untouched",
+          list(bt["domains"]) == ["Audio", "HLK", "Connection", "BSOD", "Coex",
+                                  "PLDR", "Yellow Bang", "Others"]
+          and len(bt["general_info"]) == 12 and bt["revision"] == "Rev0_3"
+          and len(load_checklist()["domains"]) == 14
+          and len(load_checklist("wifi")["domains"]) == 14,
+          f"bt={list(bt['domains'])} rev={bt['revision']}")
+    check("S12.bt.b BT wording resolves to BT tabs; Wi-Fi tabs never leak in",
+          resolve_domain("Bluetooth Audio", "bt") == "Audio"
+          and resolve_domain("A2DP stutter", "bt") == "Audio"
+          and resolve_domain("pairing failure", "bt") == "Connection"
+          and resolve_domain("BT/Wi-Fi coex", "bt") == "Coex"
+          and resolve_domain("Yellow Bang", "bt") == "Yellow Bang"
+          and resolve_domain("YB", "bt") == "Yellow Bang"
+          and resolve_domain("Connectivity", "bt") == "Connection"
+          and resolve_domain("weird thing", "bt") == FALLBACK_DOMAIN
+          and _resolve_issue_domain("", "Bluetooth Audio", "", "bt") == "Audio"
+          and _resolve_issue_domain("", "Bluetooth Audio", "") != "Audio")
+    check("S12.bt.j the 'yb' alias matches the word only: keyboard / playback are not Yellow Bang",
+          resolve_domain("Bluetooth keyboard", "bt") == FALLBACK_DOMAIN
+          and resolve_domain("Bluetooth playback", "bt") == FALLBACK_DOMAIN
+          and resolve_domain("Wi-Fi keyboard", "wifi") == FALLBACK_DOMAIN
+          and resolve_domain("YB after S4", "bt") == "Yellow Bang"
+          and resolve_domain("yb/lost on resume", "bt") == "Yellow Bang"
+          and resolve_domain("device shows YB", "wifi") == "Yellow Bang",
+          f"keyboard={resolve_domain('Bluetooth keyboard', 'bt')} "
+          f"playback={resolve_domain('Bluetooth playback', 'bt')}")
+    f = _blank_fills("Audio", "No sound", "bt")
+    check("S12.bt.c BT fills: BT general info + the sub-category's BT logs",
+          len(f["general_info"]) == 12
+          and [e["item"] for e in f["required_log"]][:2]
+          == ["WRT log (Preset = Hamal)", "Audio log (captured by SSTDebugStudio)"],
+          str([e["item"] for e in f["required_log"]]))
+
+    seen = {}
+
+    def _capture(messages, system_content=None):
+        seen["prompt"] = messages[0]["content"]
+        return '{"fills": {}}'
+    a = CaseAnalysis(case_nbr="7", mode="first_response", ok=True, wifi_or_bt="bt",
+                     subject="LE Audio headset no sound", issue_domain="Audio",
+                     description="No sound from the headset after pairing.")
+    a.checklist_fills = build_fills(a, llm=types.SimpleNamespace(chat=_capture))
+    plain = compose(a)["plain"]
+    check("S12.bt.d BT first response renders the BT checklist",
+          "treating this as a Audio issue" in plain
+          and "=== Required Log (Audio — No sound) ===" in plain
+          and "WRT log (Preset = Hamal)" in plain
+          and "WPP driver log" not in plain
+          and "Intel Bluetooth support case" in seen.get("prompt", ""),
+          plain[plain.find("=== Required Log"):][:300])
+
+    # request_logs: BT drafts list the Log Reference logs for the domain + the
+    # Step-3 capture rules; Wi-Fi drafts keep the fixed WRT wording.
+    from .checklist import capture_guide_lines
+
+    def _req(radio, domain):
+        x = CaseAnalysis(case_nbr="8", mode="request_logs", wifi_or_bt=radio,
+                         subject="s", issue_domain=domain,
+                         chosen_attachment="logs.zip", log_request_reason="")
+        return compose(x)["plain"]
+    audio, pldr, yb, wifi = (_req("bt", "Audio"), _req("bt", "PLDR"),
+                             _req("bt", "Yellow Bang"), _req("wifi", "Connectivity"))
+    check("S12.bt.g BT request_logs: per-domain Log Reference logs + capture rules, "
+          "no on-request Gacrux, BT trace wording; Wi-Fi unchanged",
+          'Preset "Hamal"' in audio and 'Preset "ENIF"' not in audio
+          and "Air sniffer log (optional)" in audio
+          and "ibterverify.exe" in pldr and "GPIO Configuration Report" in pldr
+          and 'Preset "ENIF"' in yb and "ibterverify" not in yb
+          and "Gacrux\" for FW" in audio and "Logs to collect" in audio
+          and 'WRT log - Preset "Gacrux"' not in audio
+          and "ibtpci / ibtusb ETL" in audio and "WifiDriverIHVSession" not in audio
+          and "Log capture rules:" in audio
+          and "WifiDriverIHVSession.etl" in wifi and "Logs to collect" not in wifi
+          and "Collect the WRT logs from the affected system" in wifi
+          and capture_guide_lines("Connectivity", "wifi") == [],
+          audio[audio.find("Logs to collect"):][:400])
+
+    # HLK case (01038105): the HLK package is already attached and no failure
+    # time is needed -> neither is asked for.
+    hx = CaseAnalysis(case_nbr="9", mode="request_logs", wifi_or_bt="bt", subject="s",
+                      issue_domain="HLK", chosen_attachment="hlk.zip",
+                      log_request_reason="no_bt_inside",
+                      archive_contents={"wifi_wpp": 0, "bt": 0, "hlk": 1},
+                      issue_time_exempt="HLK test failure: the failing job's log is the evidence")
+    hlk_plain = compose(hx)["plain"]
+    check("S12.bt.h HLK request_logs: attached HLK package not asked again, no failure-time ask",
+          "it contains an HLK test package but no Intel Bluetooth driver trace" in hlk_plain
+          and "HLK log — already in the attached archive" in hlk_plain
+          and 'WRT log - Preset "ENIF"' in hlk_plain
+          and "  1. Reproduce the issue,\n" in hlk_plain
+          and "along with the failure timestamp" not in hlk_plain
+          and "note the exact failure time" in audio,
+          hlk_plain[:900])
+    # The checklist agrees with the capture guide: the detected package ticks
+    # the Required Log "HLK log" item (PR #230 review), and the live panel's
+    # asks do not list it. Without a package the item stays open.
+    from .checklist import build_fills
+    hx_fills = build_fills(hx)
+    hx_none = CaseAnalysis(case_nbr="9", mode="request_logs", wifi_or_bt="bt", subject="s",
+                           issue_domain="HLK", chosen_attachment="hlk.zip",
+                           log_request_reason="no_bt_inside",
+                           archive_contents={"wifi_wpp": 0, "bt": 0})
+    none_fills = build_fills(hx_none)
+    hlk_item = [e for e in hx_fills["required_log"] if e["item"].startswith("HLK log")]
+    check("S12.bt.i HLK package in the archive ticks the checklist's HLK log item "
+          "(no '[ ] HLK log' next to 'already in the attached archive'); none -> still asked",
+          "[✓] HLK log (test package / logs of failing job) — provided: Y (included): "
+          "hlk.zip — 1 HLK test package" in hlk_plain
+          and "[ ] HLK log" not in hlk_plain
+          and len(hlk_item) == 1 and hlk_item[0]["source"] == "pipeline"
+          and not any(a.startswith("HLK log") for a in hx.checklist_decision["asks"])
+          and any(a.startswith("HLK log") for a in hx_none.checklist_decision["asks"])
+          and not [e for e in none_fills["required_log"]
+                   if e["item"].startswith("HLK log") and e["provided"]],
+          hlk_plain[hlk_plain.find("=== Required Log"):][:300])
+
+    from configs.global_configs import app_config
+    from .runner import HandsfreeRunner
+    saved = {k: getattr(app_config, k, None)
+             for k in ("log_chatbot_agent", "bt_chatbot_agent", "llm_helper")}
+    try:
+        wifi_ace, bt_ace = types.SimpleNamespace(playbooks_dir="wifi"), \
+            types.SimpleNamespace(playbooks_dir="bt")
+        app_config.log_chatbot_agent = types.SimpleNamespace(
+            skills={"wifi_skill": object()}, ace_runner=wifi_ace)
+        app_config.bt_chatbot_agent = types.SimpleNamespace(
+            skills={"bt_skill": object()}, ace_runner=bt_ace)
+        app_config.llm_helper = types.SimpleNamespace(client=object(), model="m", skills={})
+        r = HandsfreeRunner()
+        bt_agent, wifi_agent = r._build_agent("bt"), r._build_agent("wifi")
+        app_config.bt_chatbot_agent = None
+        fallback = r._build_agent("bt")
+        check("S12.bt.e BT agent borrows the BT base agent's skills + ACE runner "
+              "(Wi-Fi base only when no BT agent was loaded)",
+              type(bt_agent).__name__ == "BtLogAgentSystem"
+              and list(bt_agent.skills) == ["bt_skill"] and bt_agent.ace_runner is bt_ace
+              and list(wifi_agent.skills) == ["wifi_skill"] and wifi_agent.ace_runner is wifi_ace
+              and list(fallback.skills) == ["wifi_skill"],
+              f"bt={list(bt_agent.skills)} wifi={list(wifi_agent.skills)}")
+    finally:
+        for k, v in saved.items():
+            setattr(app_config, k, v)
+
+    # Triage classification: a BT case picks from the BT checklist domains.
+    from services.llm_service import LLM_helper
+    sent = []
+
+    def _create(**kw):
+        sent.append(kw)
+        call = types.SimpleNamespace(function=types.SimpleNamespace(
+            arguments='{"issue_type": "Audio", "confidence": 0.9}'))
+        return types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(
+            message=types.SimpleNamespace(tool_calls=[call], content=None))])
+    helper = LLM_helper()
+    helper.model = "fake"
+    helper.client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_create)))
+    bt_res = helper.classify_issue({"subject": "LE Audio no sound"}, radio="bt")
+    helper.classify_issue({"subject": "disconnects"})
+    enum_of = lambda kw: kw["tools"][0]["function"]["parameters"]["properties"]["issue_type"]["enum"]
+    check("S12.bt.f triage classification: BT cases choose from the BT checklist domains, "
+          "Wi-Fi cases keep the Wi-Fi category list",
+          enum_of(sent[0]) == list(bt["domains"])
+          and "This is a Bluetooth case" in sent[0]["messages"][0]["content"]
+          and bt_res.get("issue_type") == "Audio"
+          and "PPAG" in enum_of(sent[1]) and "Audio" not in enum_of(sent[1]),
+          f"bt_enum={enum_of(sent[0])} wifi_enum={enum_of(sent[1])}")
 
 
 # ---------------------------------------------------------------- S15
@@ -4910,6 +5266,30 @@ def smoke_driver_release(tmp: Path) -> None:
           "driver_version" in READER_PROMPT and "DRIVER VERSION" in READER_PROMPT
           and r_ver and r_ver["driver_version"] == "24.30.1.1" and r_bad and r_bad["driver_version"] == "",
           f"ver={r_ver and r_ver.get('driver_version')!r} bad={r_bad and r_bad.get('driver_version')!r}")
+
+    # Reader prompt follows the radio: a BT case asks for the Bluetooth driver.
+    sent_prompts: dict = {}
+
+    def _reader_radio(radio):
+        def _chat(messages, system_content=None):
+            sent_prompts[radio] = (messages[0]["content"], system_content)
+            return reader_json % ""
+        read_case_history(types.SimpleNamespace(chat=_chat), subject="s", description="d",
+                          comments=[], attachment_list=[], radio=radio)
+    _reader_radio("wifi")
+    _reader_radio("bt")
+    wp, ws = sent_prompts["wifi"]
+    bp, bs = sent_prompts["bt"]
+    check("S24.h2 reader prompt is radio-aware: BT asks for the Bluetooth driver (BT one when "
+          "both are listed); Wi-Fi wording unchanged",
+          "Intel Bluetooth support engineer" in bp and "Intel Bluetooth DRIVER VERSION" in bp
+          and "LAST-KNOWN-GOOD Intel Bluetooth DRIVER VERSION" in bp
+          and "use the Bluetooth one" in bp and "Wi-Fi DRIVER" not in bp
+          and "Bluetooth" in bs
+          and "Intel Wi-Fi support engineer" in wp and "Intel Wi-Fi DRIVER VERSION" in wp
+          and "LAST-KNOWN-GOOD Intel Wi-Fi DRIVER VERSION" in wp
+          and "Bluetooth" not in wp and ws.startswith("You are a meticulous Wi-Fi"),
+          bp[bp.find(" 7."):][:400])
 
     # --- i) refresh_latest_driver / effective_latest_driver -----------------
     store = HandsfreeStore(tmp / "handsfree_s24")
@@ -7580,6 +7960,7 @@ def run_smoke() -> int:
         smoke_yb_etl_pick()
         smoke_env_detail()
         smoke_checklist()
+        smoke_checklist_bt()
         smoke_checklist_convert(tmp)
         smoke_auto_scan(tmp)
         smoke_comment_images(tmp)
@@ -7608,4 +7989,8 @@ def run_smoke() -> int:
 
 
 if __name__ == "__main__":
+    # A cp1252 console or redirect cannot encode the arrows some modules print at import.
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(run_smoke())

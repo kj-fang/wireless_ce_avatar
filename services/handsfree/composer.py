@@ -232,7 +232,8 @@ def _checklist_body(analysis: CaseAnalysis) -> list[str]:
     from .checklist import FALLBACK_DOMAIN, render_checklist_body
     domain = getattr(analysis, "issue_domain", "") or FALLBACK_DOMAIN
     return render_checklist_body(domain, _checklist_fills(analysis),
-                                 getattr(analysis, "issue_subcategory", ""))
+                                 getattr(analysis, "issue_subcategory", ""),
+                                 getattr(analysis, "wifi_or_bt", ""))
 
 
 def _info_ask_bullets(analysis: CaseAnalysis, numbered: bool = False) -> list[str]:
@@ -378,6 +379,7 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
     fixed template (no LLM text): this draft posts PUBLICLY once approved."""
     if getattr(analysis, "log_request_reason", "") == "no_dump":
         return _request_dump_lines(analysis)
+    bt = getattr(analysis, "wifi_or_bt", "") == "bt"
     if getattr(analysis, "log_request_reason", "") == "unreadable_archive":
         # Archive selection crashed or the download failed twice — the upload
         # is likely corrupted/incomplete; ask for a re-upload.
@@ -411,14 +413,25 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
         # firmware / event logs is not "no WRT logs" (00991735).
         found = getattr(analysis, "archive_contents", None) or {}
         parts_found = [label for key, label in (
+            ("wifi_wpp", "Wi-Fi driver (WPP) traces"),
             ("fw", "firmware (wrt-fw) traces"), ("event_logs", "Windows event logs"),
-            ("bt", "Bluetooth traces")) if found.get(key)]
+            ("bt", "Bluetooth traces"), ("hlk", "an HLK test package")) if found.get(key)
+            and (bt or key != "wifi_wpp")]
         missing = (f"we checked the attached archive ({analysis.chosen_attachment})"
                    + (f" — it contains {', '.join(parts_found)}" if parts_found else "")
-                   + " but no Intel Wi-Fi driver WPP log (WifiDriverIHVSession.etl), "
-                   "which is the trace the analysis needs")
+                   + (" but no Intel Bluetooth driver trace (ibtpci / ibtusb ETL), "
+                      if bt else
+                      " but no Intel Wi-Fi driver WPP log (WifiDriverIHVSession.etl), ")
+                   + "which is the trace the analysis needs")
     else:
         missing = "we could not find a WRT log archive attached to this case"
+    # BT: which logs / tools / WRT preset, from the checklist's Log Reference tab.
+    from .checklist import capture_guide_lines
+    guide = capture_guide_lines(getattr(analysis, "issue_domain", ""),
+                                getattr(analysis, "wifi_or_bt", ""),
+                                getattr(analysis, "archive_contents", None))
+    # HLK / registry cases need no failure time (runner._issue_time_exempt).
+    timed = not getattr(analysis, "issue_time_exempt", "")
     parts = [
         "Hello,",
         "",
@@ -429,11 +442,17 @@ def _request_logs_lines(analysis: CaseAnalysis) -> list[str]:
         f"the failure — they are critical for the analysis, and {missing}.",
         "",
         "Could you please:",
-        "  1. Reproduce the issue and note the exact failure time,",
-        "  2. Collect the WRT logs from the affected system,",
-        "  3. Attach the resulting archive (.zip/.7z/.rar) to this case "
-        "along with the failure timestamp.",
+        ("  1. Reproduce the issue and note the exact failure time," if timed
+         else "  1. Reproduce the issue,"),
+        ("  2. Collect the logs listed below from the affected system," if guide
+         else "  2. Collect the WRT logs from the affected system,"),
+        "  3. Attach the resulting archive (.zip/.7z/.rar) to this case"
+        + (" along with the failure timestamp." if timed else "."),
         "",
+    ]
+    if guide:
+        parts += guide + [""]
+    parts += [
         "We will start the analysis as soon as the logs are available. "
         "Thank you!",
     ]
@@ -496,8 +515,13 @@ def _inside_echo_section(value) -> str:
 def compose_plain(analysis: CaseAnalysis) -> str:
     """Plain-text draft (editable in the review UI)."""
     parts: list[str] = [AI_MARKER, ""]
+    # Misfiled subcategory (runner continued by the case text): ask to fix it.
+    sub_note = ([getattr(analysis, "subcategory_hint", ""), ""]
+                if getattr(analysis, "subcategory_hint", "") and analysis.mode != "unsupported"
+                else [])
 
     if analysis.mode == "question":
+        parts += sub_note
         parts += [
             "[Answer generated from Echo]",
             "",
@@ -528,6 +552,7 @@ def compose_plain(analysis: CaseAnalysis) -> str:
         # Customer-facing first-response family: tagged so the approve-time
         # duplicate scan distinguishes them from analysis comments.
         parts.insert(1, CHECKLIST_TAG)
+        parts.extend(sub_note)
         if analysis.mode == "request_logs":
             parts.extend(_request_logs_lines(analysis))
         elif analysis.mode == "request_info":
@@ -540,6 +565,7 @@ def compose_plain(analysis: CaseAnalysis) -> str:
             text = text.replace("\n\n\n", "\n\n")
         return text.strip() + "\n"
 
+    parts += sub_note
     if analysis.mode == "waiting_customer":
         # Private reviewer note only: the thread shows Intel is waiting on
         # the customer, so no analysis ran and no request was drafted.
@@ -549,6 +575,24 @@ def compose_plain(analysis: CaseAnalysis) -> str:
             "Waiting on the customer — no analysis run, no request sent.",
             f"Next action — customer: {analysis.next_action or '(not stated)'}",
             "The issue-time / log checks run once the customer replies.",
+            "",
+            _FOOTER,
+        ]
+        return "\n".join(parts).strip() + "\n"
+
+    if analysis.mode == "resolved":
+        # Private reviewer note only: the thread says the issue is fixed.
+        parts += [
+            f"Case {analysis.case_nbr}"
+            + (f" — {analysis.subject}" if analysis.subject else ""),
+            "The thread reports this case as resolved — no analysis run, no request sent.",
+            f"Next action: {analysis.next_action or '(not stated)'}",
+        ]
+        if analysis.request_type == "question" and analysis.customer_question.strip():
+            parts.append("The customer's latest comment also asks (not answered by Beacon): "
+                         + analysis.customer_question.strip())
+        parts += [
+            "Please confirm and close the case, or re-open it if the issue still occurs.",
             "",
             _FOOTER,
         ]

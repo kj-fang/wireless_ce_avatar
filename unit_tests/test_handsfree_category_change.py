@@ -407,6 +407,18 @@ class TestTheFailureTimeFollowsTheCategory(_StoreCase):
 
         self.assertEqual(self._time(res["draft"])["value"], "2026-12-01 10:15")
 
+    def test_the_hlk_waiver_follows_the_category(self):
+        rec = self._draft(self._analysis(issue_domain="HLK", issue_time_exempt="HLK test failure"))
+        self.assertTrue(self._time(rec)["value"].startswith(checklist.TIME_WAIVER_PREFIX))
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertFalse(self._time(res["draft"])["provided"])
+        self.assertEqual(res["draft"]["analysis"]["issue_time_exempt"], "")
+
+        back = recategorize.change_category(rec["draft_id"], "HLK")
+        self.assertTrue(self._time(back["draft"])["value"].startswith(checklist.TIME_WAIVER_PREFIX))
+
     def test_a_first_response_corrected_to_bsod_ticks_the_attached_dump(self):
         rec = self._draft(self._analysis(upload_names=["WRT_log.zip", "MEMORY.DMP"]))
 
@@ -423,6 +435,93 @@ class TestTheFailureTimeFollowsTheCategory(_StoreCase):
                 res = recategorize.change_category(rec["draft_id"], domain)
                 self.assertEqual((res["ok"], res["http_status"]), (False, 409))
                 self.assertIn("SKU15.zip", res["error"])
+
+
+class TestTheTimeAskFollowsTheCategory(_StoreCase):
+    """The reply asks for the failure time only when the category needs one
+    (PR #230 review): the case-info gaps follow the time waiver."""
+    TIME_ASK = "the exact date and time (with timezone) when the issue occurred"
+    DESC_ASK = "a clearer description of the issue"
+    TIME = {"item": "issue_time", "reason": "no failure time stated anywhere in the case"}
+    DESC = {"item": "issue_description", "reason": "unclear"}
+
+    def _items(self, draft):
+        return [m["item"] for m in draft["analysis"]["missing_info"]]
+
+    def test_a_category_without_a_time_stops_asking_for_it(self):
+        # A BSOD run without a dump asks for the dump, the info asks riding along.
+        rec = self._draft(self._analysis(mode="request_logs", issue_domain="BSOD", bsod_case=True,
+                                         log_request_reason="no_dump", bsod={"dumps": []},
+                                         upload_names=[], missing_info=[self.TIME, self.DESC]))
+        self.assertIn(self.TIME_ASK, rec["draft_plain"])
+
+        res = recategorize.change_category(rec["draft_id"], "HLK")
+
+        self.assertTrue(res["ok"], res.get("error"))
+        text = res["draft"]["draft_plain"]
+        self.assertNotIn(self.TIME_ASK, text)
+        self.assertIn(self.DESC_ASK, text)
+        self.assertIn("provided: not required — HLK test failure", text)
+        self.assertEqual(self._items(res["draft"]), ["issue_description"])
+        self.assertEqual([m["item"] for m in res["draft"]["analysis"]["missing_info_analysed"]],
+                         ["issue_time", "issue_description"])
+
+        back = recategorize.change_category(rec["draft_id"], "BSOD")
+        self.assertEqual(back["draft"]["draft_plain"], rec["draft_plain"])
+        self.assertEqual(self._items(back["draft"]), ["issue_time", "issue_description"])
+
+    def test_a_request_for_the_time_is_not_rewritten_without_it(self):
+        """A request_info draft is the run stopping to ask for the time: it
+        never opened the logs (a missing description alone does not stop it)."""
+        for missing in ([self.TIME], [self.TIME, self.DESC]):
+            with self.subTest(missing=[m["item"] for m in missing]):
+                rec = self._draft(self._analysis(mode="request_info", missing_info=missing))
+                before = self.store.get(rec["draft_id"])
+                self.ai.prompts.clear()
+
+                res = recategorize.change_category(rec["draft_id"], "HLK")
+
+                self.assertEqual((res["ok"], res["http_status"]), (False, 409))
+                self.assertIn("Run the case again", res["error"])
+                self.assertIn("nothing was changed", res["error"])
+                self.assertEqual(self.store.get(rec["draft_id"]), before)
+                self.assertEqual(self.ai.prompts, [])
+
+    def test_a_request_for_the_time_stays_when_the_category_needs_one(self):
+        rec = self._draft(self._analysis(mode="request_info", missing_info=[self.TIME]))
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertIn(self.TIME_ASK, res["draft"]["draft_plain"])
+        self.assertEqual(res["draft"]["mode"], "request_info")
+
+    def test_a_time_the_run_waived_is_asked_for_under_a_category_that_needs_it(self):
+        from services.handsfree.runner import _issue_time_exempt
+        reason = _issue_time_exempt("HLK")
+        retracted = {"gaps": [{"item": "issue_time", "action": "retracted", "reason": reason}]}
+        rec = self._draft(self._analysis(mode="request_logs", issue_domain="HLK",
+                                         issue_time_exempt=reason, time_decision=retracted))
+        self.assertNotIn(self.TIME_ASK, rec["draft_plain"])
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertTrue(res["ok"], res.get("error"))
+        self.assertIn(self.TIME_ASK, res["draft"]["draft_plain"])
+        self.assertEqual(self._items(res["draft"]), ["issue_time"])
+
+        back = recategorize.change_category(rec["draft_id"], "HLK")
+        self.assertEqual(back["draft"]["draft_plain"], rec["draft_plain"])
+        self.assertEqual(self._items(back["draft"]), [])
+
+    def test_a_time_the_case_never_lacked_is_not_asked_for(self):
+        rec = self._draft(self._analysis(mode="request_logs", issue_domain="HLK",
+                                         issue_time_exempt="HLK test failure"))
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN")
+
+        self.assertNotIn(self.TIME_ASK, res["draft"]["draft_plain"])
+        self.assertEqual(self._items(res["draft"]), [])
 
 
 class TestTheCorrectionIsRecordedWhenTheReplyIsPosted(_StoreCase):
@@ -861,6 +960,32 @@ class TestDraftUpdatesAreTransactions(_StoreCase):
         self.assertEqual(list(self.store.queue_dir.iterdir()), [])
 
 
+class TestABluetoothDraftUsesTheBluetoothChecklist(_StoreCase):
+    def _bt_draft(self):
+        return self._draft(self._analysis(
+            wifi_or_bt="bt", subject="Headset audio drops",
+            description="The Bluetooth headset audio drops every few minutes.",
+            issue_domain="Connection"))
+
+    def test_a_bluetooth_category_is_accepted_and_written_from_the_bt_checklist(self):
+        rec = self._bt_draft()
+
+        res = recategorize.change_category(rec["draft_id"], "Audio", "Lag", reviewer="Ann")
+
+        self.assertTrue(res["ok"] and res["changed"])
+        self.assertIn("=== Required Log (Audio — Lag) ===", res["draft"]["draft_plain"])
+        self.assertIn("WRT log (Preset = Hamal)",
+                      res["draft"]["analysis"]["domain_decision"]["required_logs"])
+
+    def test_a_wifi_only_category_is_refused_on_a_bluetooth_draft(self):
+        rec = self._bt_draft()
+
+        res = recategorize.change_category(rec["draft_id"], "WowLAN", reviewer="Ann")
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "unknown issue category: WowLAN")
+
+
 class TestChecklistPieces(unittest.TestCase):
     def _fills(self):
         return {"general_info": [{"item": "What is the reproduction rate?", "example": "",
@@ -918,6 +1043,15 @@ class TestCategoryRoutes(BaseTestCase):
         yellow = next(c for c in cats if c["name"] == "Yellow Bang")
         self.assertEqual((yellow["ask"], yellow["subcategories"]), (False, []))
         self.assertTrue(yellow["description"])
+
+    def test_a_bluetooth_draft_gets_the_bluetooth_categories(self):
+        resp = self.client.get("/handsfree/categories?radio=bt")
+
+        self.assertEqual(resp.status_code, 200)
+        names = [c["name"] for c in resp.get_json()["categories"]]
+        self.assertEqual(names, checklist.domain_names("bt"))
+        self.assertIn("Audio", names)
+        self.assertNotIn("OEM Tools", names)
 
     @patch(f"{ROUTES}._signed_in_name", return_value="Ann Reviewer")
     @patch(f"{RECAT}.change_category")

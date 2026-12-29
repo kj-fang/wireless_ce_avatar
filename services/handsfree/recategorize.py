@@ -25,7 +25,7 @@ from .bsod import _ARCHIVE_EXTS, _DUMP_NAME_RE, find_dump_attachments
 from .checklist import (FALLBACK_DOMAIN, _SUBCAT_ASK, build_fills, domain_subcategories,
                         load_checklist)
 from .composer import compose
-from .runner import ATTACHMENTS_LISTED, CaseAnalysis, _required_log_items
+from .runner import ATTACHMENTS_LISTED, CaseAnalysis, _issue_time_exempt, _required_log_items
 
 # The drafts that carry the category checklist (the first-response family).
 CATEGORY_MODES = ("first_response", "request_logs", "request_info")
@@ -36,13 +36,14 @@ REVIEWER_SOURCE = "reviewer"
 BSOD_DOMAIN = "BSOD"
 
 
-def categories() -> list:
+def categories(radio: str = "wifi") -> list:
     """The categories a reviewer can choose from, in checklist order:
     [{name, description, ask, subcategories: [{name, description}]}].
     `ask`: with no sub-category picked the reply asks the customer which one
-    applies (OEM Tools: which tool)."""
+    applies (OEM Tools: which tool). `radio` "bt" lists the Bluetooth
+    checklist's categories."""
     out = []
-    for name, dom in (load_checklist().get("domains") or {}).items():
+    for name, dom in (load_checklist(radio).get("domains") or {}).items():
         out.append({
             "name": name,
             "description": str(dom.get("description") or ""),
@@ -129,6 +130,37 @@ def _follow_category(analysis: CaseAnalysis, domain: str, analysed: str) -> str:
     return ""
 
 
+_ISSUE_TIME = "issue_time"
+
+
+def _asks_issue_time(missing: list) -> bool:
+    return any(isinstance(m, dict) and m.get("item") == _ISSUE_TIME for m in missing or [])
+
+
+def _missing_info_for(analysis: CaseAnalysis, analysed: list) -> list:
+    """The case-info gaps the reply asks for under the corrected category.
+
+    Starts from what the run found (`analysed`). The failure time is dropped
+    when this category needs none: an HLK / registry waiver, or a BSOD whose
+    crash dump is there. It is put back when the run had dropped it for a
+    waiver of its own category that this one does not have; the run records
+    that drop in time_decision["gaps"]. Order is kept, so going back to the
+    run's category writes the run's reply again."""
+    waived = bool(analysis.issue_time_exempt) or bool(
+        analysis.bsod_case and (analysis.bsod or {}).get("dumps")
+        and analysis.log_request_reason != "no_dump")
+    out = [dict(m) for m in analysed
+           if isinstance(m, dict) and not (waived and m.get("item") == _ISSUE_TIME)]
+    if waived or _asks_issue_time(out):
+        return out
+    retracted = any(isinstance(g, dict) and g.get("item") == _ISSUE_TIME
+                    and g.get("action") == "retracted"
+                    for g in (analysis.time_decision or {}).get("gaps") or [])
+    if retracted:
+        out.append({"item": _ISSUE_TIME, "reason": "no failure time stated anywhere in the case"})
+    return out
+
+
 def _domain_decision(analysis: CaseAnalysis, domain: str, subcategory: str,
                      change: dict) -> dict:
     """The run's category decision with the reviewer's correction on top:
@@ -144,7 +176,8 @@ def _domain_decision(analysis: CaseAnalysis, domain: str, subcategory: str,
     dd.update({"winner": domain, "winner_source": REVIEWER_SOURCE,
                "winner_label": "reviewer's correction",
                "subcategory_raw": subcategory,
-               "required_logs": _required_log_items(domain, subcategory),
+               "required_logs": _required_log_items(domain, subcategory,
+                                                   analysis.wifi_or_bt),
                "reviewer_change": dict(change)})
     return dd
 
@@ -169,9 +202,10 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
         return _refuse(f"this draft is already {rec.get('status')} — its text is not rewritten")
     domain = str(domain or "").strip()
     subcategory = str(subcategory or "").strip()
-    if domain not in (load_checklist().get("domains") or {}):
+    radio = str((rec.get("analysis") or {}).get("wifi_or_bt") or "")
+    if domain not in (load_checklist(radio).get("domains") or {}):
         return _refuse(f"unknown issue category: {domain or '(none)'}")
-    if subcategory and subcategory not in domain_subcategories(domain):
+    if subcategory and subcategory not in domain_subcategories(domain, radio):
         return _refuse(f"{domain} has no sub-category {subcategory!r}")
 
     analysis = _analysis_of(rec)
@@ -192,6 +226,21 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
     earlier_fills = analysis.checklist_fills or {}
     analysis.issue_domain = domain
     analysis.issue_subcategory = subcategory
+    analysis.issue_time_exempt = "" if analysis.bsod_case else _issue_time_exempt(
+        domain, analysis.subject, analysis.description, analysis.clean_description)
+    # The case-info gaps follow the category like the waiver does: the run's
+    # own list is kept on the draft, so that a second correction starts from
+    # it and not from the first one.
+    analysed_missing = list((rec.get("analysis") or {}).get("missing_info_analysed",
+                                                            analysis.missing_info) or [])
+    analysis.missing_info = _missing_info_for(analysis, analysed_missing)
+    if rec.get("mode") == "request_info" and not _asks_issue_time(analysis.missing_info):
+        # A request_info draft is the run stopping to ask for the failure
+        # time; it never opened the logs. Without that ask the run would have
+        # gone on to analyze them, which only a new run can do.
+        return _refuse(f"{domain} needs no failure time, so this case would not stop to ask for "
+                       "one: the analysis would go on to the logs. Run the case again to get "
+                       "its reply — nothing was changed", 409)
     from configs.global_configs import app_config
     analysis.checklist_fills = build_fills(
         analysis, llm=getattr(app_config, "llm_helper", None), general_from=earlier_fills)
@@ -225,6 +274,9 @@ def change_category(draft_id: str, domain: str, subcategory: str = "", *,
             "domain_decision": analysis.domain_decision,
             "log_request_reason": analysis.log_request_reason,
             "log_request_analysed": analysed_request,
+            "issue_time_exempt": analysis.issue_time_exempt,
+            "missing_info": analysis.missing_info,
+            "missing_info_analysed": analysed_missing,
         })
         update = {
             "draft_plain": draft["plain"], "draft_html": draft["html"],

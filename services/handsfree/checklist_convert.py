@@ -5,14 +5,21 @@ Stdlib-only (zipfile + ElementTree) so neither the converter nor the app
 needs openpyxl. Run whenever the team revs the checklist, commit the diff:
 
     python -m services.handsfree.checklist_convert "<path to checklist.xlsx>" \
-        [-o services/handsfree/checklist_data/debug_checklist.json]
+        [--radio wifi|bt] [-o <out.json>]
+
+--radio bt writes checklist_data/bt_debug_checklist.json from the
+"Intel_Windows_Bluetooth_SW_Issue_Debugging_Checklist" workbook and skips
+the Wi-Fi-only item policy (_apply_item_policy).
 
 The xlsx itself is NOT committed; services/handsfree/checklist_data/debug_checklist.json
 is the runtime source of truth (see services/handsfree/checklist.py).
 
 Sheet structure (verified against Rev1_0):
   * Main tab: "Step1" block rows = general-info questions (col B, example in
-    col D); "Step2" block rows = domain name (col B) + description (col C).
+    col D); "Step2" block rows = domain name (col B) + description (col C);
+    "Step3" block rows = log-capture rules (col B) -> "capture_rules".
+  * BT only: "Log Reference" tab (Log | Capture Tool | When / Notes | Used in
+    Tab(s)) -> "log_reference", rendered into BT request_logs drafts.
   * One tab per domain: sections delimited by col-A cells exactly equal to
     "Required Log" / "Required Info" / "Initial Triage"; items in col A with
     example hints in col C. "Check Items" header rows are skipped; preamble
@@ -88,10 +95,11 @@ def _load_sheets(path: str) -> list[tuple[str, list[dict]]]:
     return out
 
 
-def _parse_main(rows: list[dict]) -> tuple[list[dict], dict]:
-    """-> (general_info items, {domain_name: description})."""
+def _parse_main(rows: list[dict]) -> tuple[list[dict], dict, list[str]]:
+    """-> (general_info items, {domain_name: description}, Step-3 capture rules)."""
     general: list[dict] = []
     domains: dict = {}
+    rules: list[str] = []
     block = None
     for r in rows:
         a = r.get("A", "")
@@ -102,16 +110,41 @@ def _parse_main(rows: list[dict]) -> tuple[list[dict], dict]:
             block = "domains"
             continue
         if a.lower().startswith("step3"):
-            block = None
+            block = "rules"
             continue
         b = r.get("B", "")
+        if block == "rules":
+            # B = one rule ("General Rules" is the block title); a rule with no B
+            # sits in A (BT: "General Good Practice 1) ...").
+            rule = b or a
+            if rule and rule.lower() != "general rules":
+                rules.append(rule)
+            continue
         if not b or b.lower() == "check items":
             continue
         if block == "general":
             general.append({"item": b, "example": r.get("D", "")})
         elif block == "domains":
             domains[b] = r.get("C", "")
-    return general, domains
+    return general, domains, rules
+
+
+def _parse_log_reference(rows: list[dict]) -> list[dict]:
+    """BT 'Log Reference' tab: Log | Capture Tool | When / Notes | Used in Tab(s).
+    tabs ["*"] = any domain; "(optional)" / "(on request)" become flags."""
+    out: list[dict] = []
+    for r in rows:
+        log, tabs = r.get("A", ""), r.get("D", "")
+        if not log or not tabs or log.lower() == "log":
+            continue
+        low = tabs.lower()
+        names = re.sub(r"\((optional|on request)\)", "", tabs, flags=re.I)
+        names = [t.strip() for t in names.split(",") if t.strip()]
+        out.append({"log": log, "tool": r.get("B", ""), "when": r.get("C", ""),
+                    "tabs": ["*"] if names == ["Any"] else names,
+                    "optional": "(optional)" in low,
+                    "on_request": "(on request)" in low})
+    return out
 
 
 def _table_header(row: dict) -> Optional[dict]:
@@ -146,13 +179,19 @@ def _parse_domain(rows: list[dict]) -> dict:
     section = None
     cols: Optional[dict] = None              # set => sub-category table
     cur_subcat = ""
+    flat_example_col = "C"
     for r in rows:
         a = r.get("A", "")
+        if a.startswith("<<"):              # "<< Back to Main" navigation link
+            continue
         key = _SECTION_NAMES.get(a.lower()) if a else None
         if key:
-            section, cols, cur_subcat = key, None, ""
+            section, cols, cur_subcat, flat_example_col = key, None, "", "C"
             continue
         if a.lower() == "check items":
+            # BT tabs put a "Customer Feedback" column in C, pushing the hint to D.
+            flat_example_col = next((col for col, v in r.items()
+                                     if "example" in v.lower()), "C")
             continue
         header = _table_header(r)
         if header:
@@ -163,10 +202,18 @@ def _parse_domain(rows: list[dict]) -> dict:
                 d["notes"].append(a)
             continue
         if cols:
+            if a.lower().startswith("note:"):
+                d[section].append({"item": a, "example": "", "subcat": cur_subcat})
+                continue
             if a:                            # new sub-category
-                cur_subcat = a
-                d["subcategories"].setdefault(
-                    a, r.get(cols["desc"], "") if cols["desc"] else "")
+                desc = r.get(cols["desc"], "") if cols["desc"] else ""
+                name = a
+                # Same name, different description (BT PLDR: Core vs Product
+                # Reset) would merge two item lists — keep them apart.
+                if desc and d["subcategories"].get(name, desc) != desc:
+                    name = f"{a} ({desc})"
+                cur_subcat = name
+                d["subcategories"].setdefault(name, desc)
             item = r.get(cols["item"], "")
             if item:
                 d[section].append({
@@ -174,7 +221,7 @@ def _parse_domain(rows: list[dict]) -> dict:
                     "example": r.get(cols["example"], "") if cols["example"] else "",
                     "subcat": cur_subcat})
         elif a:
-            d[section].append({"item": a, "example": r.get("C", "")})
+            d[section].append({"item": a, "example": r.get(flat_example_col, "")})
     for k in ("notes", "subcategories"):
         if not d[k]:
             del d[k]
@@ -200,17 +247,17 @@ def _apply_item_policy(data: dict) -> dict:
     return data
 
 
-def convert(xlsx_path: str) -> dict:
+def convert(xlsx_path: str, radio: str = "wifi") -> dict:
     sheets = _load_sheets(xlsx_path)
     by_name = {name: rows for name, rows in sheets}
     if "Main" not in by_name:
         raise SystemExit("no 'Main' sheet — is this the debugging checklist?")
-    general, domain_desc = _parse_main(by_name["Main"])
+    general, domain_desc, capture_rules = _parse_main(by_name["Main"])
 
     revision = ""
-    m = re.search(r"Rev(\d+[_\.]\d+)", Path(xlsx_path).name)
+    m = re.search(r"Rev(\d+)[_\.p](\d+)", Path(xlsx_path).name)
     if m:
-        revision = "Rev" + m.group(1).replace(".", "_")
+        revision = f"Rev{m.group(1)}_{m.group(2)}"
 
     domains: dict = {}
     for name, rows in sheets:
@@ -226,20 +273,32 @@ def convert(xlsx_path: str) -> dict:
         parsed["description"] = desc
         domains[name] = parsed
 
-    return _apply_item_policy({"revision": revision,
-                               "generated_from": Path(xlsx_path).name,
-                               "general_info": general,
-                               "domains": domains})
+    data = {"revision": revision,
+            "generated_from": Path(xlsx_path).name,
+            "general_info": general,
+            "domains": domains}
+    # Customer log-capture guidance for request_logs drafts (BT workbook only so far).
+    if "Log Reference" in by_name:
+        data["log_reference"] = _parse_log_reference(by_name["Log Reference"])
+        data["capture_rules"] = capture_rules
+    # The sniffer / OS-log policy is a Wi-Fi CE decision; the BT checklist
+    # already marks its sniffer and MSFT-tracing items optional.
+    return _apply_item_policy(data) if radio == "wifi" else data
+
+
+_DEFAULT_OUT = {"wifi": "debug_checklist.json", "bt": "bt_debug_checklist.json"}
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("xlsx")
-    ap.add_argument("-o", "--out",
-                    default=str(Path(__file__).parent / "checklist_data" / "debug_checklist.json"))
+    ap.add_argument("--radio", choices=sorted(_DEFAULT_OUT), default="wifi")
+    ap.add_argument("-o", "--out", default=None,
+                    help="default: checklist_data/debug_checklist.json (wifi) or "
+                         "checklist_data/bt_debug_checklist.json (bt)")
     args = ap.parse_args(argv)
-    data = convert(args.xlsx)
-    out = Path(args.out)
+    data = convert(args.xlsx, radio=args.radio)
+    out = Path(args.out or Path(__file__).parent / "checklist_data" / _DEFAULT_OUT[args.radio])
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
                    encoding="utf-8")

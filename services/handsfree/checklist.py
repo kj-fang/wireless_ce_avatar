@@ -18,8 +18,10 @@ import re
 from pathlib import Path
 from typing import Callable, Optional
 
-_DATA_PATH = Path(__file__).parent / "checklist_data" / "debug_checklist.json"
-_cache: Optional[dict] = None
+_DATA_DIR = Path(__file__).parent / "checklist_data"
+_DATA_PATHS = {"wifi": _DATA_DIR / "debug_checklist.json",
+               "bt": _DATA_DIR / "bt_debug_checklist.json"}
+_cache: dict = {}
 
 FALLBACK_DOMAIN = "Others"
 
@@ -39,44 +41,76 @@ _DOMAIN_ALIASES = {
     "hang": "System Hang",
 }
 
+# Same role for the Bluetooth checklist tabs.
+_BT_DOMAIN_ALIASES = {
+    "a2dp": "Audio",
+    "hfp": "Audio",
+    "le audio": "Audio",
+    "headset": "Audio",
+    "speaker": "Audio",
+    "no sound": "Audio",
+    "choppy": "Audio",
+    "stutter": "Audio",
+    "coexistence": "Coex",
+    "connectivity": "Connection",
+    "pairing": "Connection",
+    "disconnect": "Connection",
+    "reconnect": "Connection",
+    "core reset": "PLDR",
+    "product reset": "PLDR",
+    "blue screen": "BSOD",
+    # "Yellow Bang" tab added in BT checklist Rev0p3.
+    "yb": "Yellow Bang",
+    "yb/lost": "Yellow Bang",
+    "device lost": "Yellow Bang",
+    "yellow mark": "Yellow Bang",
+}
 
-def load_checklist() -> dict:
-    global _cache
-    if _cache is None:
-        _cache = json.loads(_DATA_PATH.read_text(encoding="utf-8"))
-    return _cache
+
+def _radio(radio: Optional[str]) -> str:
+    """'bt' for a Bluetooth case, else 'wifi' (BSOD / unknown keep Wi-Fi)."""
+    return "bt" if str(radio or "").strip().lower() == "bt" else "wifi"
 
 
-def domain_names() -> list[str]:
-    return list(load_checklist()["domains"].keys())
+def load_checklist(radio: Optional[str] = "wifi") -> dict:
+    key = _radio(radio)
+    if key not in _cache:
+        _cache[key] = json.loads(_DATA_PATHS[key].read_text(encoding="utf-8"))
+    return _cache[key]
 
 
-def resolve_domain(name: str) -> str:
+def domain_names(radio: Optional[str] = "wifi") -> list[str]:
+    return list(load_checklist(radio)["domains"].keys())
+
+
+def resolve_domain(name: str, radio: Optional[str] = "wifi") -> str:
     """Map a free-form issue type / domain wording onto a checklist tab name.
     Unknown or empty -> FALLBACK_DOMAIN."""
     raw = re.sub(r"\s+", " ", str(name or "")).strip()
     if not raw:
         return FALLBACK_DOMAIN
     low = raw.lower()
-    domains = load_checklist()["domains"]
+    domains = load_checklist(radio)["domains"]
+    aliases = _BT_DOMAIN_ALIASES if _radio(radio) == "bt" else _DOMAIN_ALIASES
     for d in domains:
         if d.lower() == low:
             return d
-    if low in _DOMAIN_ALIASES:
-        return _DOMAIN_ALIASES[low]
+    if low in aliases:
+        return aliases[low]
     # substring match either way ("Connectivity issue" -> Connectivity)
     for d in domains:
         if d.lower() in low or low in d.lower():
             return d
-    for alias, d in _DOMAIN_ALIASES.items():
-        if alias in low:
+    for alias, d in aliases.items():
+        # "yb" sits inside ordinary words (keyboard, playback).
+        if (re.search(r"\byb\b", low) if alias == "yb" else alias in low):
             return d
     return FALLBACK_DOMAIN
 
 
-def domain_subcategories(domain: str) -> dict:
+def domain_subcategories(domain: str, radio: Optional[str] = "wifi") -> dict:
     """{name: description} for the domain's sub-categories ({} when flat)."""
-    dom = load_checklist()["domains"].get(domain) or {}
+    dom = load_checklist(radio)["domains"].get(domain) or {}
     return dict(dom.get("subcategories") or {})
 
 
@@ -87,23 +121,25 @@ def domain_subcategories(domain: str) -> dict:
 _SUBCAT_ASK = {"OEM Tools": "OEM tool"}
 
 
-def resolve_subcategory(domain: str, name: str = "", context_text: str = "") -> str:
+def resolve_subcategory(domain: str, name: str = "", context_text: str = "",
+                        radio: Optional[str] = "wifi") -> str:
     """Pick the applicable sub-category for a domain (e.g. Connectivity ->
     Connectivity/Scan/Roaming). Order: explicit name match -> keyword hit in
     the case text -> the sub-category named like the domain -> first one.
     Returns "" for domains without sub-categories, and for _SUBCAT_ASK
     domains when nothing matched (the reply then asks which one)."""
-    return resolve_subcategory_explained(domain, name, context_text)[0]
+    return resolve_subcategory_explained(domain, name, context_text, radio)[0]
 
 
 def resolve_subcategory_explained(domain: str, name: str = "",
-                                  context_text: str = "") -> tuple:
+                                  context_text: str = "",
+                                  radio: Optional[str] = "wifi") -> tuple:
     """resolve_subcategory plus HOW it decided (the live panel shows it):
     (sub, rule), rule one of "none" (domain has no sub-categories),
     "explicit" (the reader / IPS named it), "keyword:<word>" (found in the
     case text), "named_like_domain", "ask" (OEM Tools: nothing matched, the
     reply asks which tool), "first" (default)."""
-    subs = domain_subcategories(domain)
+    subs = domain_subcategories(domain, radio)
     if not subs:
         return "", "none"
 
@@ -142,12 +178,12 @@ def resolve_subcategory_explained(domain: str, name: str = "",
     return next(iter(subs)), "first"
 
 
-def subcategory_ask(domain: str, subcat: str) -> str:
+def subcategory_ask(domain: str, subcat: str, radio: Optional[str] = "wifi") -> str:
     """The 'which one?' question for a _SUBCAT_ASK domain whose sub-category
     could not be identified; "" otherwise."""
     if subcat or domain not in _SUBCAT_ASK:
         return ""
-    names = " / ".join(domain_subcategories(domain))
+    names = " / ".join(domain_subcategories(domain, radio))
     noun = _SUBCAT_ASK[domain]
     return (f"Which {noun} is the issue with ({names})? — please provide "
             f"(the required logs and verification steps differ per {noun})")
@@ -157,16 +193,52 @@ def _entry_in_subcat(entry: dict, subcat: str) -> bool:
     return entry.get("subcat") in (None, "", subcat)
 
 
+# archive_contents key -> the Log Reference entry it already satisfies.
+_HAVE_LOG = {"hlk": "hlk log"}
+
+
+def capture_guide_lines(domain: str, radio: Optional[str] = "wifi",
+                        have: Optional[dict] = None) -> list[str]:
+    """Customer-facing 'which logs, which tool' + capture rules for a
+    request_logs draft, from the checklist's Log Reference / Step-3 rules.
+    `have` = analysis.archive_contents: logs already attached are not asked
+    for again. [] when the checklist has no Log Reference (Wi-Fi today)."""
+    data = load_checklist(radio)
+    refs = data.get("log_reference") or []
+    if not refs:
+        return []
+    domain = resolve_domain(domain, radio)
+    attached = {_HAVE_LOG[k] for k, n in (have or {}).items() if n and k in _HAVE_LOG}
+    # Logs Intel asks for only later (e.g. Gacrux) stay out of a first request.
+    picked = [r for r in refs if not r.get("on_request")
+              and (domain in r.get("tabs", []) or "*" in r.get("tabs", []))]
+    lines: list[str] = []
+    if picked:
+        lines.append(f"Logs to collect for this {domain} issue:")
+    for r in picked:
+        if r["log"].lower() in attached:
+            lines.append(f"  - {r['log']} — already in the attached archive, "
+                         "no need to send it again.")
+            continue
+        tool = f" — capture tool: {r['tool']}" if r.get("tool") else ""
+        opt = " (optional)" if r.get("optional") else ""
+        lines.append(f"  - {r['log']}{opt}{tool}. {r.get('when', '')}".rstrip())
+    rules = data.get("capture_rules") or []
+    if rules:
+        lines += ["", "Log capture rules:"] + [f"  - {x}" for x in rules]
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # Pre-fill
 # ---------------------------------------------------------------------------
 
-def _blank_fills(domain: str, subcat: str = "") -> dict:
+def _blank_fills(domain: str, subcat: str = "", radio: Optional[str] = "wifi") -> dict:
     """{"general_info": [...], "required_log": [...], "required_info": [...]}
     where each entry is {"item", "example", "provided": False, "value": ""}.
     For sub-categorized domains only the chosen sub-category's items are
     included (entries without a subcat tag always are)."""
-    data = load_checklist()
+    data = load_checklist(radio)
     dom = data["domains"].get(domain) or data["domains"][FALLBACK_DOMAIN]
     out = {"general_info": [dict(e, provided=False, value="")
                             for e in data["general_info"]]}
@@ -182,6 +254,8 @@ _PLACEHOLDER_ANSWERS = {"na", "n/a", "none"}
 
 # Why a BSOD with a crash dump is not asked for the reproduction time.
 DUMP_TIME_WAIVER = "not required — the crash dump carries the crash time"
+# Start of every pipeline waiver of the reproduction time (BSOD dump, HLK, registry ...).
+TIME_WAIVER_PREFIX = "not required — "
 
 
 def deterministic_fills(analysis, fills: dict) -> None:
@@ -214,6 +288,18 @@ def deterministic_fills(analysis, fills: dict) -> None:
         if getattr(analysis, "bsod_case", False):
             mark("general_info", r"reproduction time|issue reproduction time",
                  DUMP_TIME_WAIVER)
+    # An HLK Studio package found in the archive (runner, BT branch) is the
+    # HLK log: capture_guide_lines already says it is attached, so the
+    # checklist must not ask for it again.
+    hlk = (getattr(analysis, "archive_contents", None) or {}).get("hlk")
+    if hlk:
+        mark("required_log", _HLK_ITEM_RE.pattern,
+             "Y (included): " + (f"{chosen} — " if chosen else "")
+             + f"{hlk} HLK test package{'s' if hlk != 1 else ''}")
+    exempt = str(getattr(analysis, "issue_time_exempt", "") or "")
+    if exempt:
+        mark("general_info", r"reproduction time|issue reproduction time",
+             TIME_WAIVER_PREFIX + exempt)
     # issue_times may be the runner's last-resort fallback to the attachment
     # upload time — that is not a customer-stated reproduction time. Domain
     # "exact time" questions (e.g. WowLAN wake-trigger time) are a different
@@ -254,7 +340,7 @@ def deterministic_fills(analysis, fills: dict) -> None:
 
 
 _FILL_PROMPT = """\
-You are reviewing an Intel Wi-Fi support case to pre-fill a debug checklist
+You are reviewing an Intel {product} support case to pre-fill a debug checklist
 for the customer. For EVERY numbered item below, decide whether the case
 content ALREADY answers it. Only mark provided=true when the case clearly
 states the answer; copy the answer concisely (<=160 chars). Do not guess.
@@ -274,6 +360,7 @@ List only the items that ARE provided.
 
 _WRT_ITEM_RE = re.compile(r"WRT Log|WPP driver log", re.IGNORECASE)
 _DUMP_ITEM_RE = re.compile(r"Kernel Dump|memory dump|minidump|crash dump", re.IGNORECASE)
+_HLK_ITEM_RE = re.compile(r"\bHLK log", re.IGNORECASE)
 _DRIVER_ITEM_RE = re.compile(r"latest driver release", re.IGNORECASE)
 _REGRESSION_ITEM_RE = re.compile(r"regression issue", re.IGNORECASE)
 # What the reply asks for while the regression item is open (fixed text,
@@ -285,7 +372,8 @@ REGRESSION_ASK = ("the last driver version on which the issue did NOT reproduce 
 def llm_fill(llm, fills: dict, case_material: str, *,
              lock_wrt_items: bool = False, lock_dump_items: bool = False,
              lock_driver_item: bool = False,
-             lock_regression_item: bool = False) -> str:
+             lock_regression_item: bool = False,
+             radio: Optional[str] = "wifi") -> str:
     """One LLM pass over the still-unfilled items. Mutates `fills`; any
     failure leaves items unfilled (the customer is simply asked again).
     Returns how the pass went: "done", "nothing_to_fill", "no_ai" (no AI
@@ -318,8 +406,9 @@ def llm_fill(llm, fills: dict, case_material: str, *,
     if llm is None:
         return "no_ai"
     items_block = "\n".join(f"{i + 1}. {e['item']}" for i, (_, e) in enumerate(todo))
-    prompt = _FILL_PROMPT.format(items_block=items_block,
-                                 case_block=case_material[:6000])
+    prompt = _FILL_PROMPT.format(
+        product="Bluetooth" if _radio(radio) == "bt" else "Wi-Fi",
+        items_block=items_block, case_block=case_material[:6000])
     try:
         from services.ace.roles import _extract_json  # noqa: F401 (heavy)
     except Exception:
@@ -352,11 +441,13 @@ def _carry_general_info(fills: dict, earlier: Optional[dict]) -> None:
     """Take over the General Info answers of an earlier fill of the SAME
     case. Those questions do not depend on the category, so a reply rewritten
     for another category keeps what was already established instead of
-    asking the AI again (and possibly answering differently). The one that
-    does depend on it, the BSOD's DUMP_TIME_WAIVER, is not taken over."""
+    asking the AI again (and possibly answering differently). The ones that
+    do depend on it, the reproduction-time waivers (BSOD dump, HLK,
+    registry), are not taken over."""
     known = {str(e.get("item")): e for e in ((earlier or {}).get("general_info") or [])
              if isinstance(e, dict) and e.get("provided") and e.get("value")
-             and e.get("value") != DUMP_TIME_WAIVER}
+             and e.get("value") != DUMP_TIME_WAIVER
+             and not str(e.get("value")).startswith(TIME_WAIVER_PREFIX)}
     for e in fills.get("general_info", []):
         old = known.get(str(e.get("item")))
         if old:
@@ -371,16 +462,18 @@ def build_fills(analysis, llm=None, general_from: Optional[dict] = None) -> dict
     general_from: an earlier fill of this case whose General Info answers are
     kept (recategorize: the reviewer changed the category)."""
     domain = getattr(analysis, "issue_domain", "") or FALLBACK_DOMAIN
+    radio = getattr(analysis, "wifi_or_bt", "")
     subcat, subcat_rule = resolve_subcategory_explained(
         domain, getattr(analysis, "issue_subcategory", ""),
         " ".join([str(getattr(analysis, "clean_description", "") or ""),
                   str(getattr(analysis, "description", "") or ""),
-                  str(getattr(analysis, "subject", "") or "")]))
+                  str(getattr(analysis, "subject", "") or "")]),
+        radio)
     try:
         analysis.issue_subcategory = subcat
     except Exception:
         pass
-    fills = _blank_fills(domain, subcat)
+    fills = _blank_fills(domain, subcat, radio)
     _carry_general_info(fills, general_from)
     deterministic_fills(analysis, fills)
     # The filled values post PUBLICLY, so the fill pass may only read what
@@ -402,7 +495,8 @@ def build_fills(analysis, llm=None, general_from: Optional[dict] = None) -> dict
         lock_driver_item=getattr(analysis, "driver_check", "") in ("outdated", "unknown"),
         # no passing version stated -> the text pass may not tick it
         lock_regression_item=not str(getattr(analysis, "last_good_version", "")
-                                     or "").strip())
+                                     or "").strip(),
+        radio=radio)
     try:
         analysis.checklist_decision = checklist_decision(analysis, fills, domain,
                                                          subcat, subcat_rule)
@@ -435,7 +529,7 @@ def checklist_decision(analysis, fills: dict, domain: str, subcat: str,
     except Exception:
         pass
     asks += [e["item"] for e in req_logs if not e["provided"]]
-    ask_which = subcategory_ask(domain, subcat)
+    ask_which = subcategory_ask(domain, subcat, getattr(analysis, "wifi_or_bt", ""))
     if ask_which:
         asks.append(ask_which)
     check = getattr(analysis, "driver_check", "")
@@ -483,9 +577,10 @@ def _render_entries(entries: list[dict]) -> list[str]:
     return checked + unchecked + notes
 
 
-def render_checklist_body(domain: str, fills: dict, subcat: str = "") -> list[str]:
+def render_checklist_body(domain: str, fills: dict, subcat: str = "",
+                          radio: Optional[str] = "wifi") -> list[str]:
     """The checklist sections shared by first_response and the request modes."""
-    data = load_checklist()
+    data = load_checklist(radio)
     dom = data["domains"].get(domain) or data["domains"][FALLBACK_DOMAIN]
     label = f"{domain} — {subcat}" if subcat and subcat != domain else domain
     parts: list[str] = []
@@ -495,7 +590,7 @@ def render_checklist_body(domain: str, fills: dict, subcat: str = "") -> list[st
         parts += ["", f"=== Required Log ({label}) ==="]
         parts += _render_entries(fills["required_log"])
     info_lines = _render_entries(fills.get("required_info", []))
-    ask = subcategory_ask(domain, subcat)
+    ask = subcategory_ask(domain, subcat, radio)
     if ask:
         info_lines.insert(0, f"  [ ] {ask}")
     if info_lines:
@@ -512,7 +607,8 @@ def render_checklist_body(domain: str, fills: dict, subcat: str = "") -> list[st
 
 def render_first_response(analysis, fills: dict) -> list[str]:
     domain = getattr(analysis, "issue_domain", "") or FALLBACK_DOMAIN
-    data = load_checklist()
+    radio = getattr(analysis, "wifi_or_bt", "")
+    data = load_checklist(radio)
     desc = (data["domains"].get(domain) or {}).get("description", "")
     subject = getattr(analysis, "subject", "") or ""
     parts = [
@@ -529,7 +625,7 @@ def render_first_response(analysis, fills: dict) -> list[str]:
         "",
     ]
     parts += render_checklist_body(domain, fills,
-                                   getattr(analysis, "issue_subcategory", ""))
+                                   getattr(analysis, "issue_subcategory", ""), radio)
     # Latest-driver ask (composer owns the customer-facing wording; the
     # request_* drafts use the same lines).
     from .composer import latest_driver_lines

@@ -8,7 +8,7 @@ Replays the full avatar user journey without the web UI:
     → issue-time organization → agentic root-cause analysis (one run per
       detected incident time, like the UI's multi-time chaining)
 
-Design notes:
+Design notes: ....
   * Every stage records a StageStatus so the review UI can show exactly how
     far a case got and why it stopped.
   * No usable log ⇒ mode="triage_only": the description-level triage
@@ -191,6 +191,42 @@ _ENV_REPRO_KEY_RE = re.compile(r"(?i)steps to reproduce|repro")
 _ENV_BRIEF_KEY_RE = re.compile(
     r"(?i)platform|found in build|operating system|frequency|tested hardware|computer model")
 
+# Issue-time exemption list (Wi-Fi and BT): issues judged on a test verdict or
+# a static setting, not on a moment in a log, never wait for an issue time.
+# Debug-checklist domains (both checklists have an "HLK" tab):
+_ISSUE_TIME_EXEMPT_DOMAINS = {"HLK": "HLK test failure: the failing job's log is the evidence"}
+# Case-text patterns (subject / description) -> reason:
+_ISSUE_TIME_EXEMPT_TEXT = [
+    (re.compile(r"(?i)\bregistry\b|\bregedit\b|\breg(?:istry)?[ _-]?(?:value|key)\b|\bHKLM\\|\bHKEY_"),
+     "registry value issue: a static setting, not a moment in a log"),
+]
+
+
+def _issue_time_exempt(issue_domain: str, *texts: str) -> str:
+    """Reason this case needs no issue time, or "" when it does."""
+    if issue_domain in _ISSUE_TIME_EXEMPT_DOMAINS:
+        return _ISSUE_TIME_EXEMPT_DOMAINS[issue_domain]
+    blob = " ".join(str(t or "") for t in texts)
+    return next((reason for rx, reason in _ISSUE_TIME_EXEMPT_TEXT if rx.search(blob)), "")
+
+
+# Case-text keywords that suggest a Wi-Fi / Bluetooth issue (used only to hint
+# that an unsupported IPS subcategory may be misfiled; never to analyze).
+_WIRELESS_TEXT_HINTS = (
+    ("Bluetooth", re.compile(r"(?i)bluetooth|\bbt\b|\ba2dp\b|\bhfp\b|le audio|ibtpci|ibtusb")),
+    ("Wi-Fi", re.compile(r"(?i)wi-?fi|\bwlan\b|802\.11|netwaw|netwtw")),
+)
+
+
+def _looks_wireless(*texts: str) -> str:
+    """'Bluetooth', 'Wi-Fi', 'Bluetooth / Wi-Fi' or '' from the case text."""
+    blob = " ".join(str(t or "") for t in texts)
+    return " / ".join(label for label, rx in _WIRELESS_TEXT_HINTS if rx.search(blob))
+
+
+# HLK Studio packages (01038105 held "BT Audio fail.hlkp").
+_HLK_PACKAGE_EXTS = {".hlkx", ".hlkp"}
+
 
 def _classify_wireless_domain(subcategory: str) -> str:
     """Return wifi/bt only when the IPS subcategory explicitly identifies it."""
@@ -284,7 +320,8 @@ _DOMAIN_SOURCE_LABELS = {"reader": "reader of the IPS thread",
                          "fallback": "fallback"}
 
 
-def _explain_domain(reader_domain: str, subcategory: str, issue_type: str) -> dict:
+def _explain_domain(reader_domain: str, subcategory: str, issue_type: str,
+                    radio: str = "wifi") -> dict:
     """_resolve_issue_domain, with its working shown: every candidate in
     priority order, its resolved domain, and which one won."""
     from .checklist import FALLBACK_DOMAIN, resolve_domain
@@ -292,7 +329,7 @@ def _explain_domain(reader_domain: str, subcategory: str, issue_type: str) -> di
     for source, raw in (("reader", reader_domain), ("ips_subcategory", subcategory),
                         ("triage", issue_type)):
         raw = str(raw or "").strip()
-        resolved = resolve_domain(raw) if raw else ""
+        resolved = resolve_domain(raw, radio) if raw else ""
         cands.append({"source": source, "label": _DOMAIN_SOURCE_LABELS[source],
                       "raw": raw, "resolved": resolved,
                       "specific": bool(resolved and resolved != FALLBACK_DOMAIN)})
@@ -303,12 +340,12 @@ def _explain_domain(reader_domain: str, subcategory: str, issue_type: str) -> di
             "winner_label": _DOMAIN_SOURCE_LABELS[winner["source"] if winner else "fallback"]}
 
 
-def _required_log_items(domain: str, subcat: str = "") -> list:
+def _required_log_items(domain: str, subcat: str = "", radio: str = "wifi") -> list:
     """The domain's required-log items (names) from the debug checklist,
     narrowed to the sub-category when one is known."""
     try:
         from .checklist import load_checklist, _entry_in_subcat
-        dom = (load_checklist().get("domains") or {}).get(domain) or {}
+        dom = (load_checklist(radio).get("domains") or {}).get(domain) or {}
         subs = list((dom.get("subcategories") or {}).keys())
         sub = subcat if subcat in subs else ""
         return [str(e.get("item") or "") for e in dom.get("required_log", [])
@@ -318,15 +355,15 @@ def _required_log_items(domain: str, subcat: str = "") -> list:
 
 
 def _resolve_issue_domain(reader_domain: str, subcategory: str,
-                          issue_type: str) -> str:
+                          issue_type: str, radio: str = "wifi") -> str:
     """Debug-checklist domain with graceful fallbacks: the reader's informed
     pick wins, but a fallback 'Others' never shadows a specific domain from
     the IPS subcategory (customer-selected, e.g. 'OEM Tools') or the triage
     issue type."""
     from .checklist import FALLBACK_DOMAIN, resolve_domain
     for cand in (reader_domain,
-                 resolve_domain(subcategory) if subcategory else "",
-                 resolve_domain(issue_type) if issue_type else ""):
+                 resolve_domain(subcategory, radio) if subcategory else "",
+                 resolve_domain(issue_type, radio) if issue_type else ""):
         if cand and cand != FALLBACK_DOMAIN:
             return cand
     return FALLBACK_DOMAIN
@@ -460,7 +497,7 @@ class CaseAnalysis:
     ok: bool = False
     mode: str = ""                   # full | triage_only | unsupported | error |
                                      # request_logs | request_info | first_response |
-                                     # waiting_customer | question
+                                     # waiting_customer | question | resolved
     subject: str = ""
     description: str = ""
     clean_description: str = ""
@@ -494,7 +531,7 @@ class CaseAnalysis:
     issue_domain: str = ""                             # debug-checklist domain (tab name)
     issue_subcategory: str = ""                        # checklist sub-category (e.g. Roaming)
     log_request_reason: str = ""                       # request_logs wording: no_archive |
-                                                       #   no_wrt_inside | unreadable_archive |
+                                                       #   no_wrt_inside | no_bt_inside | unreadable_archive |
                                                        #   log_not_covering | no_dump (BSOD)
     upload_names: Optional[list] = None                # every upload of the case (never cut);
                                                        #   None: a draft from before it was kept
@@ -516,6 +553,10 @@ class CaseAnalysis:
                                                        #   this case (later rounds skip it)
     bsod_case: bool = False                            # BSOD issue: the crash dump replaces
                                                        #   the issue time (no WRT pipeline)
+    issue_time_exempt: str = ""                        # why no issue time is needed (HLK,
+                                                       #   registry ...); "" = needed
+    subcategory_hint: str = ""                         # subcategory not Wi-Fi/BT but the text
+                                                       #   is: ask CFE/customer to correct it
     bsod: dict = field(default_factory=dict)           # dumps, dumps_path, email, submitted,
                                                        #   status/detail, skipped, previous
     # The driver the failure was seen on vs the latest released driver
@@ -1007,9 +1048,33 @@ class HandsfreeRunner:
                                      analysis.description)
         # BSOD cases go to the BSOD branch whatever their subcategory says.
         if not analysis.wifi_or_bt and not bsod_hint:
+            # Misfiled wireless case (e.g. 00983386: a Bluetooth issue filed as
+            # "Ethernet/Wired LAN"): analyze it by the radio its text names, and
+            # ask (in the draft) to correct the subcategory.
+            looks = _looks_wireless(analysis.subject, analysis.description)
+            if looks in ("Wi-Fi", "Bluetooth"):
+                analysis.wifi_or_bt = "wifi" if looks == "Wi-Fi" else "bt"
+                # CaseService's legacy guess may say otherwise; later stages read the context too.
+                case_ctx.wifi_or_bt = analysis.wifi_or_bt
+                analysis.subcategory_hint = (
+                    f"*** IPS SUBCATEGORY MISMATCH — CFE / customer, please update ***\n"
+                    f"This case is filed under IPS subcategory "
+                    f"\"{analysis.subcategory or '(empty)'}\", but it reads like a {looks} "
+                    f"issue and was analyzed as one. Please update the IPS subcategory "
+                    f"to {looks}.")
+                self.progress("fetch_case", f"subcategory {analysis.subcategory!r} is not "
+                              f"Wi-Fi/BT; case text reads like {looks} — continuing as "
+                              f"{analysis.wifi_or_bt}")
+        if not analysis.wifi_or_bt and not bsod_hint:
             analysis.mode = "unsupported"
             analysis.error = (f"unsupported IPS subcategory: "
                               f"{analysis.subcategory or '(empty)'}")
+            # Text names both radios: too ambiguous to pick one, so only hint.
+            if looks:
+                analysis.subcategory_hint = (
+                    f"the case reads like a {looks} issue — if so, please correct "
+                    "the IPS subcategory (Wi-Fi or Bluetooth) so Beacon can analyze it")
+                analysis.error += f" — {analysis.subcategory_hint}"
             self.progress("fetch_case", analysis.error)
             return analysis
 
@@ -1048,19 +1113,23 @@ class HandsfreeRunner:
             prompt_path = CaseService.load_case_summary_prompt(
                 analysis.wifi_or_bt or str(case_ctx.wifi_or_bt or "bt"))
             ctx_dict = case_ctx.to_dict()
-            triage = llm.analyze_desc(prompt_path, ctx_dict)
+            triage = llm.analyze_desc(prompt_path, ctx_dict, radio=analysis.wifi_or_bt)
             if isinstance(triage, dict):
                 analysis.triage = triage
                 analysis.classification = triage.get("Classification") or {}
                 analysis.issue_type = analysis.classification.get("issue_type", "") or ""
+            if not analysis.triage:
+                # analyze_desc swallows LLM errors ({} / raw text): surface it in the stage table.
+                raise RuntimeError("LLM gave no usable triage answer (see the log for the API error)")
 
         # Provisional checklist domain before any early exit (the reader can
         # upgrade it later): IPS subcategory is customer-selected and often
         # exact; BT-gated cases MUST get their domain here or the
         # first-response checklist falls to Others.
         analysis.issue_domain = _resolve_issue_domain(
-            "", analysis.subcategory, analysis.issue_type)
-        analysis.domain_decision = _explain_domain("", analysis.subcategory, analysis.issue_type)
+            "", analysis.subcategory, analysis.issue_type, analysis.wifi_or_bt)
+        analysis.domain_decision = _explain_domain("", analysis.subcategory, analysis.issue_type,
+                                                   analysis.wifi_or_bt)
         analysis.domain_decision["provisional"] = analysis.issue_domain
 
         # -- 2b. images embedded in comments (screenshots) ----------------------
@@ -1135,6 +1204,7 @@ class HandsfreeRunner:
                     failure=reader_failure,
                     images=pictures,
                     image_use=image_use,
+                    radio=analysis.wifi_or_bt,
                 )
                 if reader or attempt == 2:
                     break
@@ -1195,6 +1265,10 @@ class HandsfreeRunner:
                         "read_case_history",
                         f"next action [{analysis.action_owner or 'owner unknown'}]: "
                         f"{analysis.next_action}")
+            else:
+                # read_case_history returns None on any LLM / JSON failure.
+                raise RuntimeError("LLM gave no usable case-reader answer: "
+                                   + str(reader_failure.get("error") or "no answer")[:300])
 
         if not reader:
             # The reader is what finds the issue time and the log to decode.
@@ -1220,7 +1294,7 @@ class HandsfreeRunner:
         # (a reader "Others" never shadows a specific subcategory domain).
         analysis.issue_domain = _resolve_issue_domain(
             (analysis.case_reader or {}).get("issue_domain") or "",
-            analysis.subcategory, analysis.issue_type)
+            analysis.subcategory, analysis.issue_type, analysis.wifi_or_bt)
         # Sub-category (Connectivity -> Connectivity/Scan/Roaming, P2P ->
         # Connectivity/Performance): reader's raw pick, normalized/fallback-
         # resolved inside checklist.build_fills at compose time.
@@ -1229,17 +1303,30 @@ class HandsfreeRunner:
         provisional = (analysis.domain_decision or {}).get("provisional", "")
         analysis.domain_decision = _explain_domain(
             (analysis.case_reader or {}).get("issue_domain") or "",
-            analysis.subcategory, analysis.issue_type)
+            analysis.subcategory, analysis.issue_type, analysis.wifi_or_bt)
         analysis.domain_decision.update({
             "provisional": provisional,
             "subcategory_raw": analysis.issue_subcategory,
             "required_logs": _required_log_items(analysis.issue_domain,
-                                                 analysis.issue_subcategory)})
+                                                 analysis.issue_subcategory,
+                                                 analysis.wifi_or_bt)})
         self.progress("read_case_history",
                       f"issue category: {analysis.issue_domain} "
                       f"(from the {analysis.domain_decision['winner_label']})"
                       + (f", sub-category {analysis.issue_subcategory}"
                          if analysis.issue_subcategory else ""))
+
+        if (analysis.case_reader or {}).get("case_status") == "resolved":
+            with self._stage(analysis, "check_case_info"):
+                self.progress("check_case_info",
+                              "thread reports the case resolved — analysis and "
+                              f"requests skipped ({analysis.next_action})")
+            analysis.mode = "resolved"
+            analysis.ok = True
+            analysis.error = ("thread reports the case resolved — analysis and "
+                              "request replies skipped")
+            return analysis
+
         # -- question gate ------------------------------------------------------
         # Category work above is done, so a question case now has the same
         # triage / issue_domain / case_reader fields as a debug case. The
@@ -1368,6 +1455,18 @@ class HandsfreeRunner:
                                   "BSOD case with dump upload(s) "
                                   f"{', '.join(str(i[0]) for i in dump_items)} — "
                                   "issue time not required, gap retracted")
+            if not analysis.bsod_case:
+                analysis.issue_time_exempt = _issue_time_exempt(
+                    analysis.issue_domain, analysis.subject, analysis.description,
+                    analysis.clean_description)
+                if (analysis.issue_time_exempt
+                        and any(m.get("item") == "issue_time" for m in missing)):
+                    missing = [m for m in missing if m.get("item") != "issue_time"]
+                    gaps.append({"item": "issue_time", "action": "retracted",
+                                 "reason": analysis.issue_time_exempt})
+                    self.progress("check_case_info",
+                                  f"issue time not required ({analysis.issue_time_exempt}) "
+                                  "— gap retracted")
             analysis.missing_info = missing
             td["gate"] = ("request_info" if any(m.get("item") == "issue_time" for m in missing)
                           and not analysis.bsod_case else "ok")
@@ -1568,6 +1667,7 @@ class HandsfreeRunner:
         # BT classification mirrors Avatar's local-upload rule: an extracted
         # ibtpci-*.etl or ibtusb-*.etl is returned in bt_files.
         if analysis.wifi_or_bt == "bt":
+            extracted = False
             with self._stage(analysis, "check_bt_log"):
                 analysis.bt_case_valid = bool(bt_files)
                 if bt_files:
@@ -1578,10 +1678,43 @@ class HandsfreeRunner:
                     self.progress("check_bt_log",
                                   f"'{analysis.chosen_attachment}' contains no "
                                   "recognized BT ETL (ibtpci-/ibtusb-)")
-            if not analysis.bt_case_valid:
+                # An HLK package already in the archive is not asked for again.
+                extract_dir = (Path(case_ctx.case_download_dir)
+                               / Path(downloaded[0][0]).stem.replace(" ", "_"))
+                files = ([p for p in extract_dir.rglob("*") if p.is_file()]
+                         if extract_dir.is_dir() else [])
+                if not bt_files:
+                    # decompose swallows extraction errors (corrupt, password-protected or
+                    # partly extracted archives), so check every archive it unpacked.
+                    from utils.attachment_decompose import _unpacked_state, find_compressed_files
+                    archives = [downloaded[0][0]] + [
+                        a for a in find_compressed_files(str(extract_dir))
+                        if "history" not in os.path.abspath(a).lower()]
+                    unverified = [Path(a).name for a in archives
+                                  if not _unpacked_state(a, str(extract_dir))[0]]
+                    extracted = not unverified
+                    if unverified:
+                        self.progress("check_bt_log",
+                                      "archive(s) not fully extracted: " + ", ".join(unverified))
+                hlk = [p for p in files if p.suffix.lower() in _HLK_PACKAGE_EXTS]
+                if hlk:
+                    analysis.archive_contents["hlk"] = len(hlk)
+                    analysis.pick_decision["contents"] = dict(analysis.archive_contents)
+                    self.progress("check_bt_log", f"HLK package(s) found: {len(hlk)}")
+            if not analysis.bt_case_valid and not extracted:
+                # Contents unverified: a public "no BT trace inside" reply would be wrong.
                 analysis.mode = "triage_only"
                 analysis.ok = bool(analysis.triage)
-                analysis.error = "BT case archive contains no recognized BT ETL"
+                analysis.error = "attachment decompose failed"
+                return analysis
+            if not analysis.bt_case_valid:
+                # Same policy as Wi-Fi's no_wrt_inside: ask the customer for the
+                # BT logs (01038105: HLK archive with no BT ETL used to stop at triage_only).
+                analysis.mode = "request_logs"
+                analysis.log_request_reason = "no_bt_inside"
+                analysis.ok = True
+                analysis.error = (f"attachment '{analysis.chosen_attachment}' contains no "
+                                  "BT driver ETL (ibtpci-/ibtusb-) — drafted a request-logs reply")
                 return analysis
 
         if analysis.wifi_or_bt == "wifi":
@@ -2653,17 +2786,20 @@ class HandsfreeRunner:
 
     def _build_agent(self, domain: str = "wifi"):
         """Fresh agent per case; borrows client/model/skills (and the ACE
-        runner, so learned playbooks apply) from the boot-time base agent."""
+        runner, so learned playbooks apply) from the boot-time base agent
+        of the same radio."""
         from configs.global_configs import app_config
         from services.chatbot.engine.system import WifiLogAgentSystem
 
-        base = getattr(app_config, "log_chatbot_agent", None)
-        llm = app_config.llm_helper
-        skills = getattr(base, "skills", None) or getattr(llm, "skills", None) or {}
+        wifi_base = getattr(app_config, "log_chatbot_agent", None)
+        base = wifi_base
         agent_cls = WifiLogAgentSystem
         if domain == "bt":
             from services.chatbot.engine.bluetooth import BtLogAgentSystem
             agent_cls = BtLogAgentSystem
+            base = getattr(app_config, "bt_chatbot_agent", None) or wifi_base
+        llm = app_config.llm_helper
+        skills = getattr(base, "skills", None) or getattr(llm, "skills", None) or {}
         agent = agent_cls(client=llm.client,
                           model=getattr(llm, "model", "gpt-4.1"),
                           skills=skills)

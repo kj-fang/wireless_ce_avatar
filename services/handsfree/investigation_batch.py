@@ -360,8 +360,8 @@ def compose_combined_reply(items: list[dict], skipped_old: list[str]) -> str:
     parts = []
     for item in items:
         reply = str(item.get("reply") or "").strip()
-        body = reply if reply and not item.get("failed") else (
-            "We could not complete this analysis yet. A technical reviewer will follow up.")
+        body = reply if reply and not item.get("failed") and item.get("status") != "BLOCKED" else (
+            "We could not reach a technical conclusion for this request yet. Further technical review is needed.")
         parts.append(f"Regarding \"{_short(item.get('quote'))}\":\n{body}")
     if skipped_old:
         parts.append("These earlier requests were not analyzed in this round: "

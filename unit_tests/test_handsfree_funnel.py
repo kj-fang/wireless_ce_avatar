@@ -68,6 +68,13 @@ class TestHandsfreeEventWriters(unittest.TestCase):
         _settle()
         return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(self.events_dir.rglob("*.json"))]
 
+    def test_processed_can_write_to_a_separate_robot_root(self):
+        robot_root = self.tmp / "robot"
+        gather.record_handsfree_event("processed", draft_id="robot-case", root_override=str(robot_root))
+        _settle()
+        self.assertEqual(self._records(), [])
+        self.assertEqual(len(list((gather._mode_root(robot_root) / "handsfree_events").rglob("*.json"))), 1)
+
     def test_processed_is_one_record_per_draft(self):
         """A repeated `processed` report of one draft stays one file."""
         for _ in range(2):

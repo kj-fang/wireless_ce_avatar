@@ -60,6 +60,7 @@ class TestHandsfreeBlueprintStructure(BaseTestCase):
         self.assertEqual(handsfree_bp.url_prefix, "/handsfree")
         self.assertEqual(set(rules), {
             "/handsfree/", "/handsfree/check_now", "/handsfree/run_case", "/handsfree/status",
+            "/handsfree/analysis_mode",
             "/handsfree/queue", "/handsfree/queue/<draft_id>", "/handsfree/queue/<draft_id>/approve",
             "/handsfree/queue/<draft_id>/reject", "/handsfree/config", "/handsfree/discover_fields",
             "/handsfree/auto", "/handsfree/auto/run_now", "/handsfree/list_views",

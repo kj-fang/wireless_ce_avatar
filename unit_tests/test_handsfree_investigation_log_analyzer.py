@@ -71,6 +71,24 @@ class TestInvestigationLogAnalyzer(unittest.TestCase):
         self.assertEqual(output.finding.observations[0].source_location.line_start, 1)
         self.assertEqual(len(calls), 2)
 
+    def test_beacon_prompt_states_filtered_excerpt_cannot_prove_absence(self):
+        state = make_state().model_copy(update={"status": "INVESTIGATING"})
+        state, handoff = begin_log_analysis(state, "filtered log", source_reference="manual/log",
+                                            analysis_objective="Review P2P")
+        llm = SimpleNamespace(model="test-model", client=SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: None))))
+        captured = {}
+        def factory(scoped_llm, path, skills):
+            return SimpleNamespace(
+                prime_with_context=lambda **kwargs: None,
+                chat=lambda message, max_steps: (captured.update({"message": message}) or {
+                    "type": "report", "data": {"markdown_summary": "P2P evidence"}, "key_log_rows": []
+                }),
+            )
+        analyze_with_beacon_agent("filtered log", handoff, state, llm, agent_factory=factory)
+        self.assertIn("Skill keyword filtering", captured["message"])
+        self.assertIn("does not prove", captured["message"])
+
     def test_agent_report_without_verifiable_source_is_partial(self):
         state = make_state().model_copy(update={"status": "INVESTIGATING"})
         state, handoff = begin_log_analysis(state, "original log", source_reference="manual/log", analysis_objective="Review")

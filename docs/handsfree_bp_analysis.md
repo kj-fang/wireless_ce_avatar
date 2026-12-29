@@ -9,6 +9,14 @@
 
 The `handsfree` blueprint (`url_prefix="/handsfree"`) is the control panel for the "Handsfree Replyer": it starts unattended analysis runs over a case owner's open IPS cases (`/check_now`) or a single case (`/run_case`), exposes run status, and manages a review queue of AI-drafted case comments stored by `HandsfreeStore` under `<avatarfiles_dir>/handsfree`. Posting to IPS happens **only** through the explicit `POST /queue/<id>/approve` endpoint (and is disabled entirely when the `dry_run` config flag is set, enforced in the orchestrator). The routes themselves are a thin JSON layer; analysis happens in background threads inside `services.handsfree`.
 
+## Local Robot Test Mode
+
+The server page's analysis-mode button switches between normal Handsfree and the isolated Robot investigation. It refuses to switch while a Handsfree run or Robot investigation is active. Both modes use the existing Handsfree queue; queued cases use the selected mode when they start. The choice persists on this PC.
+
+Robot mode is for testing only: it accepts comments from any author and skips normal Handsfree analysis. Its settings are saved in `<avatarfiles_dir>/handsfree_analysis_mode.json` after the first switch. Edit the `paths` entries there to change the Robot-only `handsfree`, `gather`, and `investigation` folders. Robot case downloads and processing events use `gather`, its ledger, scan state and screenshot descriptions use `handsfree/robot_mode`, and investigation state and replay use `investigation`. Normal Handsfree keeps its existing paths and scan state. Do not use this test mode for real cases.
+
+Start the separate Robot replay page with `.\intel_ava\Scripts\python.exe tools\investigation_web_local.py`. It reads the same investigation path; restart the replay page after changing that path. The mode button does not start the replay page.
+
 > **Branch-specific — IPS "Environment Details" (`env_detail`):** on this branch the handsfree reader path ingests the IPS Environment Details Q&A form (`CaseContext.env_detail`, commit 5c1658d9). `HandsfreeRunner.analyze_case` copies it into `CaseAnalysis.env_detail`, `read_case_history(..., env_detail=…)` renders it via `_format_env_detail` into the reader prompt's `{env_block}`, `_env_repro_steps` retracts a reader-flagged "repro steps missing" gap when the form's *Steps to reproduce* answer is filled, and `_env_brief` builds the compact platform summary given to the agent. None of this is visible in the route code, so the test module adds a `TestHandsfreeEnvDetail` class exercising these pure helpers directly.
 
 ## All Routes (11 endpoints)

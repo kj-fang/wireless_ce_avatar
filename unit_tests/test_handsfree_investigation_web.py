@@ -35,6 +35,35 @@ class TestInvestigationWeb(unittest.TestCase):
         response = self.client.post("/run", json={"comment": "Hello"}, headers={"X-Demo-Token": self.token})
         self.assertEqual(response.status_code, 404)
 
+    def test_the_page_separates_customer_and_internal_drafts(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn("Customer draft", page)
+        self.assertIn('id="result"', page)
+        self.assertIn('id="reviewer-details" hidden', page)
+        self.assertIn("Full reviewer draft (internal only)", page)
+        self.assertIn('id="reviewer-result"', page)
+
+    def test_replay_preserves_separate_customer_and_reviewer_drafts(self):
+        import tempfile
+        from services.handsfree.investigation_parallel import save_replay
+        from services.handsfree.investigation_store import InvestigationStore
+        from unit_tests.test_handsfree_investigation_store import make_state
+        with tempfile.TemporaryDirectory() as root, \
+                patch.dict(os.environ, {"AVATAR_INVESTIGATION_DIR": root}), \
+                patch("services.handsfree.investigation_web.REPLAY_STEP_DELAY_S", 0):
+            InvestigationStore(root).save(make_state("01090001"), expected_revision=None)
+            save_replay(root, "01090001", [], {
+                "combined_customer_reply": "Customer-safe answer",
+                "reviewer_draft": "Customer-safe answer\nInternal log findings",
+                "state": {"status": "BLOCKED", "usage_calls": []},
+            })
+            response = self.client.post("/replay", json={"case_nbr": "01090001"},
+                                        headers={"X-Demo-Token": self.token})
+            events = [json.loads(line) for line in response.get_data(as_text=True).splitlines()]
+        result = next(event["result"] for event in events if event["type"] == "result")
+        self.assertEqual(result["combined_customer_reply"], "Customer-safe answer")
+        self.assertIn("Internal log findings", result["reviewer_draft"])
+
     def test_replay_plays_back_a_saved_parallel_case(self):
         import tempfile
         from services.handsfree.investigation_parallel import save_replay

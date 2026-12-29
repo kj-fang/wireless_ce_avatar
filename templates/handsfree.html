@@ -416,6 +416,11 @@
 </header>
 
 <main>
+  <div class="controls server-only" style="margin-bottom: 12px;">
+    <span>Analysis mode: <strong id="analysis-mode-label">Loading...</strong></span>
+    <button class="ghost" id="analysis-mode-toggle" type="button" onclick="switchAnalysisMode()" disabled>Switch mode</button>
+    <span id="analysis-mode-status" class="status-line" role="status"></span>
+  </div>
   {# Read from the share by every PC: no need to log in to the server to see
      whether its rounds still run. Click the pill for the facts behind it. #}
   <div id="server-health" hidden>
@@ -782,6 +787,43 @@
   // send it: the app refuses a text from before a later rewrite.
   let currentDraftChanges = 0;
   let pollTimer = null;
+  let analysisMode = null;
+
+  async function refreshAnalysisMode() {
+    if (!IS_SERVER_VIEW) return;
+    try {
+      const response = await fetch('/handsfree/analysis_mode');
+      const result = await response.json();
+      if (!result.ok) throw new Error(result.error || 'Unable to load mode');
+      analysisMode = result.mode;
+      document.getElementById('analysis-mode-label').textContent = analysisMode === 'robot' ? 'Robot (test)' : 'Handsfree';
+      const button = document.getElementById('analysis-mode-toggle');
+      button.textContent = analysisMode === 'robot' ? 'Switch to Handsfree' : 'Switch to Robot';
+      button.disabled = false;
+    } catch (error) {
+      document.getElementById('analysis-mode-status').textContent = error.message;
+    }
+  }
+
+  async function switchAnalysisMode() {
+    if (!analysisMode) return;
+    const button = document.getElementById('analysis-mode-toggle');
+    const status = document.getElementById('analysis-mode-status');
+    button.disabled = true;
+    status.textContent = '';
+    try {
+      const response = await fetch('/handsfree/analysis_mode', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mode: analysisMode === 'robot' ? 'handsfree' : 'robot'})
+      });
+      const result = await response.json();
+      if (!result.ok) throw new Error(result.error || 'Unable to switch mode');
+      await refreshAnalysisMode();
+    } catch (error) {
+      status.textContent = error.message;
+      button.disabled = false;
+    }
+  }
 
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g,
@@ -3319,6 +3361,7 @@
   }
 
   loadConfig();
+  refreshAnalysisMode();
   applyEveryoneUi();
   signIn(false);
   refreshStatus();

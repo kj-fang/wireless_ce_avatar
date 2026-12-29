@@ -1007,7 +1007,8 @@ class HandsfreeRunner:
         text descriptions of them."""
         self._prefetch = None
         self._echo_thread = None
-        self._inv = {"trigger_update": trigger_update, "since": since}
+        self._inv = {"trigger_update": trigger_update, "since": since,
+                 "environ": getattr(self, "_analysis_environment", os.environ)}
         try:
             analysis = self._analyze_case(case_nbr, max_steps=max_steps,
                                           max_incidents=max_incidents, case_ctx=case_ctx,
@@ -1048,6 +1049,12 @@ class HandsfreeRunner:
         with self._stage(analysis, "fetch_case"):
             if given_ctx is not None:
                 case_ctx = given_ctx
+                environ = self._inv.get("environ", os.environ)
+                if environ.get("AVATAR_INVESTIGATION_ONLY") == "1" and hasattr(self, "_analysis_environment"):
+                    import copy
+                    case_ctx = copy.copy(case_ctx)
+                    case_ctx.case_download_dir = str(Path(environ["INTELAVATAR_GATHER_DIR"]) / str(case_nbr))
+                    Path(case_ctx.case_download_dir).mkdir(parents=True, exist_ok=True)
                 analysis.source = str(getattr(case_ctx, "source", "") or "ips")
                 msgs = getattr(case_ctx, "messages", None) or []
                 if msgs:
@@ -1059,7 +1066,12 @@ class HandsfreeRunner:
             else:
                 from models.models import CaseContext
                 from services.case_info_service import CaseService
-                case_ctx = CaseService.process_case(CaseContext(case_nbr=str(case_nbr)))
+                environ = self._inv.get("environ", os.environ)
+                if environ.get("AVATAR_INVESTIGATION_ONLY") == "1" and hasattr(self, "_analysis_environment"):
+                    case_ctx = CaseService.process_case(
+                        CaseContext(case_nbr=str(case_nbr)), download_root=environ["INTELAVATAR_GATHER_DIR"])
+                else:
+                    case_ctx = CaseService.process_case(CaseContext(case_nbr=str(case_nbr)))
             analysis.case_id = case_ctx.id or ""
             analysis.subject = case_ctx.subject or ""
             analysis.description = case_ctx.description or ""
@@ -1091,8 +1103,9 @@ class HandsfreeRunner:
         # calls; the multi-agent investigation needs none of it, only the case that was just fetched.
         try:
             from . import investigation_parallel as _inv_run
-            only_requested = _inv_run.investigation_only_enabled(os.environ)
-            if only_requested and _inv_run.parallel_enabled(os.environ):
+            environ = self._inv.get("environ", os.environ)
+            only_requested = _inv_run.investigation_only_enabled(environ)
+            if only_requested and _inv_run.parallel_enabled(environ):
                 analysis.mode = "investigation_only"
                 analysis.error = ("Investigation-only mode: Handsfree's own analysis was skipped; the multi-agent "
                                   "investigation runs on this case instead")
@@ -1103,6 +1116,8 @@ class HandsfreeRunner:
                               f"{_inv_run.ONLY_ENV} is set but {_inv_run.PARALLEL_ENV} is not, so there would be "
                               "nothing to run: the normal analysis continues")
         except Exception as e:
+            if hasattr(self, "_analysis_environment") and self._analysis_environment.get("AVATAR_INVESTIGATION_ONLY") == "1":
+                raise
             print(f"[handsfree.runner] investigation-only check failed (ignored): {type(e).__name__}: {e}")
 
         # Latest-customer-update gate. This isolated call happens before any
@@ -1113,7 +1128,7 @@ class HandsfreeRunner:
         # "customer" to any comment author, so a tester's own Intel-authored comment drives classification.
         try:
             from . import investigation_trigger
-            test_any_author = investigation_trigger.test_any_author_enabled(os.environ)
+            test_any_author = investigation_trigger.test_any_author_enabled(self._inv.get("environ", os.environ))
         except Exception:
             investigation_trigger = None
             test_any_author = False
@@ -1146,11 +1161,12 @@ class HandsfreeRunner:
         try:
             if investigation_trigger is None:
                 from . import investigation_trigger
-            if investigation_trigger.shadow_enabled(os.environ):
+            if investigation_trigger.shadow_enabled(self._inv.get("environ", os.environ)):
                 self.progress("investigation_shadow",
                               investigation_trigger.shadow_note(
                                   case_ctx.comments, trigger_update,
-                                  any_author=investigation_trigger.test_any_author_enabled(os.environ)))
+                                  any_author=investigation_trigger.test_any_author_enabled(
+                                      self._inv.get("environ", os.environ))))
         except Exception:
             pass
         # The question/debug branch is taken later, after the case-category
@@ -2839,7 +2855,8 @@ class HandsfreeRunner:
         reach it."""
         try:
             from . import investigation_parallel
-            if not investigation_parallel.parallel_enabled(os.environ):
+            environ = (self._inv or {}).get("environ", os.environ)
+            if not investigation_parallel.parallel_enabled(environ):
                 return
             case_ctx = (self._inv or {}).get("case_ctx")
             if case_ctx is None:
@@ -2849,7 +2866,7 @@ class HandsfreeRunner:
             worker = HandsfreeRunner(progress_cb=lambda stage, detail: self.progress(
                 "investigation_parallel", f"{stage}: {detail}"))
             prepare = None
-            if investigation_parallel.investigation_only_enabled(os.environ):
+            if investigation_parallel.investigation_only_enabled(environ):
                 # Handsfree's own analysis (and its screenshot reading) was skipped: read the screenshots here,
                 # with the same code and cache, so their text can answer or inform a request.
                 case_id = analysis.case_id
@@ -2858,8 +2875,10 @@ class HandsfreeRunner:
                     from .comment_images import annotate_case_comments
                     from .composer import AI_MARKER
                     from .ips_client import IpsClient
-                    cache = (Path(app_config.avatarfiles_dir) / "handsfree" / "image_descriptions.json"
-                             if getattr(app_config, "avatarfiles_dir", None) else None)
+                    cache = (Path(environ["INTELAVATAR_HANDSFREE_DIR"]) / "robot_mode" / "image_descriptions.json"
+                             if hasattr(self, "_analysis_environment") else
+                             (Path(app_config.avatarfiles_dir) / "handsfree" / "image_descriptions.json"
+                              if getattr(app_config, "avatarfiles_dir", None) else None))
                     try:
                         annotated, _info = annotate_case_comments(
                             IpsClient(), app_config.llm_helper, _case_id, rows, cache_path=cache,
@@ -2871,7 +2890,7 @@ class HandsfreeRunner:
                         return rows
             investigation_parallel.start_parallel(
                 analysis.case_nbr, case_ctx.comments, analysis.description, app_config.llm_helper,
-                environ=os.environ, trigger_update=(self._inv or {}).get("trigger_update", ""),
+                environ=environ, trigger_update=(self._inv or {}).get("trigger_update", ""),
                 progress=lambda message: self.progress("investigation_parallel", message),
                 log_snapshot=snapshot, log_runner=worker, since=(self._inv or {}).get("since", ""),
                 **({"prepare_comments": prepare} if prepare else {}))

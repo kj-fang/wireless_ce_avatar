@@ -11,6 +11,182 @@ from services.handsfree.investigation_logsource import LogCapture
 from services.handsfree.runner import CaseAnalysis, HandsfreeRunner
 
 
+class TestModeEnvironment(unittest.TestCase):
+    def test_normal_mode_preserves_environment_and_robot_uses_test_paths(self):
+        from services.handsfree.analysis_mode import environment_for_mode
+
+        original = {"INTELAVATAR_GATHER_DIR": "original", "OTHER": "unchanged"}
+        paths = {"investigation": "robot-investigation", "gather": "robot-gather",
+                 "handsfree": "robot-handsfree"}
+        self.assertEqual(environment_for_mode("handsfree", original, paths), original)
+        robot = environment_for_mode("robot", original, paths)
+        self.assertEqual(robot["AVATAR_INVESTIGATION_PARALLEL"], "1")
+        self.assertEqual(robot["AVATAR_INVESTIGATION_ONLY"], "1")
+        self.assertEqual(robot["AVATAR_INVESTIGATION_TEST_ANY_AUTHOR"], "1")
+        self.assertEqual(robot["AVATAR_INVESTIGATION_DIR"], "robot-investigation")
+        self.assertEqual(robot["INTELAVATAR_GATHER_DIR"], "robot-gather")
+        self.assertEqual(original["INTELAVATAR_GATHER_DIR"], "original")
+
+    def test_normal_mode_disables_robot_flags_without_changing_original(self):
+        from services.handsfree.analysis_mode import environment_for_mode
+        original = {"AVATAR_INVESTIGATION_PARALLEL": "1", "AVATAR_INVESTIGATION_ONLY": "1",
+                    "AVATAR_INVESTIGATION_TEST_ANY_AUTHOR": "1", "INTELAVATAR_GATHER_DIR": "normal"}
+        result = environment_for_mode("handsfree", original, {})
+        self.assertEqual(result, {"INTELAVATAR_GATHER_DIR": "normal"})
+        self.assertEqual(original["AVATAR_INVESTIGATION_ONLY"], "1")
+
+    def test_switch_persists_and_refuses_either_kind_of_active_work(self):
+        from services.handsfree import analysis_mode, orchestrator
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(analysis_mode, "settings_path", return_value=Path(temp) / "mode.json"):
+            self.assertEqual(analysis_mode.load()["mode"], "handsfree")
+            self.assertEqual(analysis_mode.switch("robot")["mode"], "robot")
+            self.assertEqual(analysis_mode.load()["mode"], "robot")
+            with orchestrator._run_lock:
+                with self.assertRaises(RuntimeError):
+                    analysis_mode.switch("handsfree")
+            with investigation_parallel._RUNNING_LOCK:
+                investigation_parallel._RUNNING.add("test-case")
+            try:
+                with self.assertRaises(RuntimeError):
+                    analysis_mode.switch("handsfree")
+            finally:
+                with investigation_parallel._RUNNING_LOCK:
+                    investigation_parallel._RUNNING.discard("test-case")
+            self.assertEqual(analysis_mode.load()["mode"], "robot")
+            self.assertEqual(analysis_mode.switch("handsfree")["mode"], "handsfree")
+
+    def test_robot_case_fetch_uses_test_gather_and_skips_normal_analysis(self):
+        from services.handsfree.analysis_mode import environment_for_mode
+        with tempfile.TemporaryDirectory() as temp:
+            paths = {"handsfree": str(Path(temp) / "handsfree"), "gather": str(Path(temp) / "gather"),
+                     "investigation": str(Path(temp) / "investigation")}
+            runner = HandsfreeRunner()
+            runner._analysis_environment = environment_for_mode("robot", {}, paths)
+            case = SimpleNamespace(id="case-id", subject="subject", description="description",
+                                   subcategory="Wi-Fi", wifi_or_bt="wifi", source="email",
+                                   env_detail={}, comments=[], attachment_list=[], case_download_dir="original")
+            with patch("services.case_info_service.CaseService.process_case", return_value=case) as fetch, \
+                    patch.object(runner, "_start_investigation_parallel"):
+                result = runner.analyze_case("01090001")
+            self.assertEqual(result.mode, "investigation_only")
+            self.assertEqual(fetch.call_args.kwargs["download_root"], paths["gather"])
+
+    def test_robot_failure_never_enqueues_or_posts_a_normal_draft(self):
+        from services.handsfree import analysis_mode, orchestrator
+        store = MagicMock()
+        store.load_config.return_value = {}
+        runner = MagicMock()
+        runner.analyze_case.return_value = CaseAnalysis(case_nbr="01090001", mode="error", error="fetch failed")
+        settings = {"mode": "robot", "paths": {"handsfree": "hf", "gather": "test-gather", "investigation": "inv"}}
+        with patch.object(analysis_mode, "load", return_value=settings), \
+            patch.object(analysis_mode, "store_for_mode", return_value=store), \
+                patch.object(orchestrator, "HandsfreeRunner", return_value=runner), \
+                patch.object(orchestrator, "_update_case_details"), patch.object(orchestrator, "_log_event"), \
+                patch.object(orchestrator, "_track_processed") as track, \
+                patch.object(orchestrator, "_auto_post_first_response") as post:
+            orchestrator._analyze_and_enqueue(store, "01090001", owner_name="test")
+        store.enqueue.assert_not_called()
+        post.assert_not_called()
+        self.assertEqual(track.call_args.kwargs["gather_root"], "test-gather")
+
+    def test_robot_ledger_and_scan_cursor_are_independent_of_the_shared_store(self):
+        from services.handsfree import analysis_mode
+        from services.handsfree.queue import HandsfreeStore
+        with tempfile.TemporaryDirectory() as temp:
+            shared = HandsfreeStore(Path(temp) / "shared")
+            shared.save_config({"auto_last_scan_at": "normal-time"})
+            settings = {"mode": "robot", "paths": {"handsfree": str(shared.root)}}
+            robot = analysis_mode.store_for_mode(shared, settings)
+            self.assertEqual(robot.load_config()["auto_last_scan_at"], "")
+            robot.mark_skipped("01090001", "test")
+            robot.mark_customer_update("01090001", "robot-update")
+            robot.save_config({"auto_last_scan_at": "robot-time"})
+            self.assertTrue(robot.is_processed("01090001"))
+            self.assertFalse(shared.is_processed("01090001"))
+            self.assertEqual(shared.load_config()["auto_last_scan_at"], "normal-time")
+            self.assertEqual(analysis_mode.store_for_mode(shared, settings).load_config()["auto_last_scan_at"],
+                             "robot-time")
+            self.assertIs(analysis_mode.store_for_mode(shared, {"mode": "handsfree"}), shared)
+
+    def test_bad_mode_settings_do_not_leave_the_run_locked(self):
+        from services.handsfree import analysis_mode, orchestrator
+        with patch.object(orchestrator, "_store", return_value=MagicMock()), \
+                patch.object(analysis_mode, "load", side_effect=ValueError("bad settings")):
+            with self.assertRaises(ValueError):
+                orchestrator.start_check_now("test")
+        self.assertFalse(orchestrator._run_lock.locked())
+
+    def test_robot_store_failure_does_not_change_shared_scan_state(self):
+        from services.handsfree import analysis_mode, orchestrator
+        shared = MagicMock()
+        with patch.object(analysis_mode, "load", return_value={"mode": "robot", "paths": {}}), \
+                patch.object(analysis_mode, "store_for_mode", side_effect=OSError("test directory unavailable")), \
+                patch.object(orchestrator, "_set_state"), patch.object(orchestrator, "_log_event"):
+            result = orchestrator.run_auto_scan(shared, owner="test")
+        self.assertFalse(result["ok"])
+        shared.save_config.assert_not_called()
+        self.assertFalse(orchestrator._run_lock.locked())
+
+    def test_robot_auto_scan_only_advances_its_own_cursor(self):
+        from services.handsfree import analysis_mode, orchestrator
+        from services.handsfree.queue import HandsfreeStore
+        with tempfile.TemporaryDirectory() as temp:
+            shared = HandsfreeStore(Path(temp) / "shared")
+            shared.save_config({"auto_last_scan_at": "2026-01-01T00:00:00Z"})
+            settings = {"mode": "robot", "paths": {"handsfree": str(shared.root)}}
+            client = MagicMock()
+            client.find_open_cases.return_value = []
+            client.find_customer_updates.return_value = {}
+            with patch.object(analysis_mode, "load", return_value=settings), \
+                    patch.object(orchestrator, "IpsClient", return_value=client), \
+                    patch.object(orchestrator, "_set_state"), patch.object(orchestrator, "_log_event"):
+                result = orchestrator.run_auto_scan(shared, owner="test")
+            self.assertTrue(result["ok"])
+            self.assertTrue(client.find_customer_updates.call_args.kwargs["any_author"])
+            self.assertEqual(shared.load_config()["auto_last_scan_at"], "2026-01-01T00:00:00Z")
+            self.assertNotEqual(analysis_mode.store_for_mode(shared, settings).load_config()["auto_last_scan_at"], "")
+
+    def test_only_robot_scan_queries_comments_from_all_authors(self):
+        from services.handsfree.ips_client import build_customer_updates_soql
+        normal = build_customer_updates_soql(["case-id"], "2026-01-01T00:00:00Z")
+        robot = build_customer_updates_soql(["case-id"], "2026-01-01T00:00:00Z", any_author=True)
+        self.assertIn("AND Core_IPS_Comment_Author_Type__c IN", normal)
+        self.assertNotIn("AND Core_IPS_Comment_Author_Type__c IN", robot)
+
+    def test_normal_auto_scan_keeps_the_existing_customer_query(self):
+        from services.handsfree import analysis_mode, orchestrator
+        from services.handsfree.queue import HandsfreeStore
+        with tempfile.TemporaryDirectory() as temp:
+            shared = HandsfreeStore(Path(temp) / "shared")
+            client = MagicMock()
+            client.find_open_cases.return_value = []
+            client.find_customer_updates.return_value = {}
+            with patch.object(analysis_mode, "load", return_value={"mode": "handsfree", "paths": {}}), \
+                    patch.object(orchestrator, "IpsClient", return_value=client), \
+                    patch.object(orchestrator, "_set_state"), patch.object(orchestrator, "_log_event"):
+                result = orchestrator.run_auto_scan(shared, owner="test")
+            self.assertTrue(result["ok"])
+            self.assertEqual(client.find_customer_updates.call_args.kwargs, {})
+
+    def test_local_switch_route_persists_and_refuses_remote_changes(self):
+        from flask import Flask
+        from blueprints.handsfree.handsfree_routes import handsfree_bp
+        from services.handsfree import analysis_mode, scheduler
+        app = Flask(__name__)
+        app.register_blueprint(handsfree_bp)
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(analysis_mode, "settings_path", return_value=Path(temp) / "mode.json"), \
+                patch.object(scheduler, "server_only_refusal", return_value=""):
+            client = app.test_client()
+            self.assertEqual(client.get("/handsfree/analysis_mode").json["mode"], "handsfree")
+            self.assertEqual(client.post("/handsfree/analysis_mode", json={"mode": "robot"}).json["mode"], "robot")
+            response = client.post("/handsfree/analysis_mode", json={"mode": "handsfree"},
+                                   environ_base={"REMOTE_ADDR": "192.0.2.1"})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(analysis_mode.load()["mode"], "robot")
+
+
 class FakeAgent:
     def __init__(self):
         self.primed = {}

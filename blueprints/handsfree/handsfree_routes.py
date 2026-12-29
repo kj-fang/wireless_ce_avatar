@@ -214,6 +214,26 @@ def status():
     return jsonify(orchestrator.get_run_state())
 
 
+@handsfree_bp.route("/analysis_mode", methods=["GET", "POST"])
+def analysis_mode():
+    refused = _server_only()
+    if refused:
+        return refused
+    if request.method == "POST" and request.remote_addr not in ("127.0.0.1", "::1"):
+        return jsonify({"ok": False, "error": "mode changes are local only"}), 403
+    from services.handsfree import analysis_mode as mode_service
+    try:
+        if request.method == "POST":
+            settings = mode_service.switch((request.get_json(silent=True) or {}).get("mode"))
+        else:
+            settings = mode_service.load()
+        return jsonify({"ok": True, "mode": settings["mode"]})
+    except RuntimeError as error:
+        return jsonify({"ok": False, "error": str(error)}), 409
+    except (ValueError, OSError) as error:
+        return jsonify({"ok": False, "error": str(error)}), 400
+
+
 @handsfree_bp.route("/server_health")
 def server_health():
     """Is the Beacon server working? The verdict every PC shows at the top

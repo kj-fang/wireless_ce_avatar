@@ -1,0 +1,422 @@
+.robot {
+  transform-origin: center bottom;
+  animation: robot-idle 3.2s ease-in-out infinite;
+}
+
+.pilot.robot { color: #ffd166; animation-name: robot-pilot-idle; animation-delay: 0s; }
+.scholar.robot { color: #a4e8bd; animation-name: robot-scholar-idle; animation-delay: -0.8s; }
+.scout.robot { color: #ff8f70; animation-name: robot-scout-idle; animation-delay: -1.5s; }
+.searcher.robot { color: #56d9ef; animation-name: robot-search-idle; animation-delay: -0.4s; }
+.analyst.robot { color: #f08fb5; animation-name: robot-analyst-idle; animation-delay: -2.1s; }
+
+.robot .head i {
+  position: relative;
+  transform-origin: center;
+  animation: robot-blink 4.8s ease-in-out infinite;
+}
+
+.robot .head i:last-of-type { animation-delay: 0.08s; }
+.robot .antenna:before { animation: robot-signal 2.2s ease-in-out infinite; }
+.robot .body i { animation: robot-core 1.8s ease-in-out infinite; }
+
+.pilot .head {
+  border-color: currentColor;
+  border-radius: 14px 14px 7px 7px;
+  background: linear-gradient(180deg, #3a434a 0 18%, #22313a 19%);
+}
+.pilot .head b {
+  left: 16px;
+  width: 20px;
+  height: 3px;
+  border-radius: 0 0 4px 4px;
+  background: currentColor;
+}
+.pilot .antenna:before { background: currentColor; box-shadow: 0 0 8px currentColor; }
+
+.scholar .head {
+  border-color: currentColor;
+  border-radius: 12px;
+}
+.scholar .head i {
+  border-radius: 50%;
+  outline: 1.5px solid currentColor;
+  outline-offset: 3px;
+}
+.scholar .antenna:after {
+  content: '';
+  position: absolute;
+  top: -3px;
+  left: -9px;
+  width: 20px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  transform: rotate(-8deg);
+}
+
+.scout .head {
+  border-color: currentColor;
+  border-radius: 13px 13px 5px 5px;
+}
+.scout .head:before,
+.scout .head:after {
+  top: 5px;
+  width: 5px;
+  height: 18px;
+  border: 0;
+  border-radius: 4px 4px 1px 1px;
+  background: currentColor;
+}
+.scout .head:before { left: -7px; transform: rotate(-12deg); }
+.scout .head:after { right: -7px; transform: rotate(12deg); }
+
+.searcher .head { border-color: currentColor; }
+.searcher .head i:last-of-type {
+  border-width: 3px;
+  box-shadow: 0 0 8px currentColor;
+}
+.searcher .head b {
+  left: 40px;
+  bottom: 3px;
+  width: 3px;
+  height: 13px;
+  border-radius: 2px;
+  background: currentColor;
+  transform: rotate(-38deg);
+}
+
+.analyst .head {
+  border-color: currentColor;
+  border-radius: 5px;
+}
+.analyst .head i {
+  width: 9px;
+  height: 4px;
+  margin-top: 2px;
+  border-radius: 1px;
+  box-shadow: 0 0 0 1px currentColor;
+}
+.analyst .head b {
+  left: 15px;
+  width: 22px;
+  height: 3px;
+  background: currentColor;
+}
+.analyst .body i {
+  width: 14px;
+  border-radius: 2px;
+  box-shadow: -7px 0 0 -1px currentColor, 7px 0 0 -1px currentColor;
+}
+
+.scholar .head { transform-origin: center; animation: robot-scholar-think 3.6s ease-in-out infinite; }
+.scout .antenna { animation: robot-scout-antenna 2.2s ease-in-out infinite; }
+.searcher .head i:last-of-type { animation: robot-search-eye 2.6s ease-in-out infinite; }
+.analyst .body i { animation: robot-analyst-core 1.8s ease-in-out infinite; }
+
+.agent.running .robot {
+  animation: robot-working 0.62s ease-in-out infinite;
+}
+
+.agent.running .head {
+  transform-origin: center bottom;
+  animation: robot-curious 0.9s ease-in-out infinite alternate;
+}
+
+.agent.running .pilot { animation: robot-pilot-work 1.1s ease-in-out infinite; }
+.agent.running .scholar { animation: robot-scholar-work 1.8s ease-in-out infinite; }
+.agent.running .scout { animation: robot-scout-work 0.52s ease-in-out infinite; }
+.agent.running .searcher { animation: robot-search-work 1.05s ease-in-out infinite; }
+.agent.running .analyst { animation: robot-analyst-work 1.3s ease-in-out infinite; }
+.agent.running .scholar .head { animation: robot-scholar-work-head 1.5s ease-in-out infinite alternate; }
+.agent.running .scout .antenna { animation: robot-scout-antenna-work 0.52s ease-in-out infinite; }
+.agent.running .searcher .head i:last-of-type { animation: robot-search-eye-work 0.9s ease-in-out infinite; }
+.agent.running .analyst .body i { animation: robot-analyst-core-work 0.7s ease-in-out infinite; }
+
+.agent.completed .pilot {
+  transform-origin: center;
+  animation: robot-pilot-spin 0.9s cubic-bezier(.3,.8,.2,1) both;
+}
+.agent.completed .scholar { animation: robot-scholar-celebrate 0.8s ease-in-out both; }
+.agent.completed .scout { animation: robot-scout-celebrate 0.78s cubic-bezier(.2,.8,.25,1.3) both; }
+.agent.completed .searcher { animation: robot-search-celebrate 0.9s ease-in-out both; }
+.agent.completed .analyst { animation: robot-analyst-celebrate 0.9s ease-in-out both; }
+
+.agent.completed .scholar .head { animation: robot-scholar-nod 0.8s ease-in-out both; }
+.agent.completed .scout .antenna { animation: robot-scout-antenna-work 0.78s ease-in-out both; }
+.agent.completed .searcher .head i:last-of-type { animation: robot-search-flash 0.9s ease-in-out both; }
+.agent.completed .analyst .body i { animation: robot-analyst-party 0.9s ease-in-out both; }
+
+.agent.completed .scout::before,
+.agent.completed .scout::after {
+  content: '';
+  position: absolute;
+  z-index: 2;
+  top: -12px;
+  width: 68px;
+  height: 84px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.agent.completed .scout::before {
+  background:
+    radial-gradient(ellipse 2px 3px at 10% 30%, var(--cyan) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 42% 42%, var(--amber) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 76% 26%, var(--green) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 24% 68%, var(--red) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 88% 62%, var(--cyan) 99%, transparent);
+  animation: robot-confetti-left 1.2s ease-out both;
+}
+
+.agent.completed .scout::after {
+  background:
+    radial-gradient(ellipse 2px 3px at 18% 44%, var(--green) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 56% 24%, var(--red) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 84% 38%, var(--amber) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 38% 72%, var(--cyan) 99%, transparent),
+    radial-gradient(ellipse 2px 3px at 70% 76%, var(--green) 99%, transparent);
+  animation: robot-confetti-right 1.35s ease-out both;
+}
+
+.agent.failed .robot {
+  animation: robot-oops 0.42s ease-in-out both;
+}
+
+.agent.failed .head i::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 5px;
+  width: 3px;
+  height: 7px;
+  border-radius: 50% 50% 65% 65%;
+  background: var(--cyan);
+  filter: drop-shadow(0 1px 2px #59c9df66);
+  opacity: 0;
+  animation: robot-tear 1s ease-in 3 both;
+}
+
+.agent.failed .head i:first-of-type::after { animation-delay: .08s; }
+.agent.failed .head i:last-of-type::after { animation-delay: .24s; }
+
+.unavailable .robot,
+.unavailable .robot * {
+  animation: none !important;
+}
+
+@keyframes robot-idle {
+  0%, 100% { transform: translateY(0) rotate(0); }
+  50% { transform: translateY(-3px) rotate(1deg); }
+}
+
+@keyframes robot-pilot-idle {
+  0%, 100% { transform: translateY(0) rotate(-.5deg); }
+  50% { transform: translateY(-2px) rotate(.5deg); }
+}
+
+@keyframes robot-scholar-idle {
+  0%, 100% { transform: translateY(0) rotate(0); }
+  50% { transform: translateY(-1px) rotate(-1deg); }
+}
+
+@keyframes robot-scout-idle {
+  0%, 76%, 100% { transform: translateY(0) rotate(0); }
+  84% { transform: translateY(-5px) rotate(-2deg); }
+  92% { transform: translateY(0) rotate(2deg); }
+}
+
+@keyframes robot-search-idle {
+  0%, 100% { transform: translateX(-1px) rotate(-1deg); }
+  50% { transform: translateX(1px) rotate(1deg); }
+}
+
+@keyframes robot-analyst-idle {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-1px) scale(1, 1.015); }
+}
+
+@keyframes robot-scholar-think {
+  0%, 100% { transform: rotate(-2deg); }
+  50% { transform: rotate(3deg); }
+}
+
+@keyframes robot-scout-antenna {
+  0%, 100% { transform: rotate(25deg); }
+  50% { transform: rotate(34deg); }
+}
+
+@keyframes robot-search-eye {
+  0%, 100% { transform: translateX(-1px) scale(1); }
+  50% { transform: translateX(1px) scale(1.08); }
+}
+
+@keyframes robot-analyst-core {
+  0%, 100% { opacity: .55; box-shadow: 0 0 2px currentColor; }
+  50% { opacity: 1; box-shadow: 0 0 8px currentColor; }
+}
+
+@keyframes robot-blink {
+  0%, 43%, 47%, 100% { transform: scaleY(1); }
+  45% { transform: scaleY(.12); }
+}
+
+@keyframes robot-signal {
+  0%, 100% { opacity: .7; transform: scale(.85); }
+  50% { opacity: 1; transform: scale(1.2); box-shadow: 0 0 9px currentColor; }
+}
+
+@keyframes robot-core {
+  0%, 100% { opacity: .65; }
+  50% { opacity: 1; box-shadow: 0 0 7px currentColor; }
+}
+
+@keyframes robot-working {
+  0%, 100% { transform: translateY(0) rotate(-2deg); }
+  50% { transform: translateY(-7px) rotate(2deg); }
+}
+
+@keyframes robot-pilot-work {
+  0%, 100% { transform: translateY(-1px) rotate(-1deg); }
+  50% { transform: translateY(-5px) rotate(1deg); }
+}
+
+@keyframes robot-scholar-work {
+  0%, 100% { transform: translateY(0) rotate(0); }
+  50% { transform: translateY(-2px) rotate(.5deg); }
+}
+
+@keyframes robot-scholar-work-head {
+  from { transform: rotate(-5deg); }
+  to { transform: rotate(4deg); }
+}
+
+@keyframes robot-scout-work {
+  0%, 100% { transform: translateY(0) rotate(-2deg); }
+  35% { transform: translateY(-8px) rotate(2deg); }
+  68% { transform: translateY(-1px) rotate(-1deg); }
+}
+
+@keyframes robot-scout-antenna-work {
+  0%, 100% { transform: rotate(20deg); }
+  50% { transform: rotate(42deg); }
+}
+
+@keyframes robot-search-work {
+  0%, 100% { transform: translateX(-2px) rotate(-3deg); }
+  50% { transform: translateX(2px) rotate(3deg); }
+}
+
+@keyframes robot-search-eye-work {
+  0%, 100% { transform: translateX(-2px) scale(1); }
+  50% { transform: translateX(2px) scale(1.12); }
+}
+
+@keyframes robot-analyst-work {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-2px) scale(1, 1.025); }
+}
+
+@keyframes robot-analyst-core-work {
+  0%, 100% { opacity: .65; box-shadow: 0 0 3px currentColor; }
+  50% { opacity: 1; box-shadow: 0 0 10px currentColor; }
+}
+
+@keyframes robot-curious {
+  from { transform: rotate(-3deg); }
+  to { transform: rotate(3deg); }
+}
+
+@keyframes robot-cheer {
+  0% { transform: translateY(0) scale(1); }
+  45% { transform: translateY(-10px) scale(1.08); }
+  72% { transform: translateY(1px) scale(.97); }
+  100% { transform: translateY(0) scale(1); }
+}
+
+@keyframes robot-pilot-spin {
+  0% { transform: translateY(0) rotate(0) scale(1); }
+  45% { transform: translateY(-5px) rotate(190deg) scale(1.08); }
+  100% { transform: translateY(0) rotate(360deg) scale(1); }
+}
+
+@keyframes robot-scholar-celebrate {
+  0%, 100% { transform: translateY(0); }
+  25%, 65% { transform: translateY(-3px); }
+  45%, 82% { transform: translateY(0); }
+}
+
+@keyframes robot-scholar-nod {
+  0%, 100% { transform: rotate(0); }
+  25%, 65% { transform: rotate(-7deg); }
+  45%, 82% { transform: rotate(5deg); }
+}
+
+@keyframes robot-scout-celebrate {
+  0%, 100% { transform: translateY(0) rotate(0); }
+  28% { transform: translateY(-11px) rotate(-5deg); }
+  50% { transform: translateY(0) rotate(4deg); }
+  72% { transform: translateY(-7px) rotate(-3deg); }
+}
+
+@keyframes robot-search-celebrate {
+  0%, 100% { transform: translateX(0) rotate(0); }
+  30% { transform: translateX(-3px) rotate(-9deg); }
+  65% { transform: translateX(3px) rotate(9deg); }
+}
+
+@keyframes robot-search-flash {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 4px currentColor; }
+  35%, 70% { transform: scale(1.35); box-shadow: 0 0 12px currentColor; }
+}
+
+@keyframes robot-analyst-celebrate {
+  0%, 100% { transform: scale(1); }
+  30%, 70% { transform: scale(1.07); }
+  50% { transform: scale(.97); }
+}
+
+@keyframes robot-analyst-party {
+  0%, 100% { background: currentColor; box-shadow: 0 0 2px currentColor; }
+  25% { background: var(--green); box-shadow: 0 0 9px var(--green); }
+  50% { background: var(--amber); box-shadow: 0 0 9px var(--amber); }
+  75% { background: var(--cyan); box-shadow: 0 0 9px var(--cyan); }
+}
+
+@keyframes robot-confetti-left {
+  0% { opacity: 0; transform: translate(3px, 4px) rotate(0) scale(.5); }
+  16% { opacity: 1; }
+  100% { opacity: 0; transform: translate(-9px, 30px) rotate(-32deg) scale(1); }
+}
+
+@keyframes robot-confetti-right {
+  0% { opacity: 0; transform: translate(-3px, 4px) rotate(0) scale(.5); }
+  16% { opacity: 1; }
+  100% { opacity: 0; transform: translate(10px, 32px) rotate(36deg) scale(1); }
+}
+
+@keyframes robot-tear {
+  0% { opacity: 0; transform: translateY(0) scale(.5); }
+  14% { opacity: 1; transform: translateY(1px) scale(1); }
+  72% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(14px) scale(.8); }
+}
+
+@keyframes robot-oops {
+  0%, 100% { transform: rotate(0); }
+  25% { transform: rotate(-5deg); }
+  55% { transform: rotate(4deg); }
+  78% { transform: rotate(-2deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .robot,
+  .robot *,
+  .robot::before,
+  .robot::after,
+  .robot .head i::after,
+  .robot .body::before,
+  .robot .body::after,
+  .agent.running .head {
+    animation: none !important;
+  }
+}

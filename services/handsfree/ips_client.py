@@ -173,7 +173,7 @@ def build_open_cases_soql(owner_name: str, limit: int = 200) -> str:
 
 
 def build_customer_updates_soql(case_ids: list[str], since_iso: str,
-                                limit: Optional[int] = None) -> str:
+                                limit: Optional[int] = None, *, any_author: bool = False) -> str:
     """Customer-side comments on the given cases created after `since_iso`
     (ISO-8601 UTC). Bounded by case ids AND time so the huge comment table
     stays selective. No LIMIT by default: the caller pages through every
@@ -188,8 +188,8 @@ def build_customer_updates_soql(case_ids: list[str], since_iso: str,
         "SELECT Core_IPS_Case__c, CreatedDate, Core_IPS_Comment_Author_Type__c "
         "FROM Core_IPS_Case_Comments__c "
         f"WHERE Core_IPS_Case__c IN ({ids}) AND CreatedDate > {since_iso} "
-        f"AND Core_IPS_Comment_Author_Type__c IN ({authors}) "
-        "ORDER BY CreatedDate DESC"
+        + ("" if any_author else f"AND Core_IPS_Comment_Author_Type__c IN ({authors}) ")
+        + "ORDER BY CreatedDate DESC"
         + (f" LIMIT {int(limit)}" if limit else "")
     )
 
@@ -421,14 +421,14 @@ class IpsClient:
         return refs[0].owner_name if refs else ""
 
     def find_customer_updates(self, case_ids: list[str],
-                              since_iso: str) -> dict[str, str]:
+                              since_iso: str, *, any_author: bool = False) -> dict[str, str]:
         """{case_id: CreatedDate of the LATEST customer comment after
         since_iso} for the cases that have one. Chunked: SOQL IN-lists of a
         few hundred ids stay within the query length limit."""
         latest: dict[str, str] = {}
         ids = [i for i in case_ids if i]
         for start in range(0, len(ids), 150):
-            soql = build_customer_updates_soql(ids[start:start + 150], since_iso)
+            soql = build_customer_updates_soql(ids[start:start + 150], since_iso, any_author=any_author)
             # Every page: Salesforce returns at most ~2000 rows per response,
             # and the cases whose comments sort last must not go missing.
             url: Optional[str] = "/services/data/v{ver}/query"

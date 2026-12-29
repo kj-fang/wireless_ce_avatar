@@ -7,6 +7,7 @@
   <title>Beacon / Multi-Agent Investigation</title>
   <link rel="icon" href="{{ url_for('static', filename='handsfree_logo.svg') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/investigation_demo.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/investigation_robot_motion.css') }}">
   <script defer src="{{ url_for('static', filename='js/investigation_demo.js') }}"></script>
 </head>
 <body>
@@ -48,9 +49,10 @@
       </div>
     </section>
     <section class="result-section" aria-label="Investigation result">
-      <div class="section-heading"><h2>Review draft</h2><div class="result-meta"><span id="route-label">No route selected</span><span id="usage-label">No model calls</span></div></div>
+      <div class="section-heading"><h2>Customer draft</h2><div class="result-meta"><span id="route-label">No route selected</span><span id="usage-label">No model calls</span></div></div>
       <div id="error" role="alert" hidden></div>
       <pre id="result" class="empty">No result yet.</pre>
+      <details id="reviewer-details" hidden><summary>Full reviewer draft (internal only)</summary><pre id="reviewer-result"></pre></details>
       <section id="evidence-details" aria-label="Evidence assessment" hidden><h3>Evidence assessment</h3><div id="evidence-list"></div></section>
     </section>
     <footer><span>BEACON / MULTI-AGENT LAB</span><span>No IPS access or automatic posting</span></footer>

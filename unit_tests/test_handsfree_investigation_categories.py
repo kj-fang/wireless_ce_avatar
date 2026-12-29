@@ -16,14 +16,27 @@ class TestInvestigationCategories(unittest.TestCase):
         filters = resolve_skill_filters(
             ["connectivity", "p2p"], "wifi",
             {"connection_flow": skill(["TASK_CONNECT"]),
+             "assert_code_analysis": skill(["ASSERT", "rtStatus"]),
              "wfd_p2p_flow": skill(["TASK_P2P_DISCOVERY"]),
              "P2P_PIE_Supported_Channel_Query": skill(["OID_WIFI_P2P_GO_QUERY_SUPPORTED_CHANNELS"])},
         )
         self.assertEqual([item.skill_id for item in filters], [
-            "connection_flow", "wfd_p2p_flow", "P2P_PIE_Supported_Channel_Query",
+            "connection_flow", "assert_code_analysis", "wfd_p2p_flow", "P2P_PIE_Supported_Channel_Query",
         ])
-        self.assertEqual(filters[1].category_ids, ("p2p",))
+        self.assertEqual(filters[2].category_ids, ("p2p",))
         self.assertEqual(len(filters[0].fingerprint), 64)
+
+    def test_connectivity_and_disconnection_wifi_include_assert_skill(self):
+        assert_skill = skill(["ASSERT", "rtStatus", "FATAL_ERROR"])
+        for category in ("connectivity", "disconnection"):
+            with self.subTest(category=category):
+                base_skill = skill(["TASK_CONNECT"] if category == "connectivity" else ["DeAuth"])
+                skills = {
+                    ("connection_flow" if category == "connectivity" else "disconnection_analysis"): base_skill,
+                    "assert_code_analysis": assert_skill,
+                }
+                resolved = resolve_skill_filters([category], "wifi", skills)
+                self.assertIn("assert_code_analysis", [item.skill_id for item in resolved])
 
     def test_category_mapping_is_strict_about_domain_and_missing_runtime_skills(self):
         with self.assertRaisesRegex(ValueError, "unsupported for bt"):
@@ -48,9 +61,11 @@ class TestInvestigationCategories(unittest.TestCase):
     def test_runtime_skill_changes_change_the_audit_fingerprint(self):
         before = resolve_skill_filters(["connectivity"], "wifi", {
             "connection_flow": skill(["TASK_CONNECT"]),
+            "assert_code_analysis": skill(["ASSERT"]),
         })[0]
         after = resolve_skill_filters(["connectivity"], "wifi", {
             "connection_flow": skill(["TASK_CONNECT", "TASK_DISCONNECT"]),
+            "assert_code_analysis": skill(["ASSERT"]),
         })[0]
         self.assertNotEqual(before.fingerprint, after.fingerprint)
 

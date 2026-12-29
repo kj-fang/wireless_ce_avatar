@@ -393,11 +393,39 @@ class TestCombinedReply(unittest.TestCase):
         first, second = text.index("why did Wi-Fi drop in log1"), text.index("is there anything wrong in log2")
         self.assertLess(first, second)
         self.assertIn("The driver reset at 17:03.", text)
-        self.assertIn("could not complete this analysis", text)
+        self.assertIn("could not reach a technical conclusion", text)
 
     def test_a_failed_request_never_shows_internal_detail(self):
         text = compose_combined_reply([{"quote": "q", "reply": "", "failed": True, "error": "RuntimeError sk-secret"}], [])
         self.assertNotIn("sk-secret", text)
+        self.assertNotIn("30,000", text)
+        self.assertNotIn("keyword", text.lower())
+
+    def test_blocked_request_uses_a_short_customer_safe_fallback(self):
+        text = compose_combined_reply([{
+            "quote": "the Wi-Fi did not work",
+            "reply": "",
+            "failed": False,
+            "status": "BLOCKED",
+            "draft": "Status: the 54,001-token keyword-filtered excerpt exceeded 30,000 tokens",
+        }], [])
+        self.assertIn("could not reach a technical conclusion", text)
+        self.assertIn("Further technical review is needed", text)
+        self.assertNotIn("54,001", text)
+        self.assertNotIn("30,000", text)
+        self.assertNotIn("keyword", text.lower())
+
+    def test_blocked_request_does_not_publish_a_partial_reply(self):
+        text = compose_combined_reply([{
+            "quote": "please check the failure",
+            "reply": "Internal partial log analysis that is not a conclusion",
+            "status": "BLOCKED",
+            "failed": False,
+        }], [])
+        self.assertIn("Further technical review is needed", text)
+        self.assertIn("this request", text)
+        self.assertNotIn("this log", text)
+        self.assertNotIn("Internal partial log analysis", text)
 
     def test_older_requests_that_were_not_run_are_named(self):
         text = compose_combined_reply([{"quote": "newest question", "reply": "Answer.", "failed": False}],

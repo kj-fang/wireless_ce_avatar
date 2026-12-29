@@ -371,7 +371,8 @@ def run_parallel(case_nbr: str, comments: Any, description: str, llm, *, root: P
                 if total > 1 and result is not None:
                     result = dict(result)
                     combined = compose_combined_reply(
-                        [{"quote": b["quote"], "reply": b["reply"], "failed": b["failed"]} for b in batch],
+                        [{"quote": b["quote"], "reply": b["reply"], "failed": b["failed"], "status": b["status"]}
+                         for b in batch],
                         [c.text for c in plan.skipped_old])
                     result["batch"] = [{k: v for k, v in b.items() if k not in {"reply", "draft"}} for b in batch]
                     result["combined_customer_reply"] = combined

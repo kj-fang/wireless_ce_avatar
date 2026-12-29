@@ -157,7 +157,12 @@
     $('run-state').textContent = event.phase === 'started' ? `${names[event.role]} working` : event.state || 'Running';
   }
   function result(data) {
-    $('result').classList.remove('empty'); $('result').textContent = data.reviewer_draft;
+    const customer = data.combined_customer_reply || (data.state.status === 'BLOCKED' ? '' : data.customer_reply) || '';
+    $('result').classList.remove('empty');
+    $('result').textContent = customer || 'No customer-ready draft is available. Manual review is required.';
+    $('reviewer-result').textContent = data.reviewer_draft || '';
+    $('reviewer-details').hidden = !data.reviewer_draft;
+    $('reviewer-details').open = false;
     $('route-label').textContent = data.final_route || 'No route selected';
     const calls = data.state.usage_calls || [];
     const reported = calls.reduce((total, call) => total + (call.total_tokens || 0), 0);
@@ -200,6 +205,7 @@
     nodes.forEach(node => { logs[node.dataset.role] = []; node.classList.remove('running', 'completed', 'failed'); node.querySelector('.agent-status').textContent = node.classList.contains('unavailable') ? 'Unavailable' : 'Ready'; });
     edges.forEach(path => path.classList.remove('active', 'visited'));
     $('error').hidden = true; $('result').textContent = 'Waiting for result...'; $('result').classList.add('empty');
+    $('reviewer-details').hidden = true; $('reviewer-details').open = false; $('reviewer-result').textContent = '';
     usageCost = null;
     $('route-label').textContent = 'Routing pending'; $('usage-label').textContent = 'Awaiting usage';
     $('evidence-details').hidden = true; $('round-count').querySelector('strong').textContent = '0 / 3';

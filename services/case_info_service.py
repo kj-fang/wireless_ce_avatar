@@ -275,12 +275,16 @@ class CaseService:
         return vf_session
 
     @staticmethod
-    def process_case(case_context: CaseContext) -> CaseContext:
+    def process_case(case_context: CaseContext, *, download_root: str | None = None) -> CaseContext:
         key = app_config.key
         if not case_context.case_nbr:
             return case_context
 
-        CaseService._prepare_case_download_dir(case_context)
+        if download_root is None:
+            CaseService._prepare_case_download_dir(case_context)
+        else:
+            case_context.case_download_dir = os.path.join(download_root, case_context.case_nbr)
+            os.makedirs(case_context.case_download_dir, exist_ok=True)
         case_fields = CaseService._get_case_info_from_snowflake(case_context.case_nbr, key.snowflake_passwd)
 
         if case_fields is not None:

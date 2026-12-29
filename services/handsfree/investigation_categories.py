@@ -8,11 +8,11 @@ from dataclasses import dataclass
 
 CATEGORY_SKILLS = {
     "connectivity": {
-        "wifi": ("connection_flow",),
+        "wifi": ("connection_flow", "assert_code_analysis"),
         "bt": ("BREDR_and_LE_create_Connection", "Bluetooth_Connection_Lifecycle_Analysis"),
     },
     "disconnection": {
-        "wifi": ("disconnection_analysis",),
+        "wifi": ("disconnection_analysis", "assert_code_analysis"),
         "bt": ("Bluetooth_device_abnormal_disconnected", "Bluetooth_Connection_Lifecycle_Analysis"),
     },
     "roaming": {"wifi": ("Roaming_Analysis",)},

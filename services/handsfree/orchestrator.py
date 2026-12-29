@@ -15,6 +15,7 @@ deliberately not consulted anywhere yet.
 from __future__ import annotations
 
 import copy
+import os
 import re
 import threading
 import time
@@ -93,14 +94,19 @@ def start_check_now(owner_name: Optional[str] = None,
     """Kick off a background check run. Returns {ok, error?}."""
     if not _run_lock.acquire(blocking=False):
         return {"ok": False, "error": "a check run is already in progress"}
-    store = _store()
-    cfg = store.load_config()
-    owner = (owner_name or "").strip() or cfg.get("owner_name") or ""
-    if not owner:
+    try:
+        from . import analysis_mode
+        store = analysis_mode.store_for_mode(_store(), analysis_mode.load())
+        cfg = store.load_config()
+        owner = (owner_name or "").strip() or cfg.get("owner_name") or ""
+        if not owner:
+            _run_lock.release()
+            return {"ok": False, "error": "no owner name configured"}
+        if owner_name and owner != cfg.get("owner_name"):
+            store.save_config({"owner_name": owner})
+    except Exception:
         _run_lock.release()
-        return {"ok": False, "error": "no owner name configured"}
-    if owner_name and owner != cfg.get("owner_name"):
-        store.save_config({"owner_name": owner})
+        raise
 
     _set_state(status="running", owner=owner, created_date=created_date,
                started_at=time.time(),
@@ -113,7 +119,7 @@ def start_check_now(owner_name: Optional[str] = None,
 
 
 def _track_event(kind: str, *, draft_id: str = "", case_nbr: str = "", via: str = "",
-                 key: str = "", update_only: bool = False, **details) -> None:
+                 key: str = "", update_only: bool = False, gather_root: str = "", **details) -> None:
     """Usage record of one step of a draft's life before the post
     (gather_service.record_handsfree_event): the server processed a case, a
     reviewer opened / edited / rejected a draft. `update_only` adds to an
@@ -125,7 +131,8 @@ def _track_event(kind: str, *, draft_id: str = "", case_nbr: str = "", via: str 
         from . import scheduler
         gather_service.record_handsfree_event(
             kind, draft_id=draft_id, case_nbr=case_nbr, via=via, key=key,
-            handsfree_role=scheduler.role(), details=details, update_only=update_only)
+            handsfree_role=scheduler.role(), details=details, update_only=update_only,
+            **({"root_override": gather_root} if gather_root else {}))
     except Exception as e:
         print(f"[handsfree] {kind} of {draft_id or case_nbr} not recorded for usage tracking: "
               f"{type(e).__name__}: {e}")
@@ -164,7 +171,7 @@ def _track_removed(rows: list, *, reason: str) -> None:
             print(f"[handsfree] removal not recorded for usage tracking: {type(e).__name__}: {e}")
 
 
-def _track_processed(rec: dict, *, outcome: str, primary: bool, started: float) -> None:
+def _track_processed(rec: dict, *, outcome: str, primary: bool, started: float, gather_root: str = "") -> None:
     """One `processed` event per queue row the server wrote: the denominator
     of the review funnel. `trigger` is the run that produced it (the run
     state's mode: "auto-scan (scheduled)", "single-case", ...)."""
@@ -177,6 +184,7 @@ def _track_processed(rec: dict, *, outcome: str, primary: bool, started: float) 
         mode=str(rec.get("mode") or ""), source=str(rec.get("source") or "ips"),
         trial=bool(rec.get("trial")), owner_name=str(rec.get("owner_name") or ""),
         confidence=rec.get("confidence"),
+        gather_root=gather_root,
         processing_seconds=round(max(0.0, time.time() - started), 1))
 
 
@@ -204,6 +212,11 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
                                     "fr_draft_id": ""})
     started = time.time()
     runner = HandsfreeRunner(progress_cb=_progress, snapshot_cb=_snapshot)
+    from . import analysis_mode
+    settings = analysis_mode.load()
+    store = analysis_mode.store_for_mode(store, settings)
+    runner._analysis_environment = analysis_mode.environment_for_mode(
+        settings["mode"], os.environ, settings["paths"])
     # Setting "reader_sees_images": passed only when on, so with it off the
     # call is the one every runner (and stand-in for it) has always taken.
     reader_images = ({"reader_sees_images": True}
@@ -227,7 +240,7 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
         trial = bool(store.load_config().get("trial_mode"))
     trial = bool(trial)
 
-    if analysis.mode in ("unsupported", "investigation_only"):
+    if analysis.mode in ("unsupported", "investigation_only") or settings["mode"] == "robot":
         store.mark_skipped(case_nbr, analysis.error, owner_name=owner_name)
         store.record_skipped(case_nbr=case_nbr, case_id=case_id or analysis.case_id,
                              subject=subject or analysis.subject,
@@ -243,7 +256,9 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
         _track_processed({"draft_id": f"{case_nbr}__skipped_{run_stamp}", "case_nbr": case_nbr,
                           "mode": analysis.mode, "source": source, "owner_name": owner_name,
                           "trial": trial},
-                         outcome="skipped", primary=True, started=started)
+                         outcome="skipped", primary=True, started=started,
+                         **({"gather_root": settings["paths"]["gather"]}
+                            if settings["mode"] == "robot" else {}))
         return None
 
     fr_rec = None
@@ -556,7 +571,11 @@ def run_auto_scan(store: HandsfreeStore, owner: str = "", max_cases: int = 10,
               "open cases of " + ", ".join(f"'{o}'" for o in owner_list))
     summary: dict = {"ok": True, "trigger": trigger, "started_at": started.isoformat(),
                      "source": source, "cases": []}
+    store_ready = False
     try:
+        from . import analysis_mode
+        store = analysis_mode.store_for_mode(store, analysis_mode.load())
+        store_ready = True
         _set_state(status="running", owner=owner or None, mode=f"auto-scan ({trigger})",
                    started_at=time.time(), events=[], cases=[], case_details={}, error=None)
         if on_start is not None:
@@ -596,7 +615,9 @@ def run_auto_scan(store: HandsfreeStore, owner: str = "", max_cases: int = 10,
                 if len(views) > 1:
                     _log_event(f"list view '{view}': {len(view_refs)} case(s), "
                                f"{len(fresh)} not already listed by an earlier view")
-            updates = ips.find_customer_updates([c.case_id for c in refs], since_iso)
+            updates = ips.find_customer_updates(
+                [c.case_id for c in refs], since_iso,
+                **({"any_author": True} if isinstance(store, analysis_mode.RobotStore) else {}))
             work, skipped_closed = select_list_view_work(
                 refs, updates, store.ledger_entry, include_closed=trial)
             line = (f"{len(refs)} case(s) in "
@@ -616,7 +637,9 @@ def run_auto_scan(store: HandsfreeStore, owner: str = "", max_cases: int = 10,
             for o in owner_list:
                 open_cases = ips.find_open_cases(o)
                 o_since = owner_since[o]
-                updates = ips.find_customer_updates([c.case_id for c in open_cases], o_since)
+                updates = ips.find_customer_updates(
+                    [c.case_id for c in open_cases], o_since,
+                    **({"any_author": True} if isinstance(store, analysis_mode.RobotStore) else {}))
                 o_work = select_auto_work(open_cases, updates, store.ledger_entry, o_since)
                 fresh = [w for w in o_work if w[0].case_nbr not in seen_nbrs]
                 seen_nbrs.update(w[0].case_nbr for w in fresh)
@@ -691,7 +714,8 @@ def run_auto_scan(store: HandsfreeStore, owner: str = "", max_cases: int = 10,
     except Exception as e:
         print(f"[handsfree] auto-scan failed:\n{traceback.format_exc()}")
         summary.update(ok=False, error=f"{type(e).__name__}: {e}")
-        store.save_config({"auto_last_result": f"failed: {type(e).__name__}: {e}"})
+        if store_ready:
+            store.save_config({"auto_last_result": f"failed: {type(e).__name__}: {e}"})
         _set_state(status="error", error=f"{type(e).__name__}: {e}",
                    finished_at=time.time())
         _log_event(f"auto-scan FAILED: {e}")
@@ -833,7 +857,11 @@ def run_email_scan(store: HandsfreeStore, *, folder: str = "Inbox", max_cases: i
     summary: dict = {"ok": True, "trigger": trigger, "source": source,
                      "started_at": started.isoformat(timespec="seconds"),
                      "cases": [], "skipped": []}
+    store_ready = False
     try:
+        from . import analysis_mode
+        store = analysis_mode.store_for_mode(store, analysis_mode.load())
+        store_ready = True
         _set_state(status="running", owner=None, mode=f"email-scan ({trigger})",
                    source=source, started_at=time.time(), events=[], cases=[],
                    case_details={}, error=None)
@@ -945,13 +973,15 @@ def run_email_scan(store: HandsfreeStore, *, folder: str = "Inbox", max_cases: i
                    "as an Outlook draft")
     except ol.OutlookUnavailable as e:
         summary.update(ok=False, error=str(e))
-        store.save_config({"email_last_result": f"failed: {e}"})
+        if store_ready:
+            store.save_config({"email_last_result": f"failed: {e}"})
         _set_state(status="error", error=str(e), finished_at=time.time())
         _log_event(f"email-scan FAILED: {e}")
     except Exception as e:
         print(f"[handsfree] email-scan failed:\n{traceback.format_exc()}")
         summary.update(ok=False, error=f"{type(e).__name__}: {e}")
-        store.save_config({"email_last_result": f"failed: {type(e).__name__}: {e}"})
+        if store_ready:
+            store.save_config({"email_last_result": f"failed: {type(e).__name__}: {e}"})
         _set_state(status="error", error=f"{type(e).__name__}: {e}", finished_at=time.time())
         _log_event(f"email-scan FAILED: {e}")
     finally:
@@ -969,6 +999,8 @@ def run_email_case(store: HandsfreeStore, case_nbr: str, *, reply_all: bool = Tr
         return {"ok": False, "error": "a run is already in progress"}
     nbr = str(case_nbr)
     try:
+        from . import analysis_mode
+        store = analysis_mode.store_for_mode(store, analysis_mode.load())
         _set_state(status="running", owner=None, mode="email-case",
                    source=f"email thread of case {nbr}", case_nbr=nbr,
                    started_at=time.time(), events=[], cases=[{"case_nbr": nbr, "email": True}],

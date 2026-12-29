@@ -338,9 +338,30 @@ class TestParallel(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         events, result = load_replay(self.root, "01090001")
         self.assertEqual([item["status"] for item in result["batch"]], ["FAILED", "COMPLETED"])
-        self.assertIn("could not complete this analysis", result["combined_customer_reply"])
+        self.assertIn("Further technical review is needed", result["combined_customer_reply"])
         self.assertIn("Answer 2", result["combined_customer_reply"])
         self.assertNotIn("sk-secret", json.dumps(result))
+
+    def test_a_blocked_request_never_publishes_its_partial_reply(self):
+        from types import SimpleNamespace
+        calls = []
+        base_runner = self.batch_runner(calls)
+
+        def runner(*args, **kwargs):
+            result = base_runner(*args, **kwargs)
+            if len(calls) == 1:
+                result["state"]["status"] = "BLOCKED"
+                result["customer_reply"] = "Internal partial log analysis"
+            return result
+
+        self.run_case(self.BATCH, runner=runner, since="2026-12-14T00:00:00",
+                      log_snapshot=self.SNAPSHOT,
+                      log_runner=SimpleNamespace(prepare_archive_log=lambda *args, **kwargs: {}))
+        _events, result = load_replay(self.root, "01090001")
+        self.assertEqual([item["status"] for item in result["batch"]], ["BLOCKED", "COMPLETED"])
+        self.assertIn("Further technical review is needed", result["combined_customer_reply"])
+        self.assertIn("Answer 2", result["combined_customer_reply"])
+        self.assertNotIn("Internal partial log analysis", result["combined_customer_reply"])
 
     def test_two_requests_run_through_the_real_controller_and_leave_both_comments_handled(self):
         rows = [["2026-12-14T09:01:00", "Customer", "Please help analyze why Wi-Fi disconnected after resume"],

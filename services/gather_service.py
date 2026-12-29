@@ -527,8 +527,8 @@ def _handsfree_post_path(post_event_id: str, user: str) -> Path:
     return user_dir / f"{_safe_id(post_event_id)}.json"
 
 
-def _handsfree_event_path(event_id: str, user: str) -> Path:
-    root = _mode_root(_resolve_root())
+def _handsfree_event_path(event_id: str, user: str, root_override: Optional[str] = None) -> Path:
+    root = _mode_root(Path(root_override) if root_override else _resolve_root())
     user_dir = root / "handsfree_events" / _safe_id(user)
     user_dir.mkdir(parents=True, exist_ok=True)
     return user_dir / f"{_safe_id(event_id)}.json"
@@ -2390,7 +2390,7 @@ def _event_details(details: Optional[dict]) -> dict:
     return out
 
 
-def _do_record_handsfree_event(event: dict, update_only: bool = False) -> None:
+def _do_record_handsfree_event(event: dict, update_only: bool = False, root_override: Optional[str] = None) -> None:
     """Write one funnel event. A second write of the same event id keeps the
     EARLIER of the two times and adds what the later call knows (a view is
     reported when the draft is opened and again, with its duration, when it
@@ -2400,7 +2400,8 @@ def _do_record_handsfree_event(event: dict, update_only: bool = False) -> None:
     when there is none."""
     user = _current_user()
     try:
-        path = _handsfree_event_path(event["event_id"], user)
+        path = (_handsfree_event_path(event["event_id"], user, root_override)
+            if root_override else _handsfree_event_path(event["event_id"], user))
         with _lock_for(path):
             if update_only and not path.exists():
                 return
@@ -2442,7 +2443,8 @@ def _do_record_handsfree_event(event: dict, update_only: bool = False) -> None:
     # and no post would otherwise leave the published reach, view and
     # backlog numbers standing still. The helper itself keeps rebuilds
     # apart (_AGG_COOLDOWN_SEC), so a burst of events costs one.
-    _maybe_rebuild_aggregates_async()
+    if not root_override:
+        _maybe_rebuild_aggregates_async()
 
 
 def record_handsfree_event(
@@ -2455,6 +2457,7 @@ def record_handsfree_event(
     handsfree_role: str = "",
     details: Optional[dict] = None,
     update_only: bool = False,
+    root_override: Optional[str] = None,
 ) -> str:
     """Record one step of a Beacon draft's life (HANDSFREE_EVENT_KINDS).
 
@@ -2500,7 +2503,8 @@ def record_handsfree_event(
             "case_nbr": (check_ips_utils.normalise_ips(str(case_nbr or ""))
                          or str(case_nbr or "")[:20]),
         }
-        threading.Thread(target=_do_record_handsfree_event, args=(event, bool(update_only)),
+        args = (event, bool(update_only), root_override) if root_override else (event, bool(update_only))
+        threading.Thread(target=_do_record_handsfree_event, args=args,
                          daemon=True, name="gather-handsfree-event").start()
         return event["event_id"]
     except Exception as e:

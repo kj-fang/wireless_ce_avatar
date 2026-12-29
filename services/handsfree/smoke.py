@@ -1425,6 +1425,24 @@ def smoke_runner(tmp: Path) -> None:
               and "reports this case as resolved" in drafts_r[0]["draft_plain"]
               and "passing after the BT driver upgrade" in drafts_r[0]["draft_plain"],
               str([(d["mode"], d["draft_plain"][:80]) for d in drafts_r]))
+
+        resolved_q = dict(resolved_reply, request_type="question",
+                          customer_question="Can you close the case now?")
+        fake_llm.chat_text = lambda messages, system_content=None: json.dumps(resolved_q)
+        store14r3 = HandsfreeStore(tmp / "handsfree_s14r3")
+        orch._analyze_and_enqueue(store14r3, "01234567")
+        drafts_r3 = [store14r3.get(draft["draft_id"])
+                 for draft in store14r3.list_drafts(include_closed=True)]
+        analysis_r3 = drafts_r3[0]["analysis"] if drafts_r3 else {}
+        stages_r3 = [stage["name"] for stage in analysis_r3.get("stages", [])]
+        check("S14.r3 resolved thread whose latest comment is a question -> 'resolved' note "
+              "naming the question; no Echo answer or driver check",
+              [draft["mode"] for draft in drafts_r3] == ["resolved"]
+              and "answer_question" not in stages_r3 and "driver_check" not in stages_r3
+              and "also asks (not answered by Beacon): Can you close the case now?"
+                  in drafts_r3[0]["draft_plain"],
+              f"modes={[draft['mode'] for draft in drafts_r3]} stages={stages_r3}")
+
         fake_llm.chat_text = lambda messages, system_content=None: json.dumps(waiting_reply)
         # Intel spoke but asked for nothing (internal status note only, as in
         # _fake_process): the reader's "customer owns" is not trusted.

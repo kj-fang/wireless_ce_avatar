@@ -587,6 +587,11 @@ def compose_plain(analysis: CaseAnalysis) -> str:
             + (f" — {analysis.subject}" if analysis.subject else ""),
             "The thread reports this case as resolved — no analysis run, no request sent.",
             f"Next action: {analysis.next_action or '(not stated)'}",
+        ]
+        if analysis.request_type == "question" and analysis.customer_question.strip():
+            parts.append("The customer's latest comment also asks (not answered by Beacon): "
+                         + analysis.customer_question.strip())
+        parts += [
             "Please confirm and close the case, or re-open it if the issue still occurs.",
             "",
             _FOOTER,

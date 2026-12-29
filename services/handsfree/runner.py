@@ -1315,6 +1315,18 @@ class HandsfreeRunner:
                       f"(from the {analysis.domain_decision['winner_label']})"
                       + (f", sub-category {analysis.issue_subcategory}"
                          if analysis.issue_subcategory else ""))
+
+        if (analysis.case_reader or {}).get("case_status") == "resolved":
+            with self._stage(analysis, "check_case_info"):
+                self.progress("check_case_info",
+                              "thread reports the case resolved — analysis and "
+                              f"requests skipped ({analysis.next_action})")
+            analysis.mode = "resolved"
+            analysis.ok = True
+            analysis.error = ("thread reports the case resolved — analysis and "
+                              "request replies skipped")
+            return analysis
+
         # -- question gate ------------------------------------------------------
         # Category work above is done, so a question case now has the same
         # triage / issue_domain / case_reader fields as a debug case. The
@@ -1364,20 +1376,6 @@ class HandsfreeRunner:
         # base what to request from the customer next / the next debug steps
         # for this kind of issue — in the background, shown in its own panel.
         self._start_echo_advice(analysis, case_ctx)
-
-        # The thread says the issue is fixed / verified / closable (seen on
-        # 01034956: passing after the BT driver upgrade): nothing to analyze or
-        # ask. Reviewer-only note, like waiting_customer.
-        if (analysis.case_reader or {}).get("case_status") == "resolved":
-            with self._stage(analysis, "check_case_info"):
-                self.progress("check_case_info",
-                              "thread reports the case resolved — analysis and "
-                              f"requests skipped ({analysis.next_action})")
-            analysis.mode = "resolved"
-            analysis.ok = True
-            analysis.error = ("thread reports the case resolved — analysis and "
-                              "request replies skipped")
-            return analysis
 
         # Ball with the customer (Intel already asked for logs / info / repro
         # and nothing came back): nothing to analyze and nothing to ask.

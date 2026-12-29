@@ -108,7 +108,7 @@
 <script>
 const DATA_URL = {{ url_for('handsfree.telemetry_data') | tojson }};
 {% raw %}
-const POLL_MS = 2000, AUTO_REFRESH_MS = 5 * 60 * 1000;
+const POLL_MS = 2000, PENDING_MS = 500, AUTO_REFRESH_MS = 5 * 60 * 1000;
 const $ = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g,
   c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
@@ -240,7 +240,9 @@ async function update(refresh) {
   }
   busy = false;
   const r = d.report;
-  if (r && d.stamp !== shownStamp) { shownStamp = d.stamp; shownAsOf = r.as_of; render(r); }
+  // While the server check is under way the answer has no names yet. What is
+  // on screen stays until the check has answered, so nothing flickers.
+  if (r && d.stamp !== shownStamp && !(d.people_pending && shownStamp)) { shownStamp = d.stamp; shownAsOf = r.as_of; render(r); }
   $('refresh').disabled = d.loading;
   $('error').hidden = !d.error;
   $('error').textContent = d.error ? d.error + (shownAsOf ? ' The numbers below are from the last successful read.' : '') : '';
@@ -251,7 +253,7 @@ async function update(refresh) {
       : shownAsOf ? 'Checking for new records.' : 'Looking for records on the shared folder. The first read can take a minute or two.'),
   ].filter(Boolean).join(' ');
   if (refreshWanted) { refreshWanted = false; update(true); return; }
-  timer = setTimeout(update, d.loading ? POLL_MS : AUTO_REFRESH_MS);
+  timer = setTimeout(update, d.people_pending ? PENDING_MS : d.loading ? POLL_MS : AUTO_REFRESH_MS);
 }
 $('refresh').addEventListener('click', () => update(true));
 

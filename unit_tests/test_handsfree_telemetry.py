@@ -243,7 +243,7 @@ class TestTelemetryReader(unittest.TestCase):
         # forced re-probe must never reach the real primary / backup share.
         self.probe = patch.object(telemetry.helpers, "get_load_path_cached", return_value=None)
         # The server check reads the shared Handsfree settings: never from a test.
-        self.server = patch.object(telemetry, "_is_server", return_value=True)
+        self.server = patch.object(telemetry, "_server_view", return_value=(True, False))
         for p in (self.probe, self.server,
                   patch.object(gather, "_root_cache", self.tmp),
                   patch.object(gather, "_outbox_root", None),
@@ -386,7 +386,7 @@ class TestTelemetryReader(unittest.TestCase):
         self.assertEqual(on_server["reviewers"][0]["account"], "someone")
         self.assertEqual(on_server["owners"][0]["name"], "Owner One")
         self.assertEqual(on_server["posts"][0]["account"], "someone")
-        with patch.object(telemetry, "_is_server", return_value=False):
+        with patch.object(telemetry, "_server_view", return_value=(False, False)):
             answer = telemetry.snapshot()
         elsewhere = answer["report"]
         self.assertFalse(elsewhere["people"])
@@ -406,7 +406,7 @@ class TestTelemetryReader(unittest.TestCase):
         with_names = telemetry.snapshot()
         self.assertIn("someone", json.dumps(with_names))
         self.assertEqual(telemetry.snapshot()["stamp"], with_names["stamp"])     # nothing changed
-        with patch.object(telemetry, "_is_server", return_value=False), \
+        with patch.object(telemetry, "_server_view", return_value=(False, False)), \
                 patch.object(telemetry, "_load", side_effect=telemetry.TelemetryUnavailable("down")):
             telemetry._refresh()                              # the later read fails
             without = telemetry.snapshot()
@@ -417,10 +417,23 @@ class TestTelemetryReader(unittest.TestCase):
         self.assertNotEqual(without["stamp"], with_names["stamp"])               # the page draws again
         self.assertEqual(telemetry.snapshot()["stamp"], with_names["stamp"])     # and when the role is back
 
-    def test_no_server_check_while_there_is_nothing_to_show(self):
-        with patch.object(telemetry.threading, "Thread"), \
-                patch.object(telemetry, "_is_server", side_effect=AssertionError("not needed")):
-            self.assertIsNone(telemetry.snapshot()["report"])
+    def test_while_the_server_check_is_under_way_the_answer_has_no_names_and_says_so(self):
+        self._write("handsfree_events", "a", _processed("A", 2))
+        self._write("handsfree_events", "v", _event("viewed", "A", 1, user="someone"))
+        telemetry._refresh()
+        self.assertFalse(telemetry.snapshot()["people_pending"])
+        with patch.object(telemetry, "_server_view", return_value=(False, True)):
+            answer = telemetry.snapshot()
+        self.assertTrue(answer["people_pending"])
+        self.assertNotIn("someone", json.dumps(answer))
+        self.assertEqual(answer["report"]["path"]["drafts"][0], 1)       # the totals are not held back
+
+    def test_the_server_check_is_asked_before_there_is_a_report(self):
+        """So that it has answered by the time the first report is ready."""
+        with patch.object(telemetry.threading, "Thread"):
+            answer = telemetry.snapshot()
+        self.assertIsNone(answer["report"])
+        telemetry._server_view.assert_called_once()
 
     def test_failed_refresh_keeps_the_last_report(self):
         self._write("handsfree_events", "a", _processed("A", 1))
@@ -484,6 +497,8 @@ class TestTelemetryServerCheck(unittest.TestCase):
         for p in (self.role,
                   patch("configs.path_configs.HANDSFREE_DIR", str(self.dir)),
                   patch.object(telemetry, "_settings_cache", None),
+                  patch.dict(telemetry._server_check,
+                             {"ok": False, "at": None, "started": 0.0, "running": False}),
                   patch.object(queue, "open_store", side_effect=AssertionError("store opened")),
                   patch.object(queue, "handsfree_root", side_effect=AssertionError("share probed")),
                   patch.object(scheduler, "_store", side_effect=AssertionError("store opened"))):
@@ -529,32 +544,59 @@ class TestTelemetryServerCheck(unittest.TestCase):
         self.role.stop()
         self.addCleanup(self.role.start)
         with patch.object(self.scheduler, "role", return_value="client"), \
-                patch.object(telemetry, "_shared_settings", side_effect=AssertionError("read")):
+                patch.object(telemetry, "_shared_settings", side_effect=AssertionError("read")), \
+                patch.object(telemetry.threading, "Thread", side_effect=AssertionError("checked")):
             self.assertFalse(telemetry._is_server())
+            self.assertEqual(telemetry._server_view(), (False, False))
 
-    def test_a_share_that_hangs_is_a_no_and_does_not_pile_up_checks(self):
+    def _settled(self):
+        """Wait for the check under way; what an answer then says."""
+        for _ in range(300):
+            if not telemetry._server_check["running"]:
+                return telemetry._server_view()
+            time.sleep(0.01)
+        self.fail("the server check never finished")
+
+    def test_a_request_gets_the_answer_of_a_background_check(self):
+        self._settings(json.dumps({"server_host": self.scheduler._this_host()}))
+        self.assertEqual(telemetry._server_view(), (False, True))      # no names yet, ask again
+        self.assertEqual(self._settled(), (True, False))
+        with patch.object(telemetry, "_is_server", side_effect=AssertionError("checked again")):
+            self.assertEqual(telemetry._server_view(), (True, False))  # one answer serves a while
+
+    def test_a_lost_role_is_seen_once_the_last_answer_is_old(self):
+        self._settings(json.dumps({"server_host": self.scheduler._this_host()}))
+        telemetry._server_view()
+        self.assertEqual(self._settled(), (True, False))
+        self._settings(json.dumps({"server_host": "another-box-with-a-longer-name"}))
+        with patch.object(telemetry, "_SERVER_CHECK_MAX_AGE_S", -1):       # any answer is too old
+            self.assertEqual(telemetry._server_view(), (False, True))  # the old yes is not used
+            for _ in range(300):
+                if not telemetry._server_check["running"]:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(telemetry._server_view(), (False, False))
+
+    def test_a_share_that_hangs_holds_up_no_request_and_becomes_a_no(self):
         import threading
         release, calls = threading.Event(), []
 
         def hang():
             calls.append(1)
-            release.wait(5)
-            return {}
+            release.wait(10)
+            return True
 
         self.addCleanup(release.set)
-        with patch.object(telemetry, "_SERVER_CHECK_TIMEOUT_S", 0.05), \
-                patch.object(telemetry, "_shared_settings", side_effect=hang):
-            self.assertFalse(telemetry._is_server())
-            self.assertFalse(telemetry._is_server())          # the first check still waits
-            self.assertEqual(len(calls), 1)
+        with patch.object(telemetry, "_is_server", side_effect=hang):
+            started = time.monotonic()
+            self.assertEqual(telemetry._server_view(), (False, True))
+            self.assertEqual(telemetry._server_view(), (False, True))      # still within its time
+            self.assertLess(time.monotonic() - started, 1.0)               # nobody waited for it
+            with patch.object(telemetry, "_SERVER_CHECK_TIMEOUT_S", -1):   # its time is up
+                self.assertEqual(telemetry._server_view(), (False, False))  # too long: a no
+            self.assertEqual(len(calls), 1)                                # and no second check beside it
             release.set()
-            for _ in range(100):                              # the gate opens when it returns
-                if telemetry._check_gate.acquire(blocking=False):
-                    telemetry._check_gate.release()
-                    break
-                time.sleep(0.01)
-            else:
-                self.fail("the server check never finished")
+            self.assertEqual(self._settled(), (True, False))               # the answer is used when it comes
 
 
 class TestTelemetryRoutes(BaseTestCase):

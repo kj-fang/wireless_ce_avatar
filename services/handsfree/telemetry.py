@@ -180,9 +180,11 @@ def _load() -> tuple[list, list, int]:
     return posts, events, unreadable
 
 
-_SERVER_CHECK_TIMEOUT_S = 5
+_SERVER_CHECK_TIMEOUT_S = 5       # a check that takes longer counts as a no
+_SERVER_CHECK_MAX_AGE_S = 5       # how long one answer of the check is used
 _settings_cache: Optional[tuple] = None          # ((mtime_ns, size), settings)
-_check_gate = threading.Lock()                   # one server check at a time
+# The last server check and the one under way; times are time.monotonic().
+_server_check: dict[str, Any] = {"ok": False, "at": None, "started": 0.0, "running": False}
 
 
 def _shared_settings() -> dict:
@@ -238,40 +240,61 @@ def _shared_settings() -> dict:
 
 def _is_server() -> bool:
     """Whether this PC is the Beacon server right now, by the rule that
-    guards the server-only routes. Asked for every answer, not once per
-    read: a PC can lose the role while a report with names is in memory.
+    guards the server-only routes. A PC started as a client never is, and
+    reads nothing to know it. One started as the server reads the shared
+    settings, without writing; settings that cannot be read are a no.
 
-    A PC started as a client never is, and reads nothing to know it. One
-    started as the server reads the shared settings, without writing and for
-    at most _SERVER_CHECK_TIMEOUT_S. Whatever cannot be confirmed in that
-    time (the settings cannot be read, the share hangs) is a no."""
+    This can wait for the share: a request never calls it (_server_view)."""
     try:
         from . import scheduler
-        if scheduler.role() != "server":
-            return False
+        return (scheduler.role() == "server"
+                and not scheduler.server_only_refusal(_shared_settings()))
     except Exception as e:
         print(f"[telemetry] server check failed: {type(e).__name__}: {e}")
         return False
-    if not _check_gate.acquire(timeout=_SERVER_CHECK_TIMEOUT_S):
-        return False                     # an earlier check still waits for the share
-    answer: list = []
 
-    def check() -> None:
-        try:
-            answer.append(not scheduler.server_only_refusal(_shared_settings()))
-        except Exception as e:
-            print(f"[telemetry] server check failed: {type(e).__name__}: {e}")
-        finally:
-            _check_gate.release()
 
-    worker = threading.Thread(target=check, daemon=True, name="handsfree-telemetry-server-check")
+def _check_server() -> None:
+    ok = False
     try:
-        worker.start()
+        ok = _is_server()
+    finally:
+        with _lock:
+            _server_check.update(ok=ok, at=time.monotonic(), running=False)
+
+
+def _server_view() -> tuple[bool, bool]:
+    """(names may go out, a check is under way), without waiting for anything.
+
+    The role is checked in the background and one answer is used for
+    _SERVER_CHECK_MAX_AGE_S, so a PC that lost the role stops getting names
+    within seconds, and a settings share that stalls never holds up a
+    request. Until a check has answered, the names stay out and the page is
+    told to ask again. A check that has not answered within
+    _SERVER_CHECK_TIMEOUT_S is a no; no second one is started beside it."""
+    try:
+        from . import scheduler
+        if scheduler.role() != "server":
+            return False, False                   # a client: nothing to check
+    except Exception as e:
+        print(f"[telemetry] server check failed: {type(e).__name__}: {e}")
+        return False, False
+    now = time.monotonic()
+    with _lock:
+        at = _server_check["at"]
+        if at is not None and now - at <= _SERVER_CHECK_MAX_AGE_S:
+            return bool(_server_check["ok"]), False
+        if _server_check["running"]:
+            return False, now - _server_check["started"] <= _SERVER_CHECK_TIMEOUT_S
+        _server_check.update(running=True, started=now)
+    try:
+        threading.Thread(target=_check_server, daemon=True,
+                         name="handsfree-telemetry-server-check").start()
     except RuntimeError:
-        _check_gate.release()
-        return False
-    worker.join(_SERVER_CHECK_TIMEOUT_S)
-    return bool(answer and answer[0])
+        with _lock:
+            _server_check.update(running=False)
+        return False, False
+    return False, True
 
 
 PEOPLE_TABLES = ("reviewers", "owners")
@@ -313,13 +336,15 @@ def _refresh() -> None:
 
 def snapshot(refresh: bool = False) -> dict:
     """What the page shows now; starts a background read when asked to, or
-    when the numbers are missing or older than MAX_AGE_SEC. Never waits for
-    the usage records.
+    when the numbers are missing or older than MAX_AGE_SEC. Never waits:
+    not for the usage records and not for the server check.
 
     The report in memory is the whole one. What goes out is decided here,
     for each answer (for_this_pc): a report read while this PC was the
     Beacon server must not keep its names after the role is gone, or while
-    it cannot be confirmed - also when no later read succeeds.
+    it cannot be confirmed - also when no later read succeeds. While the
+    check is under way the answer has no names and ``people_pending`` is
+    true: the page asks again shortly.
 
     A failed read is tried again like any other: on an explicit ``refresh``,
     or once MAX_AGE_SEC has passed since the last attempt. Not sooner, so a
@@ -334,7 +359,9 @@ def snapshot(refresh: bool = False) -> dict:
         report, read_at = _state["report"], _state["read_at"]
     if start:
         threading.Thread(target=_refresh, daemon=True, name="handsfree-telemetry").start()
-    server = report is not None and _is_server()
+    # Asked also while there is no report yet, so that the check has
+    # answered by the time the first report is ready.
+    server, out["people_pending"] = _server_view()
     out["report"] = None if report is None else for_this_pc(report, server)
     # The page draws again when the stamp changes: on a new read (as_of has
     # whole seconds only), and when the names come or go on the same read.

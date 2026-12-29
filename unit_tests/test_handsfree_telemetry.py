@@ -581,17 +581,44 @@ class TestTelemetryServerCheck(unittest.TestCase):
             time.sleep(0.01)
         self.fail("the server check never finished")
 
+    def _held_check(self):
+        """Hold the background check until the returned event is set, so that
+        "a check is under way" is a state a test can stand in, not a race."""
+        import threading
+        go, real = threading.Event(), telemetry._is_server
+
+        def held():
+            go.wait(10)
+            return real()
+
+        held_check = patch.object(telemetry, "_is_server", side_effect=held)
+        held_check.start()
+        self.addCleanup(held_check.stop)
+        self.addCleanup(go.set)
+        return go
+
+    def _finished(self):
+        for _ in range(500):
+            if not telemetry._server_check["running"]:
+                return
+            time.sleep(0.01)
+        self.fail("the server check never finished")
+
     def test_a_check_that_answers_at_once_serves_the_request_that_started_it(self):
         self._settings(json.dumps({"server_host": self.scheduler._this_host()}))
-        self.assertEqual(telemetry._server_view(), (True, False))
-        self._settings(json.dumps({"server_host": "another-box-with-a-longer-name"}))
-        with patch.object(telemetry, "_SERVER_CHECK_MAX_AGE_S", -1):       # any answer is too old
-            self.assertEqual(telemetry._server_view(), (False, False))     # no names, nothing pending
+        with patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 10):         # however slow this machine is
+            self.assertEqual(telemetry._server_view(), (True, False))
+            self._settings(json.dumps({"server_host": "another-box-with-a-longer-name"}))
+            with patch.object(telemetry, "_SERVER_CHECK_MAX_AGE_S", -1):   # any answer is too old
+                self.assertEqual(telemetry._server_view(), (False, False))  # no names, nothing pending
 
     def test_a_request_gets_the_answer_of_a_background_check(self):
         self._settings(json.dumps({"server_host": self.scheduler._this_host()}))
-        with patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 0):
+        go = self._held_check()
+        with patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 0.01):
             self.assertEqual(telemetry._server_view(), (False, True))  # no names yet, ask again
+            self.assertEqual(telemetry._server_view(), (False, True))  # and still, while it runs
+        go.set()
         self.assertEqual(self._settled(), (True, False))
         with patch.object(telemetry, "_is_server", side_effect=AssertionError("checked again")):
             self.assertEqual(telemetry._server_view(), (True, False))  # one answer serves a while
@@ -601,13 +628,12 @@ class TestTelemetryServerCheck(unittest.TestCase):
         telemetry._server_view()
         self.assertEqual(self._settled(), (True, False))
         self._settings(json.dumps({"server_host": "another-box-with-a-longer-name"}))
+        go = self._held_check()
         with patch.object(telemetry, "_SERVER_CHECK_MAX_AGE_S", -1), \
-                patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 0):       # any answer is too old
+                patch.object(telemetry, "_SERVER_CHECK_GRACE_S", 0.01):    # any answer is too old
             self.assertEqual(telemetry._server_view(), (False, True))  # the old yes is not used
-            for _ in range(300):
-                if not telemetry._server_check["running"]:
-                    break
-                time.sleep(0.01)
+            go.set()
+            self._finished()
         self.assertEqual(telemetry._server_view(), (False, False))
 
     def test_a_share_that_hangs_holds_up_no_request_and_becomes_a_no(self):

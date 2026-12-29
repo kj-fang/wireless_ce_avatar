@@ -108,7 +108,7 @@
 <script>
 const DATA_URL = {{ url_for('handsfree.telemetry_data') | tojson }};
 {% raw %}
-const POLL_MS = 2000, PENDING_MS = 500, AUTO_REFRESH_MS = 5 * 60 * 1000;
+const POLL_MS = 2000, PENDING_MS = 500, PEOPLE_MS = 15 * 1000, AUTO_REFRESH_MS = 5 * 60 * 1000;
 const $ = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g,
   c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
@@ -253,7 +253,11 @@ async function update(refresh) {
       : shownAsOf ? 'Checking for new records.' : 'Looking for records on the shared folder. The first read can take a minute or two.'),
   ].filter(Boolean).join(' ');
   if (refreshWanted) { refreshWanted = false; update(true); return; }
-  timer = setTimeout(update, d.people_pending ? PENDING_MS : d.loading ? POLL_MS : AUTO_REFRESH_MS);
+  // Names on screen are for the Beacon server only: while they show, ask
+  // often, so they go soon after this PC stops being the server. An answer
+  // costs nothing; the shared folder is still read every few minutes only.
+  timer = setTimeout(update, d.people_pending ? PENDING_MS : d.loading ? POLL_MS
+    : r && r.people ? PEOPLE_MS : AUTO_REFRESH_MS);
 }
 $('refresh').addEventListener('click', () => update(true));
 

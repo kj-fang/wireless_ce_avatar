@@ -453,6 +453,10 @@
             title="Return to home"
             aria-label="Return to home">
         </a>
+        <a href="{{ url_for('main.select_attachments') }}"
+            style="position: absolute; right: 32px; top: 50%; transform: translateY(-50%); z-index: 6; color: #fff; text-decoration: none; font-weight: 500;">
+            <i class="fas fa-arrow-left" aria-hidden="true"></i> Back to Select Attachments
+        </a>
     </div>
 
     {% if auto_analysis_etl %}

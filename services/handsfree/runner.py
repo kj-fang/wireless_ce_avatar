@@ -8,7 +8,7 @@ Replays the full avatar user journey without the web UI:
     → issue-time organization → agentic root-cause analysis (one run per
       detected incident time, like the UI's multi-time chaining)
 
-Design notes:
+Design notes: ....
   * Every stage records a StageStatus so the review UI can show exactly how
     far a case got and why it stopped.
   * No usable log ⇒ mode="triage_only": the description-level triage

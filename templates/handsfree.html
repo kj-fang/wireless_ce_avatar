@@ -48,6 +48,7 @@
     header .home-link { margin-left: auto; align-self: center; color: var(--muted); font-size: 12.5px;
                         text-decoration: none; white-space: nowrap; }
     header .home-link:hover { color: var(--accent); }
+    header .home-link + .home-link { margin-left: 4px; }
 
     /* One page, two views. The Beacon server shows everything; every other
        PC (body.hf-client) shows the client view: what only the server does
@@ -412,6 +413,7 @@
   <div class="sub server-only">Hands-free IPS case replies — detect newly assigned cases → analyze → review → post Private-to-Intel</div>
   <div class="sub client-only">Hands-free IPS case replies — send a case to the Beacon server → review its draft → post Private-to-Intel</div>
   {% if preview %}<span class="pill warn" title="This is the Beacon server showing the page as a reviewer's PC sees it. Open /handsfree/ without ?view=client for the full page.">CLIENT VIEW PREVIEW</span>{% endif %}
+  <a class="home-link" href="{{ url_for('handsfree.telemetry') }}" title="How many drafts were written, opened and posted">Telemetry</a>
   <a class="home-link" href="/" title="Back to the Avatar home page">&larr; Avatar home</a>
 </header>
 

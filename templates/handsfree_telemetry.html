@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Handsfree telemetry</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='handsfree_logo.svg') }}" />
+  <style>
+    /* Same surfaces and type as handsfree.html. The chart colours are data
+       colours and are used for nothing else on this page. */
+    :root {
+      color-scheme: dark;
+      --bg: #0a0d12; --panel: #10141b; --panel2: #171d26; --border: #1e2632; --border-strong: #2b3544;
+      --fg: #e2e8f0; --muted: #93a2b5; --accent: #45b8f0; --bad: #f07178;
+      --c-written: #338ced; --c-failed: #dc3c3d; --c-neutral: #6b7789;
+      --c-posted: #cce3fd; --c-old: #e76624; --c-new: #8a4524;
+    }
+    * { box-sizing: border-box; }
+    html { scrollbar-color: #2b3544 transparent; }
+    body { margin: 0; color: var(--fg); background: var(--bg); font-size: 14px; line-height: 1.5;
+           font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif; }
+    header { padding: 18px 28px 16px; border-bottom: 1px solid var(--border); max-width: 1160px;
+             margin: 0 auto; display: flex; align-items: center; gap: 14px; }
+    header img { display: block; }
+    header h1 { margin: 0; font-size: 17px; font-weight: 650; }
+    a { color: var(--muted); text-decoration: none; }
+    a:hover { color: var(--accent); }
+    header a { margin-left: auto; font-size: 12.5px; white-space: nowrap; }
+    main { padding: 24px 28px 56px; max-width: 1160px; margin: 0 auto; }
+    #bar { display: flex; align-items: center; gap: 14px; min-height: 32px; color: var(--muted); font-size: 13px; }
+    button { font: inherit; color: var(--fg); background: var(--panel2); border: 1px solid var(--border-strong);
+             border-radius: 7px; padding: 4px 14px; cursor: pointer; }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.5; cursor: default; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #error { color: var(--bad); margin: 10px 0 0; }
+    h2 { font-size: 24px; line-height: 1.25; font-weight: 650; margin: 20px 0 6px; text-wrap: balance; }
+    h3 { font-size: 15px; font-weight: 650; margin: 0 0 2px; }
+    h4 { font-size: 13px; font-weight: 600; margin: 0 0 10px; }
+    p { margin: 0; max-width: 78ch; }
+    .note { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+    section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+              padding: 20px 22px; margin-top: 16px; }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+    .two > * { min-width: 0; }
+    .facts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px; margin: 22px 0 6px; }
+    .facts div { border-top: 1px solid var(--border-strong); padding-top: 8px; }
+    .facts b { display: block; font-size: 23px; font-weight: 600; line-height: 1.3; }
+    .facts span { color: var(--muted); font-size: 13px; }
+    .step { margin-bottom: 10px; }
+    .step > span { color: var(--muted); font-size: 13px; }
+    .track { display: flex; align-items: center; gap: 8px; padding-right: 48px; }
+    .track i { height: 18px; background: var(--c-written); border-radius: 0 4px 4px 0; flex: none; }
+    .segbar { display: flex; gap: 2px; height: 28px; }
+    .segbar div { border-radius: 4px; min-width: 4px; }
+    .legend { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 28px; font-size: 13px; }
+    .legend b { margin-left: 7px; font-weight: 600; }
+    .key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 7px; }
+    .plot { position: relative; height: 210px; margin: 18px 0 28px 34px; border-bottom: 1px solid #46536a; }
+    .plot hr { position: absolute; left: 0; right: 0; margin: 0; border: 0; border-top: 1px solid var(--border); }
+    .plot > span { position: absolute; left: -34px; width: 26px; text-align: right; transform: translateY(50%);
+                   color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .cols { position: absolute; inset: 0; display: flex; }
+    .col { flex: 1; position: relative; display: flex; justify-content: center; }
+    .col:hover { background: rgba(226, 232, 240, 0.06); }
+    .stack { width: 62%; max-width: 24px; height: 100%; display: flex; flex-direction: column;
+             justify-content: flex-end; gap: 2px; }
+    .stack i:first-child { border-radius: 4px 4px 0 0; }
+    .col small { position: absolute; top: 100%; margin-top: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+    .scroll { overflow: auto; max-height: 420px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+    th { position: sticky; top: 0; background: var(--panel); color: var(--muted); font-weight: 500;
+         text-align: left; vertical-align: bottom; border-bottom: 1px solid var(--border-strong); }
+    th, td { padding: 6px 12px 6px 0; }
+    td { border-bottom: 1px solid var(--border); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    details { font-size: 13px; }
+    summary { cursor: pointer; color: var(--muted); margin-bottom: 8px; }
+    dl { margin: 10px 0 0; display: grid; grid-template-columns: 130px 1fr; gap: 8px 20px; font-size: 13px; }
+    dt { font-weight: 600; }
+    dd { margin: 0; color: var(--muted); max-width: 78ch; }
+    #tip { position: fixed; display: none; pointer-events: none; z-index: 9; min-width: 150px; font-size: 13px;
+           background: var(--panel2); border: 1px solid var(--border-strong); border-radius: 7px; padding: 8px 12px; }
+    #tip span { display: flex; align-items: center; }
+    #tip em { margin-left: auto; padding-left: 16px; font-style: normal; font-weight: 600; }
+    @media (max-width: 760px) {
+      .two { grid-template-columns: 1fr; }
+      .facts { grid-template-columns: 1fr 1fr; }
+      header, main { padding-left: 14px; padding-right: 14px; }
+      section { padding: 16px; }
+      dl { grid-template-columns: 1fr; gap: 2px; }
+      dd { margin-bottom: 8px; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <img src="{{ url_for('static', filename='handsfree_logo.svg') }}" width="34" height="34" alt="">
+  <h1>Handsfree telemetry</h1>
+  <a href="{{ url_for('handsfree.index') }}">&larr; Avatar Handsfree</a>
+</header>
+<main>
+  <div id="bar"><button id="refresh" type="button">Refresh</button><span id="status" role="status"></span></div>
+  <p id="error" role="alert" hidden></p>
+  <div id="report"></div>
+</main>
+<div id="tip" aria-hidden="true"></div>
+<script>
+const DATA_URL = {{ url_for('handsfree.telemetry_data') | tojson }};
+{% raw %}
+const POLL_MS = 2000, PENDING_MS = 500, PEOPLE_MS = 15 * 1000, RETRY_MS = 15 * 1000, AUTO_REFRESH_MS = 5 * 60 * 1000;
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g,
+  c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const TYPES = {request_info: 'Request info', request_logs: 'Request logs', first_response: 'First response',
+               question: 'Customer question', waiting_customer: 'Waiting on the customer',
+               full: 'Full analysis', triage_only: 'Triage only'};
+const STATES = [['posted', 'Posted', 'posted'], ['rejected', 'Rejected', 'failed'],
+                ['removed', 'Removed before a decision', 'neutral'], ['opened', 'Opened, no decision yet', 'written'],
+                ['unopened_old', 'Not opened, %d days or older', 'old'], ['unopened_new', 'Not opened, under %d days', 'new']];
+const REASONS = {case_closed: 'case closed', case_reset: 'case reset', retention: 'too old to keep'};
+const typeName = t => TYPES[t] || t || 'Unknown';
+const day = (iso, weekday) => iso ? new Date(iso + 'T12:00:00').toLocaleDateString('en-GB',
+  {day: 'numeric', month: 'short', ...(weekday ? {weekday: 'short'} : {})}) : '';
+const clock = iso => new Date(iso).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'});
+const pct = (a, b) => b ? Math.round(a / b * 100) + '%' : '0%';
+const n = (count, one, many) => `${count} ${count === 1 ? one : many || one + 's'}`;
+const span = s => s == null ? 'No data' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? (s / 60).toFixed(1) + ' min'
+  : s < 172800 ? Math.round(s / 3600) + ' hours' : Math.round(s / 86400) + ' days';
+const about = (post, count) => post.comparison !== 'exact' && count != null ? 'about ' + count : count;
+const key = c => `<i class="key" style="background:var(--c-${c})"></i>`;
+
+function table(cols, rows, empty) {       // cols: [label, isNumber]
+  if (!rows.length) return `<p class="note">${esc(empty || 'Nothing yet.')}</p>`;
+  const cls = i => cols[i][1] ? ' class="num"' : '';
+  return `<div class="scroll" tabindex="0"><table><thead><tr>${cols.map((c, i) => `<th${cls(i)}>${esc(c[0])}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => `<tr>${r.map((v, i) => `<td${cls(i)}>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+
+function steps(title, vals) {
+  const names = ['Written by the server', "Shown in someone's queue", 'Opened', 'Posted'];
+  return `<div><h4>${title}</h4>` + names.map((name, i) => {
+    const w = vals[0] ? vals[i] / vals[0] * 100 : 0;
+    return `<div class="step"><span>${name}</span><div class="track"><i style="width:${w}%;${vals[i] ? 'min-width:3px' : ''}"></i><b>${vals[i]}</b></div></div>`;
+  }).join('') + '</div>';
+}
+
+function stateBar(r, total) {
+  const parts = STATES.map(([k, name, c]) => [r.state[k], name.replace('%d', r.unseen_after_days), c]);
+  return `<div class="segbar">${parts.filter(p => p[0]).map(([v, name, c]) =>
+      `<div tabindex="0" style="flex:${v} 0 0;background:var(--c-${c})" aria-label="${esc(name)}: ${v}"
+        data-tip="${esc(`<b>${esc(name)}</b><span>${v} of ${n(total, 'draft')}<em>${pct(v, total)}</em></span>`)}"></div>`).join('')}</div>
+    <ul class="legend">${parts.map(([v, name, c]) => `<li>${key(c)}${esc(name)}<b>${v}</b></li>`).join('')}</ul>`;
+}
+
+function dailyChart(daily) {
+  const peak = Math.max(1, ...daily.map(d => d.written + d.failed + d.skipped));
+  const step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000].find(s => peak / s <= 4) || Math.ceil(peak / 4);
+  const top = Math.ceil(peak / step) * step;
+  let grid = '';
+  for (let v = 0; v <= top; v += step) grid += `<hr style="bottom:${v / top * 100}%"><span style="bottom:${v / top * 100}%">${v}</span>`;
+  const every = Math.ceil(daily.length / 7);
+  const cols = daily.map((d, i) => {
+    const parts = [['neutral', d.skipped, 'Skipped'], ['failed', d.failed, 'Failed'], ['written', d.written, 'Draft written']];
+    const tip = `<b>${day(d.day, true)}</b>` + [...parts].reverse().map(([c, v, name]) => `<span>${key(c)}${name}<em>${v}</em></span>`).join('');
+    return `<div class="col" tabindex="0" data-tip="${esc(tip)}" aria-label="${day(d.day, true)}: ${d.written} written, ${d.failed} failed, ${d.skipped} skipped">
+      <div class="stack">${parts.filter(p => p[1]).map(([c, v]) => `<i style="height:${v / top * 100}%;background:var(--c-${c})"></i>`).join('')}</div>
+      ${(daily.length - 1 - i) % every === 0 ? `<small>${day(d.day)}</small>` : ''}</div>`;
+  }).join('');
+  return `<ul class="legend"><li>${key('written')}Draft written</li><li>${key('failed')}Failed</li><li>${key('neutral')}Skipped</li></ul>
+    <div class="plot">${grid}<div class="cols">${cols}</div></div>
+    <details><summary>Show as a table</summary>${table([['Day'], ['Draft written', 1], ['Failed', 1], ['Skipped', 1]],
+      daily.filter(d => d.written + d.failed + d.skipped).map(d => [day(d.day, true), d.written, d.failed, d.skipped]))}</details>`;
+}
+
+function render(r) {
+  const [written, shown, opened, posted] = r.path.drafts, runs = r.runs;
+  const undecided = r.state.opened + r.state.unopened_old + r.state.unopened_new;
+  const removed = Object.entries(r.removed_by_reason).map(([k, v]) => `${REASONS[k] || k} ${v}`).join(', ');
+  const failure = runs.failed ? `${runs.worst_day.day && runs.worst_day.failed ? `The worst day was ${day(runs.worst_day.day, true)}, with ${n(runs.worst_day.failed, 'failure')} in ${n(runs.worst_day.total, 'run')}.` : ''}
+    ${runs.last_failed_day ? `The last failure was on ${day(runs.last_failed_day, true)}, with ${n(runs.runs_after_last_failure, 'run')} since then.` : ''}
+    The records do not say why a run failed.` : 'No run has failed.';
+  const extras = [r.auto_posted && `${n(r.auto_posted, 'draft')} the server posted by itself`, r.trial_drafts && n(r.trial_drafts, 'trial draft')].filter(Boolean);
+  const counts = rows => rows.map(g => [g.name, g.drafts, g.cases, g.opened, g.posted]);
+  const gcols = first => [[first], ['Drafts', 1], ['Cases', 1], ['Opened', 1], ['Posted', 1]];
+  const keepTable = document.querySelector('#report details')?.open;
+  $('report').innerHTML = `
+    <h2>Handsfree wrote ${n(written, 'draft')}. Reviewers opened ${opened} and posted ${posted}.</h2>
+    <p>Since ${day(r.first_day)}. ${n(written - shown, 'draft')} ${written - shown === 1 ? 'has' : 'have'} no record of being shown in a reviewer's queue, and ${shown - opened} ${shown - opened === 1 ? 'was' : 'were'} shown but not opened.</p>
+    <div class="facts">
+      <div><b>${r.cases_processed}</b><span>cases the server worked on</span></div>
+      <div><b>${runs.failed} of ${runs.total}</b><span>server runs failed (${pct(runs.failed, runs.total)})</span></div>
+      <div><b>${span(runs.median_write_seconds)}</b><span>median time to write a draft</span></div>
+      <div><b>${span(r.median_wait_seconds)}</b><span>median wait until a draft was first opened, for the ${opened} opened</span></div>
+    </div>
+    <section><h3>From draft to posted reply</h3>
+      <p class="note">A case can get several drafts as it changes, so the same path is also counted per case.${extras.length ? ` Not included: ${extras.join(' and ')}.` : ''}</p>
+      <div class="two">${steps('Drafts', r.path.drafts)}${steps('Cases with at least one such draft', r.path.cases)}</div></section>
+    <section><h3>Where the drafts are now</h3>
+      <p class="note">${undecided} of ${written} still have no decision.${removed ? ` Reasons for removal: ${esc(removed)}.` : ''}</p>${stateBar(r, written)}</section>
+    <section><h3>Server runs per day</h3><p class="note">${failure}${runs.undated ? ` ${n(runs.undated, 'run')} ${runs.undated === 1 ? 'has' : 'have'} no readable time and ${runs.undated === 1 ? 'is' : 'are'} not on the chart.` : ''}</p>${dailyChart(runs.daily)}</section>
+    ${r.reviewers ? `<section><h3>Who is using it</h3>
+      <p class="note">By Windows account.${r.untracked_drafts ? ` Includes ${n(r.untracked_drafts, 'draft')} written before tracking started, so these can add up to more than the totals above.` : ''}</p>
+      ${table([['Account'], ['Days with a queue on screen', 1], ['Drafts shown', 1], ['Drafts opened', 1], ['Rejected', 1], ['Posted', 1]],
+        r.reviewers.map(u => [u.account, u.days, u.shown, u.opened, u.rejected, u.posted]))}</section>` : ''}
+    <section><div class="${r.owners ? 'two' : ''}">
+      ${r.owners ? `<div><h3>By case owner</h3><p class="note">Owner of the case in IPS.</p>${table(gcols('Owner'), counts(r.owners.map(g => ({...g, name: g.name || 'Unknown'}))))}</div>` : ''}
+      <div><h3>By type of draft</h3><p class="note">What the analysis led to.</p>${table(gcols('Type'), counts(r.types.map(g => ({...g, name: typeName(g.name)}))))}</div></div></section>
+    <section><h3>Cases whose latest draft nobody has opened: ${r.waiting_cases.length}</h3>
+      <p class="note">Waiting ${r.unseen_after_days} days or more, oldest first.${r.waiting_superseded ? ` Another ${n(r.waiting_superseded, 'unopened draft')} this old ${r.waiting_superseded === 1 ? 'has' : 'have'} since been followed by a newer draft on the same case.` : ''}</p>
+      ${table([['Case'], ['Owner'], ['Type'], ['Written'], ['Days waiting', 1], ['Shown in a queue', 1]],
+        r.waiting_cases.map(w => [w.case_nbr, w.owner || 'Unknown', typeName(w.type), day(w.written), w.days, w.shown ? 'Yes' : 'No']), 'No case is waiting.')}</section>
+    <section><h3>Posted replies: ${r.posts.length}</h3>
+      <p class="note">How much of each suggested reply was kept.${r.posts.some(p => p.comparison !== 'exact') ? ' Counts marked "about" come from a reply too long or too repetitive to compare line by line.' : ''}${r.failed_posts ? ` ${n(r.failed_posts, 'attempt')} to post failed and ${r.failed_posts === 1 ? 'is' : 'are'} not listed.` : ''}</p>
+      ${table([['Case'], ['Posted'], [r.people ? 'Account' : 'Posted by'], ['Type'], ['Visible to'], ['Lines suggested', 1], ['Lines kept', 1], ['Lines added', 1]],
+        r.posts.map(p => [p.case_nbr, day(p.day), r.people ? (p.via === 'auto_post' ? 'Posted by the server' : p.account) : (p.via === 'auto_post' ? 'The server' : 'A reviewer'), typeName(p.type),
+          ({external: 'Customer', internal: 'Intel only', email: 'Email'})[p.visibility] || p.visibility, p.suggested_lines, about(p, p.kept_lines), about(p, p.added_lines)]), 'Nothing has been posted yet.')}</section>
+    <section><h3>How to read these numbers</h3><dl>
+      <dt>Source</dt><dd>${n(r.records.posts, 'post record')} and ${n(r.records.events, 'event record')} on the shared usage folder, from the packaged app and from source runs.</dd>
+      <dt>Shown</dt><dd>The draft appeared in a reviewer's queue, on the Handsfree page or the Avatar home page. A draft that was opened counts as shown.</dd>
+      <dt>Posted</dt><dd>Posted through Handsfree. A reply copied from a draft and pasted into IPS by hand is not recorded.</dd>
+      ${r.people ? '' : '<dt>Not shown on this PC</dt><dd>Use per Windows account and the breakdown by case owner are shown on the Beacon server only.</dd>'}
+      <dt>Not covered</dt><dd>App versions older than this tracking do not report, so real use can be higher. AI tokens and cost are not in these records.</dd></dl></section>`;
+  if (keepTable) document.querySelector('#report details').open = true;
+}
+
+// What is on screen, without what is for the Beacon server only.
+const withoutNames = ({reviewers, owners, ...rest}) =>
+  ({...rest, people: false, posts: rest.posts.map(({account, ...post}) => post)});
+let shown = null, shownAsOf = '', shownStamp = '', timer = 0, busy = false, refreshWanted = false;
+async function update(refresh) {
+  // A Refresh pressed while a poll is on its way is kept, not dropped.
+  if (busy) { refreshWanted = refreshWanted || refresh === true; return; }
+  busy = true;
+  clearTimeout(timer);
+  let d;
+  try {
+    const res = await fetch(DATA_URL + (refresh ? '?refresh=1' : ''));
+    if (!res.ok) throw new Error();
+    d = await res.json();
+  } catch {
+    d = {loading: false, failed: true, error: 'The Avatar app is not answering. Check that it is still running.', report: null};
+  }
+  busy = false;
+  const r = d.report;
+  // An answer without names is drawn at once, also while the server check is
+  // still under way (people_pending): names must not stay on screen while
+  // nobody can say that this PC is the Beacon server.
+  if (r && d.stamp !== shownStamp) { shownStamp = d.stamp; shownAsOf = r.as_of; shown = r; render(r); }
+  // No answer at all: nobody can say either. The names go; the numbers stay.
+  if (d.failed && shown && shown.people) { shown = withoutNames(shown); shownStamp = ''; render(shown); }
+  $('refresh').disabled = d.loading;
+  $('error').hidden = !d.error;
+  $('error').textContent = d.error ? d.error + (shownAsOf ? ' The numbers below are from the last successful read.' : '') : '';
+  $('status').textContent = [
+    shownAsOf && `Read ${day(shownAsOf.slice(0, 10))}, ${clock(shownAsOf)}.`,
+    r && r.unreadable_files && `${n(r.unreadable_files, 'record')} could not be read.`,
+    d.loading && (d.total ? `Reading the shared folder: ${d.done} of ${d.total} records.`
+      : shownAsOf ? 'Checking for new records.' : 'Looking for records on the shared folder. The first read can take a minute or two.'),
+  ].filter(Boolean).join(' ');
+  if (refreshWanted) { refreshWanted = false; update(true); return; }
+  // Names on screen are for the Beacon server only: while they show, ask
+  // often, so they go soon after this PC stops being the server. An answer
+  // costs nothing; the shared folder is still read every few minutes only.
+  // After a request that failed, ask again soon: one lost answer must not
+  // leave the page on old numbers for minutes.
+  timer = setTimeout(update, d.failed ? RETRY_MS : d.people_pending ? PENDING_MS : d.loading ? POLL_MS
+    : r && r.people ? PEOPLE_MS : AUTO_REFRESH_MS);
+}
+$('refresh').addEventListener('click', () => update(true));
+
+const tip = $('tip');
+const hideTip = () => { tip.style.display = 'none'; };
+function showTip(el, x, y) {
+  tip.innerHTML = el.dataset.tip;
+  tip.style.display = 'block';
+  const b = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - b.width - 8)) + 'px';
+  tip.style.top = Math.max(8, y - b.height - 12) + 'px';
+}
+$('report').addEventListener('mousemove', e => {
+  const el = e.target.closest('[data-tip]');
+  el ? showTip(el, e.clientX, e.clientY) : hideTip();
+});
+$('report').addEventListener('mouseleave', hideTip);
+$('report').addEventListener('focusin', e => {
+  if (!e.target.dataset.tip) return hideTip();
+  const b = e.target.getBoundingClientRect();
+  showTip(e.target, b.left, b.top + 20);
+});
+$('report').addEventListener('focusout', hideTip);
+update(false);
+{% endraw %}
+</script>
+</body>
+</html>

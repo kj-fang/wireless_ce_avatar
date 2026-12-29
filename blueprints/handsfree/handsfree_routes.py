@@ -87,7 +87,8 @@ def index():
 # Read-only, and from the Gather share rather than the queue folder, so the
 # page opens on any PC and also while the queue folder is unreachable. Use
 # per Windows account and by case owner is in the data on the Beacon server
-# only (telemetry.for_this_pc); every other PC gets the totals.
+# only (telemetry.for_this_pc, decided for each answer); every other PC gets
+# the totals. Neither route opens the queue's store: that would write.
 
 @handsfree_bp.route("/telemetry")
 def telemetry():

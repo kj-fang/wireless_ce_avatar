@@ -180,16 +180,98 @@ def _load() -> tuple[list, list, int]:
     return posts, events, unreadable
 
 
+_SERVER_CHECK_TIMEOUT_S = 5
+_settings_cache: Optional[tuple] = None          # ((mtime_ns, size), settings)
+_check_gate = threading.Lock()                   # one server check at a time
+
+
+def _shared_settings() -> dict:
+    """The shared Handsfree settings, read without opening the store.
+
+    ``queue.open_store()`` is for the queue's users: it proves write access
+    with a probe file and creates the queue's folders. This page only reads,
+    so it reads config.json itself, and gives the result the store's own
+    meaning: the defaults when nothing was saved yet, and the defaults
+    marked CONFIG_UNREADABLE when the settings cannot be read (the share is
+    away, the file is held or is not JSON). "Not set" is not "not known"."""
+    global _settings_cache
+    from configs.path_configs import HANDSFREE_DIR
+    from . import queue
+    path = Path(HANDSFREE_DIR) / "config.json"
+    cfg = dict(queue.HandsfreeStore.DEFAULT_CONFIG)
+
+    def unreadable(e: Exception) -> dict:
+        cfg[queue.CONFIG_UNREADABLE] = f"{type(e).__name__}: {e}"
+        return cfg
+
+    try:
+        st = os.stat(path)
+    except FileNotFoundError as e:
+        # A share that is away raises this too: only a folder that answers
+        # has "no settings yet".
+        return cfg if path.parent.is_dir() else unreadable(e)
+    except OSError as e:
+        return unreadable(e)
+    key = (st.st_mtime_ns, st.st_size)
+    if _settings_cache is None or _settings_cache[0] != key:
+        last: Optional[Exception] = None
+        for _attempt in range(3):
+            # Another PC replacing the file refuses a read for a moment.
+            try:
+                text = path.read_text(encoding="utf-8")
+                break
+            except OSError as e:
+                last = e
+                time.sleep(queue._SHARE_RETRY_DELAY_S)
+        else:
+            return unreadable(last)
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+        except ValueError as e:
+            return unreadable(e)
+        _settings_cache = (key, data)
+    cfg.update(_settings_cache[1])
+    return cfg
+
+
 def _is_server() -> bool:
     """Whether this PC is the Beacon server right now, by the rule that
-    guards the server-only routes. What cannot be confirmed (the shared
-    settings cannot be read) is a no."""
+    guards the server-only routes. Asked for every answer, not once per
+    read: a PC can lose the role while a report with names is in memory.
+
+    A PC started as a client never is, and reads nothing to know it. One
+    started as the server reads the shared settings, without writing and for
+    at most _SERVER_CHECK_TIMEOUT_S. Whatever cannot be confirmed in that
+    time (the settings cannot be read, the share hangs) is a no."""
     try:
         from . import scheduler
-        return not scheduler.server_only_refusal()
+        if scheduler.role() != "server":
+            return False
     except Exception as e:
         print(f"[telemetry] server check failed: {type(e).__name__}: {e}")
         return False
+    if not _check_gate.acquire(timeout=_SERVER_CHECK_TIMEOUT_S):
+        return False                     # an earlier check still waits for the share
+    answer: list = []
+
+    def check() -> None:
+        try:
+            answer.append(not scheduler.server_only_refusal(_shared_settings()))
+        except Exception as e:
+            print(f"[telemetry] server check failed: {type(e).__name__}: {e}")
+        finally:
+            _check_gate.release()
+
+    worker = threading.Thread(target=check, daemon=True, name="handsfree-telemetry-server-check")
+    try:
+        worker.start()
+    except RuntimeError:
+        _check_gate.release()
+        return False
+    worker.join(_SERVER_CHECK_TIMEOUT_S)
+    return bool(answer and answer[0])
 
 
 PEOPLE_TABLES = ("reviewers", "owners")
@@ -215,7 +297,6 @@ def _refresh() -> None:
         posts, events, unreadable = _load()
         report = build_report(posts, events)
         report["unreadable_files"] = unreadable
-        report = for_this_pc(report, _is_server())
     except TelemetryUnavailable as e:
         error = str(e)
     except OSError as e:
@@ -232,7 +313,13 @@ def _refresh() -> None:
 
 def snapshot(refresh: bool = False) -> dict:
     """What the page shows now; starts a background read when asked to, or
-    when the numbers are missing or older than MAX_AGE_SEC. Never blocks.
+    when the numbers are missing or older than MAX_AGE_SEC. Never waits for
+    the usage records.
+
+    The report in memory is the whole one. What goes out is decided here,
+    for each answer (for_this_pc): a report read while this PC was the
+    Beacon server must not keep its names after the role is gone, or while
+    it cannot be confirmed - also when no later read succeeds.
 
     A failed read is tried again like any other: on an explicit ``refresh``,
     or once MAX_AGE_SEC has passed since the last attempt. Not sooner, so a
@@ -243,10 +330,15 @@ def snapshot(refresh: bool = False) -> dict:
         start = not _state["loading"] and (refresh or due)
         if start:
             _state.update(loading=True, error="", done=0, total=0)
-        # read_at tells the page one report from the next: as_of has whole seconds
-        out = {k: _state[k] for k in ("loading", "done", "total", "error", "report", "read_at")}
+        out = {k: _state[k] for k in ("loading", "done", "total", "error")}
+        report, read_at = _state["report"], _state["read_at"]
     if start:
         threading.Thread(target=_refresh, daemon=True, name="handsfree-telemetry").start()
+    server = report is not None and _is_server()
+    out["report"] = None if report is None else for_this_pc(report, server)
+    # The page draws again when the stamp changes: on a new read (as_of has
+    # whole seconds only), and when the names come or go on the same read.
+    out["stamp"] = f"{read_at:.6f}/{'people' if server else 'totals'}"
     return out
 
 

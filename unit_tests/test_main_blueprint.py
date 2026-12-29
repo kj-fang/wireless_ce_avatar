@@ -817,6 +817,20 @@ class TestDownloadResult(MainTestBase):
         self.patches["get_auto_analysis_etl"].assert_called_once()
         self.patches["pick_etl_by_ai_time"].assert_not_called()
 
+    def test_select_attachment_link_requires_available_attachments(self):
+        self.set_results()
+        with self.client.session_transaction() as sess:
+            sess["case_context"] = self.create_mock_case_context(attachment_list=[ZIP_ITEM])
+
+        self.client.get("/download_result")
+        self.assertTrue(self.render_kwargs()["has_selectable_attachments"])
+
+        with self.client.session_transaction() as sess:
+            sess["case_context"] = self.create_mock_case_context(attachment_list=[])
+
+        self.client.get("/download_result")
+        self.assertFalse(self.render_kwargs()["has_selectable_attachments"])
+
     def test_coex_bt_hint_skips_wifi_auto_pick(self):
         """A coexisting BT hint marks files_coexist and skips the wifi auto pick.
 

@@ -965,6 +965,7 @@ def render_download_result_form():
                          latest_evt_path=latest_evt_path,
                          time_filter_info=time_filter_info,
                          time_filter_warnings=time_filter_warnings,
+                         has_selectable_attachments=bool(getattr(case_context, 'attachment_list', None)),
                          **file_dicts)
 
 

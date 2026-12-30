@@ -155,7 +155,7 @@
         state.textContent = keepView ? 'Updating filters…' : 'Starting background scan…';
         if (!keepView) renderKeyLogContent(dialog);
 
-        const worker = reuseWorker ? dialog.__worker : new Worker('/static/js/tat_log_preview_worker.js?v=unmatched-lines');
+        const worker = reuseWorker ? dialog.__worker : new Worker('/static/js/tat_log_preview_worker.js?v=snippet-limits-1000');
         dialog.__worker = worker;
         dialog.__workerSource = dialog.__source;
         const runId = dialog.__workerRunId;
@@ -220,7 +220,14 @@
                 } else if (message.purpose === 'copy') {
                     copySelectedLogRows(dialog, message.rows);
                 } else if (message.rows.length && window.ChatbotSnippets) {
-                    window.ChatbotSnippets.select({name: dialog.__logName || 'Analysis evidence', rows: message.rows});
+                    const error = window.ChatbotSnippets.select({name: dialog.__logName || 'Analysis evidence', rows: message.rows});
+                    if (error) {
+                        state.hidden = false;
+                        state.classList.remove('success');
+                        state.textContent = error;
+                    } else {
+                        renderKeyLogContent(dialog);
+                    }
                 }
             } else if (message.type === 'error') {
                 const state = dialog.querySelector('.key-log-state');
@@ -288,6 +295,26 @@
         const state = dialog.querySelector('.key-log-state');
         const text = rows.map(row => row.text).join('');
         try {
+            if (navigator.clipboard.write && typeof ClipboardItem !== 'undefined') {
+                try {
+                    const container = document.createElement('div');
+                    container.style.whiteSpace = 'pre-wrap';
+                    rows.forEach(row => {
+                        const line = document.createElement('span');
+                        line.textContent = row.text.replace(/[\r\n]+$/, '');
+                        if (row.foreground) line.style.color = row.foreground;
+                        if (row.background) line.style.backgroundColor = row.background;
+                        container.appendChild(line);
+                        if (/[\r\n]$/.test(row.text)) container.appendChild(document.createElement('br'));
+                    });
+                    await navigator.clipboard.write([new ClipboardItem({
+                        'text/plain': new Blob([text], {type: 'text/plain'}),
+                        'text/html': new Blob([container.outerHTML], {type: 'text/html'}),
+                    })]);
+                    return;
+                } catch (error) {
+                }
+            }
             await navigator.clipboard.writeText(text);
         } catch (error) {
             state.hidden = false;
@@ -313,7 +340,7 @@
             }
         });
         const noSelection = start === null || start === undefined;
-        if (dialog.__addSelectionButton) dialog.__addSelectionButton.disabled = noSelection;
+        if (dialog.__addSelectionButton) dialog.__addSelectionButton.disabled = noSelection || !!window.ChatbotSnippets?.busy;
         if (dialog.__copySelectionButton) dialog.__copySelectionButton.disabled = noSelection;
     }
 
@@ -338,6 +365,7 @@
         refreshKeyLogIcons();
         const requestSelection = purpose => {
             if (!dialog.__workerReady || dialog.__selectionStart === null || dialog.__selectionStart === undefined) return;
+            if (purpose === 'add' && window.ChatbotSnippets?.busy) return;
             dialog.__selectionRequestId = (dialog.__selectionRequestId || 0) + 1;
             dialog.__worker.postMessage({type: 'selection', runId: dialog.__displayRunId,
                 requestId: dialog.__selectionRequestId, start: dialog.__selectionStart, end: dialog.__selectionEnd, purpose});
@@ -447,6 +475,7 @@
                 requestVisibleLogRows(dialog);
             }
         });
+        document.addEventListener('chatbot:snippet-state-changed', () => updateKeyLogSelection(dialog));
         document.addEventListener('pointerup', () => { dialog.__selecting = false; });
     }
 
@@ -770,9 +799,11 @@
         const saveBtn = dialog.querySelector('.key-log-filter-save');
         const saveAsBtn = dialog.querySelector('.key-log-filter-save-as');
         const disableAllBtn = dialog.querySelector('.key-log-filter-disable-all');
+        const enableAllBtn = dialog.querySelector('.key-log-filter-enable-all');
         if (saveBtn) saveBtn.disabled = !rules.length;
         if (saveAsBtn) saveAsBtn.disabled = !rules.length;
         if (disableAllBtn) disableAllBtn.disabled = !enabledCount;
+        if (enableAllBtn) enableAllBtn.disabled = enabledCount === rules.length;
         if (!rules.length) {
             const empty = document.createElement('div');
             empty.className = 'key-log-filter-empty';
@@ -1107,7 +1138,6 @@
             title.id = `${dialog.id}-title`;
             dialog.setAttribute('aria-labelledby', title.id);
             const heading = dialog.querySelector('.key-log-heading');
-            const filterPanel = dialog.querySelector('.key-log-filter-panel');
             const filterHeader = dialog.querySelector('.key-log-filter-header');
             const filterName = document.createElement('span');
             filterName.className = 'key-log-filter-name';
@@ -1117,16 +1147,14 @@
             const loadLabel = document.createElement('span');
             loadLabel.textContent = 'Load .tat';
             loadTat.appendChild(loadLabel);
-            const fileInput = document.createElement('input');
-            fileInput.type = 'file';
-            fileInput.accept = '.tat,application/xml,text/xml';
-            fileInput.hidden = true;
-            loadTat.addEventListener('click', () => fileInput.click());
-            fileInput.addEventListener('change', async () => {
-                const file = fileInput.files && fileInput.files[0];
-                if (!file) return;
+            loadTat.addEventListener('click', async () => {
+                loadTat.disabled = true;
                 try {
-                    const parsed = parseTatFilterRules(await file.text());
+                    const response = await fetch(`${LOG_PREVIEW_API}/browse_tat_filter`, {method: 'POST'});
+                    const file = await response.json();
+                    if (!response.ok || !file.success) throw new Error(file.error || 'Could not load the .tat filter.');
+                    if (file.cancelled) return;
+                    const parsed = parseTatFilterRules(file.content);
                     dialog.__tatRules = parsed.rules;
                     dialog.__showOnlyFilteredLines = parsed.showOnlyFilteredLines;
                     dialog.__tatName = file.name;
@@ -1134,18 +1162,44 @@
                     renderTatFilterOptions(dialog);
                     if (dialog.__source) startTatLogScan(dialog);
                     else renderKeyLogContent(dialog);
+                    try {
+                        const saved = await fetch(`${LOG_PREVIEW_API}/remember_tat_filter`, {
+                            method: 'POST', headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({name: file.remember_name}),
+                        });
+                        if (!saved.ok) throw new Error('Could not remember the .tat filter.');
+                    } catch (error) {
+                        const state = dialog.querySelector('.key-log-state');
+                        state.classList.remove('success');
+                        state.hidden = false;
+                        state.textContent = 'Filter loaded, but the default selection could not be saved.';
+                    }
                 } catch (error) {
                     const state = dialog.querySelector('.key-log-state');
                     state.classList.remove('success');
                     state.hidden = false;
                     state.textContent = error.message || 'Could not load the .tat filter.';
                 } finally {
-                    fileInput.value = '';
+                    loadTat.disabled = false;
                 }
             });
             const addFilter = makeKeyLogButton('plus', 'Add filter', '+');
             addFilter.classList.add('key-log-filter-action');
             addFilter.addEventListener('click', () => openFilterEditor(dialog, null));
+
+            const enableAll = makeKeyLogButton('list-checks', 'Enable all filters', '\u2713');
+            enableAll.classList.add('key-log-filter-enable-all');
+            enableAll.addEventListener('click', () => {
+                const rules = dialog.__tatRules || [];
+                if (!rules.some(rule => !rule.enabled)) return;
+                rules.forEach(rule => { rule.enabled = true; });
+                if (Number.isInteger(dialog.__editingRuleIndex)) {
+                    dialog.querySelector('.key-log-filter-editor-enabled').checked = true;
+                }
+                renderTatFilterOptions(dialog);
+                if (dialog.__source) startTatLogScan(dialog);
+                else renderKeyLogContent(dialog);
+            });
 
             const disableAll = makeKeyLogButton('filter-x', 'Disable all filters', '\u00d7');
             disableAll.classList.add('key-log-filter-disable-all');
@@ -1177,8 +1231,7 @@
             dialog.querySelector('.key-log-filter-editor-cancel')
                 .addEventListener('click', () => closeFilterEditor(dialog));
 
-            filterHeader.append(loadTat, addFilter, disableAll, saveTat, saveAsTat, filterName);
-            filterPanel.appendChild(fileInput);
+            filterHeader.append(loadTat, addFilter, enableAll, disableAll, saveTat, saveAsTat, filterName);
             dialog.__showOnlyFilteredLines = true;
             renderTatFilterOptions(dialog);
             const close = makeKeyLogButton('x', 'Close filtered skill logs', '\u00d7');

@@ -205,3 +205,16 @@ def choose_skills_yaml() -> str:
             ],
         )
     )
+
+
+def choose_tat_file() -> str:
+    from tkinter import filedialog
+    from utils.port_utils import get_logs_dir
+
+    return _run_dialog(
+        lambda: filedialog.askopenfilename(
+            title="Select TAT filter",
+            initialdir=get_logs_dir(),
+            filetypes=[("TAT filters", "*.tat"), ("XML files", "*.xml"), ("All files", "*.*")],
+        )
+    )

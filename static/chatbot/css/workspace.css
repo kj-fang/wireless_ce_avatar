@@ -35,8 +35,9 @@ body.sidebar-collapsed .advanced-workspace > .sidebar + .workspace-divider { vis
 .advanced-workspace .key-log-pane-heading { flex-wrap: wrap; gap: 3px; }
 .advanced-workspace .key-log-state { max-width: 100%; overflow-wrap: anywhere; }
 .advanced-workspace .key-log-filter-header { flex-wrap: wrap; }
-.snippet-banner { display: flex; align-items: flex-start; gap: 6px; padding: 7px 10px; border-top: 1px solid var(--accent-border); background: var(--accent-soft); }
+.snippet-banner { display: flex; flex-direction: column; gap: 6px; max-height: 35%; overflow-y: auto; padding: 7px 10px; border-top: 1px solid var(--accent-border); background: var(--accent-soft); }
 .snippet-banner[hidden] { display: none; }
+.snippet-banner-item { display: flex; align-items: flex-start; gap: 6px; width: 100%; }
 .snippet-banner details { flex: 1; min-width: 0; }
 .snippet-banner summary { font-size: 0.72rem; color: var(--accent-dark); overflow-wrap: anywhere; cursor: pointer; }
 .snippet-banner pre, .snippet-message-attachment pre { max-height: 160px; max-width: 100%; overflow: auto; margin: 6px 0 0; font: 11px/1.4 Consolas, monospace; background: #fff; padding: 6px; }

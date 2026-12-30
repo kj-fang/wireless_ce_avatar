@@ -1142,6 +1142,18 @@
                     renderTatFilterOptions(dialog);
                     if (dialog.__source) startTatLogScan(dialog);
                     else renderKeyLogContent(dialog);
+                    try {
+                        const saved = await fetch(`${LOG_PREVIEW_API}/remember_tat_filter`, {
+                            method: 'POST', headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({name: file.remember_name}),
+                        });
+                        if (!saved.ok) throw new Error('Could not remember the .tat filter.');
+                    } catch (error) {
+                        const state = dialog.querySelector('.key-log-state');
+                        state.classList.remove('success');
+                        state.hidden = false;
+                        state.textContent = 'Filter loaded, but the default selection could not be saved.';
+                    }
                 } catch (error) {
                     const state = dialog.querySelector('.key-log-state');
                     state.classList.remove('success');

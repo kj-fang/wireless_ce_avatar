@@ -149,7 +149,7 @@ from utils.issue_time_utils import (
     read_log_time_range,
     validate_issue_time_in_log_range,
 )
-from utils.port_utils import get_logs_dir
+from utils.port_utils import get_logs_dir, get_user_data_dir
 from utils.timezone_utils import (
     get_effective_timezone,
     taiwan_to_local,
@@ -164,6 +164,13 @@ from utils.timezone_utils import (
 # /suggest_issue_times fast and bounded even on very large .evtx captures.
 _EVENT_ANCHOR_MAX = 500
 LOG_PREVIEW_CHUNK_BYTES = 1024 * 1024
+
+
+def _tat_in_logs_dir(path, logs_dir):
+    logs_dir = os.path.normcase(os.path.realpath(logs_dir))
+    return (path.lower().endswith(".tat") and os.path.isfile(path)
+            and os.path.normcase(os.path.realpath(os.path.dirname(path))) == logs_dir
+            and os.path.normcase(os.path.dirname(os.path.realpath(path))) == logs_dir)
 
 
 # ==================================================================
@@ -1242,26 +1249,28 @@ class AgentRoutes:
     def default_tat_filter(self):
         logs_dir = get_logs_dir()
         try:
-            tat_names = [name for name in os.listdir(logs_dir) if name.lower().endswith(".tat")]
+            tat_names = sorted(
+                (name for name in os.listdir(logs_dir) if _tat_in_logs_dir(os.path.join(logs_dir, name), logs_dir)),
+                key=lambda name: (name.casefold(), name),
+            )
         except OSError:
             return jsonify({"success": False}), 404
-        # Exactly one keeps this unambiguous: a user drops their own .tat (any
-        # name) into the logs folder rather than renaming it to a fixed
-        # "default.tat". Zero means no default yet; two or more means we
-        # can't guess which one -- both stay silent on the frontend, same as
-        # a missing file, rather than guessing wrong.
-        if len(tat_names) != 1:
+        if not tat_names:
             return jsonify({"success": False}), 404
-        tat_path = os.path.join(logs_dir, tat_names[0])
-        if not os.path.isfile(tat_path):
-            return jsonify({"success": False}), 404
+        try:
+            with open(os.path.join(get_user_data_dir(), "last_tat_filter.json"), "r", encoding="utf-8") as settings:
+                remembered = json.load(settings).get("name")
+        except (OSError, ValueError, AttributeError):
+            remembered = None
+        tat_name = remembered if remembered in tat_names else tat_names[0]
+        tat_path = os.path.join(logs_dir, tat_name)
         try:
             with open(tat_path, "r", encoding="utf-8") as tat_file:
                 content = tat_file.read()
-        except OSError:
+        except (OSError, UnicodeError):
             return jsonify({"success": False}), 404
         return Response(content, mimetype="application/xml",
-                         headers={"X-Tat-Name": quote(tat_names[0])})
+                         headers={"X-Tat-Name": quote(tat_name)})
 
     def browse_tat_filter(self):
         path = choose_tat_file()
@@ -1272,7 +1281,24 @@ class AgentRoutes:
                 content = tat_file.read()
         except (OSError, UnicodeError):
             return jsonify({"success": False, "error": "Could not read the selected .tat filter."}), 400
-        return jsonify({"success": True, "name": os.path.basename(path), "content": content})
+        name = os.path.basename(path)
+        return jsonify({"success": True, "name": name, "content": content,
+                        "remember_name": name if _tat_in_logs_dir(path, get_logs_dir()) else None})
+
+    def remember_tat_filter(self):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or "name" not in data:
+            return jsonify({"success": False, "error": "Invalid .tat filter selection."}), 400
+        name = data["name"]
+        if name is not None and (not isinstance(name, str) or os.path.basename(name) != name
+                                 or not _tat_in_logs_dir(os.path.join(get_logs_dir(), name), get_logs_dir())):
+            return jsonify({"success": False, "error": "The .tat filter is not in the logs folder."}), 400
+        try:
+            with open(os.path.join(get_user_data_dir(), "last_tat_filter.json"), "w", encoding="utf-8") as settings:
+                json.dump({"name": name}, settings)
+        except OSError:
+            return jsonify({"success": False, "error": "Could not remember the .tat filter."}), 500
+        return jsonify({"success": True})
 
     def explain_snippet(self):
         from services.chatbot.echo import ask_echo_chat
@@ -2285,6 +2311,7 @@ class AgentRoutes:
             "preview_log_chunk": self.preview_log_chunk,
             "default_tat_filter": self.default_tat_filter,
             "browse_tat_filter": self.browse_tat_filter,
+            "remember_tat_filter": self.remember_tat_filter,
             "explain_snippet": self.explain_snippet,
             "echo_chat": self.echo_chat,
             "get_issue_context": self.get_issue_context,

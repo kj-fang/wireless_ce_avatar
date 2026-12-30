@@ -36,6 +36,7 @@ ROUTE_SPECS: tuple[RouteSpec, ...] = (
     RouteSpec("/preview_log_chunk", "preview_log_chunk", ("GET",), "log_preview"),
     RouteSpec("/default_tat_filter", "default_tat_filter", ("GET",), "log_preview"),
     RouteSpec("/browse_tat_filter", "browse_tat_filter", ("POST",), "log_preview"),
+    RouteSpec("/remember_tat_filter", "remember_tat_filter", ("POST",), "log_preview"),
     RouteSpec("/explain_snippet", "explain_snippet", ("POST",), "log_preview"),
     RouteSpec("/echo_chat", "echo_chat", ("POST",), "echo_chat"),
     RouteSpec("/chat", "chat", ("POST",)),

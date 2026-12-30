@@ -45,7 +45,17 @@
 {% macro log_file() %}
         <!-- Log file -->
         <div class="sidebar-section">
-            <h6>📂 Log File</h6>
+            <h6 class="sidebar-log-heading">
+                <span>📂 Log File</span>
+                {% if ui.domain in ('wifi', 'bt') %}
+                <span class="sidebar-return-control" title="Back to Download Results (unavailable)">
+                    <button type="button" id="back-to-download-result" class="it-quick-btn" disabled
+                            title="Back to Download Results (unavailable)" aria-label="Back to Download Results">
+                        <span aria-hidden="true">←</span>
+                    </button>
+                </span>
+                {% endif %}
+            </h6>
 {{ log_input() }}
         </div>
 {% endmacro %}

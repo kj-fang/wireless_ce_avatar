@@ -1,4 +1,6 @@
-from flask import Blueprint, render_template, request, session, redirect, url_for, flash, jsonify
+from flask import Blueprint, current_app, render_template, request, session, redirect, url_for, flash, jsonify
+import hashlib
+import json
 import os
 import glob
 import subprocess
@@ -7,6 +9,7 @@ import random
 from datetime import datetime
 
 import yaml
+from itsdangerous import BadSignature, URLSafeSerializer
 
 from utils import helpers
 from utils import check_ips_utils
@@ -64,7 +67,14 @@ def download_attachments():
 
 @main_bp.route('/download_result')
 def download_result():
+    token = request.args.get('return_token')
+    if token and not _can_return_to_download_result(token):
+        return 'Download results are no longer available for this analysis.', 409
     return render_download_result_form()
+
+@main_bp.route('/download_result_status')
+def download_result_status():
+    return jsonify(available=_can_return_to_download_result(request.args.get('return_token', '')))
 
 @main_bp.route('/download_result_bsod')
 def download_result_bsod():
@@ -450,6 +460,41 @@ def render_download_attachments_form():
 
 
 #------------ DOWNLOAD RESULT render -------------#
+
+def _download_result_identity(case_context, result_data):
+    if not case_context or not case_context.case_nbr or not case_context.case_download_dir:
+        return None
+    has_wifi = any(path for paths in result_data.get('wifi', {}).values()
+                   for path in paths if path and not path.endswith('.log'))
+    has_other = any(path for name in ('ddd', 'bt', 'fw')
+                    for paths in result_data.get(name, {}).values() for path in paths if path)
+    if not (has_wifi or has_other):
+        return None
+    serialized = json.dumps(result_data, sort_keys=True, ensure_ascii=True)
+    return {
+        'case_nbr': case_context.case_nbr,
+        'download_dir': case_context.case_download_dir,
+        'workflow_id': session.get('gather_workflow_id'),
+        'results': hashlib.sha256(serialized.encode('utf-8')).hexdigest(),
+    }
+
+
+def _download_result_serializer():
+    return URLSafeSerializer(current_app.secret_key, salt='download-result-return')
+
+
+def _can_return_to_download_result(token):
+    if not token or not session.get('case_context'):
+        return False
+    try:
+        expected = _download_result_serializer().loads(token)
+        case_context = CaseContext.from_session(session['case_context'])
+        results = app_config.get_download_results(case_context.case_nbr)
+        identity = _download_result_identity(case_context, results)
+        return identity is not None and expected == identity
+    except (BadSignature, TypeError, ValueError, AttributeError):
+        return False
+
 
 def _get_latest_fw_system_info(fw_dict):
     fw_paths = [path for paths in (fw_dict or {}).values() for path in paths if path]
@@ -942,6 +987,9 @@ def render_download_result_form():
     if not latest_evt_path and event_table_rows:
         latest_evt_path = event_table_rows[-1]['ddd_path'] 
 
+    result_identity = _download_result_identity(case_context, result_data)
+    download_result_token = _download_result_serializer().dumps(result_identity) if result_identity else ''
+
     return render_template('download_result.html',
                          case_path=download_path,
                          llm_issue_time=llm_issue_time,
@@ -965,6 +1013,8 @@ def render_download_result_form():
                          latest_evt_path=latest_evt_path,
                          time_filter_info=time_filter_info,
                          time_filter_warnings=time_filter_warnings,
+                         has_selectable_attachments=bool(getattr(case_context, 'attachment_list', None)),
+                         download_result_token=download_result_token,
                          **file_dicts)
 
 

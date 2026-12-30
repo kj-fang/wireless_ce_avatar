@@ -1794,6 +1794,20 @@ class TestPrepare(BtChatbotTestCase):
         self.feedback.ensure_conversation.assert_called_once_with(
             conversation_id=new_id, session_id="", issue=self.ctx, log_path=self.ETL + ".log", domain="bt")
 
+    @patch("blueprints.main.main_routes._can_return_to_download_result", return_value=True)
+    def test_prepare_from_download_result_resets_conversation(self, mock_validate):
+        self.fake_paths("isfile", LOG_PATH)
+        resp = self.client.post("/bt_chatbot/prepare", json={"etl_path": LOG_PATH, "return_token": "valid"})
+        self.assertEqual(resp.status_code, 200)
+        mock_validate.assert_called_once_with("valid")
+        self.agent.reset_conversation.assert_called_once_with()
+
+    @patch("blueprints.main.main_routes._can_return_to_download_result", return_value=False)
+    def test_prepare_rejects_stale_download_result(self, mock_validate):
+        resp = self.client.post("/bt_chatbot/prepare", json={"etl_path": LOG_PATH, "return_token": "stale"})
+        self.assertEqual(resp.status_code, 409)
+        self.get_agent.assert_not_called()
+
     def test_organize_failure_does_not_fail_prepare(self):
         """An issue-organize failure does not fail prepare.
 

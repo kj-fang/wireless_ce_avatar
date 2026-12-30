@@ -174,6 +174,7 @@
             const history = histories[target];
             const contextGeneration = generation;
             busy = true;
+            window.refreshDownloadResultButton?.();
             refresh();
             appendUserMsg(question);
             const userRow = document.getElementById('chat-window').lastElementChild;
@@ -231,6 +232,7 @@
                 if (!input.value) input.value = question;
             } finally {
                 busy = false;
+                window.refreshDownloadResultButton?.();
                 controller = null;
                 pendingAnswer = null;
                 refresh();

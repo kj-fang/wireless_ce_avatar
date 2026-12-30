@@ -165,7 +165,8 @@
         get active() { return !!selected.length; },
         get busy() { return busy; },
         select(snippet) {
-            if (busy || !snippet.rows.length) return;
+            if (busy) return 'An analysis is in progress. Wait for it to finish, then add this selection again.';
+            if (!snippet.rows.length) return;
             const allRows = [...selected.flatMap(item => item.rows), ...snippet.rows];
             if (allRows.length > 1000 || allRows.reduce((total, row) => total + row.text.length, 0) > 400000) {
                 return 'Select at most 1,000 lines and 400,000 characters in total. Nothing was added.';

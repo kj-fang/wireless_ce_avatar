@@ -1262,7 +1262,12 @@ class AgentRoutes:
                 remembered = json.load(settings).get("name")
         except (OSError, ValueError, AttributeError):
             remembered = None
-        tat_name = remembered if remembered in tat_names else tat_names[0]
+        tat_name = next(
+             (name for name in tat_names
+              if isinstance(remembered, str)
+              and os.path.normcase(name) == os.path.normcase(remembered)),
+             tat_names[0],
+         )
         tat_path = os.path.join(logs_dir, tat_name)
         try:
             with open(tat_path, "r", encoding="utf-8") as tat_file:

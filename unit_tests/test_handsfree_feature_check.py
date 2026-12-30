@@ -52,7 +52,7 @@ class TestTitle(unittest.TestCase):
             self.assertTrue(fc.is_feature_check(t), t)
 
     def test_other_titles(self):
-        for t in ("", None, "[ASUS][BE211] Layout review", "Request for schematic review", "Feature check",
+        for t in ("", None, "[ACME][BE211] Layout review", "Request for schematic review", "Feature check",
                   "Wi-Fi drops after software update", "Software feature checklist is missing",
                   "Please help to check the log of the FeatureExt driver"):
             self.assertFalse(fc.is_feature_check(t), t)

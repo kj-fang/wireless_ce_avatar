@@ -65,8 +65,18 @@ def check_already_running():
     return None
 
 
-def register_instance(port):
-    """Register this instance by writing running_avatar.json (always, regardless of tray usage)"""
+def register_instance(port, sendto_token=None, headless=False):
+    """Register this instance by writing running_avatar.json (always, regardless of tray usage).
+
+    sendto_token: this instance's own app_config.sendto_token, persisted so a later,
+    separately-launched process (e.g. the -s 001/002 CLI flow, which has no shortcut
+    baking in the right value) can read the REAL running token instead of falling
+    back to its own freshly-generated one when reusing this instance.
+
+    headless: this instance's own -i/--interface choice, persisted so a later
+    invocation that reuses this instance knows not to try bringing its (nonexistent)
+    window to the foreground.
+    """
     pid = os.getpid()
     instance_file = os.path.join(get_user_data_dir(), 'running_avatar.json')
 
@@ -74,7 +84,9 @@ def register_instance(port):
         'pid': pid,
         'port': port,
         'url': f'http://127.0.0.1:{port}',
-        'started_at': time.time()
+        'started_at': time.time(),
+        'sendto_token': sendto_token,
+        'headless': bool(headless),
     }
 
     try:

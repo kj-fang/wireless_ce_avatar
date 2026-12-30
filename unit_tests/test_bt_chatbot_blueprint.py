@@ -827,6 +827,19 @@ class TestChat(BtChatbotTestCase):
         self.assertEqual(resp.get_json(), {"success": False, "error": "message is required"})
         self.resume.assert_not_called()
 
+    def test_unattended_missing_issue_time_logs_warning(self):
+        with patch("builtins.print") as mock_print:
+            response = self.client.post("/bt_chatbot/chat", json={
+                "message": "Investigate",
+                "issue_time": "",
+                "issue_time_cleared": True,
+                "unattended_missing_issue_time": True,
+            })
+
+        self.assertEqual(response.status_code, 200)
+        self.agent.chat.assert_called_once()
+        mock_print.assert_any_call("[WARNING] Unattended analysis is proceeding without an issue time.")
+
     def test_ips_gate_blocks_with_428(self):
         """A log without a resolved case number is gated with 428.
 

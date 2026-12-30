@@ -698,6 +698,7 @@ def bt_decode_via_cli(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 )
                 split_dir = os.path.dirname(etl_path)
                 base_name = os.path.splitext(os.path.basename(etl_path))[0]
@@ -843,6 +844,7 @@ def bt_decode_via_cli(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
         last_size = None           # None until .hci.txt first appears
         idle_start = None          # reset whenever .hci.txt size changes

@@ -295,6 +295,26 @@
         const state = dialog.querySelector('.key-log-state');
         const text = rows.map(row => row.text).join('');
         try {
+            if (navigator.clipboard.write && typeof ClipboardItem !== 'undefined') {
+                try {
+                    const container = document.createElement('div');
+                    container.style.whiteSpace = 'pre-wrap';
+                    rows.forEach(row => {
+                        const line = document.createElement('span');
+                        line.textContent = row.text.replace(/[\r\n]+$/, '');
+                        if (row.foreground) line.style.color = row.foreground;
+                        if (row.background) line.style.backgroundColor = row.background;
+                        container.appendChild(line);
+                        if (/[\r\n]$/.test(row.text)) container.appendChild(document.createElement('br'));
+                    });
+                    await navigator.clipboard.write([new ClipboardItem({
+                        'text/plain': new Blob([text], {type: 'text/plain'}),
+                        'text/html': new Blob([container.outerHTML], {type: 'text/html'}),
+                    })]);
+                    return;
+                } catch (error) {
+                }
+            }
             await navigator.clipboard.writeText(text);
         } catch (error) {
             state.hidden = false;

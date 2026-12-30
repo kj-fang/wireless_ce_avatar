@@ -250,8 +250,9 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
     # LLM pass over the rest. Failure never blocks the drafts. A case that
     # could not even be fetched (mode "error") has nothing to fill from and
     # gets no customer reply, so the LLM pass is skipped there.
-    if analysis.mode in ("error", "question"):
-        reason = analysis.error or "question route has its own draft"
+    if analysis.mode in ("error", "question", "feature_check"):
+        reason = ("a software feature check has its own draft" if analysis.mode == "feature_check"
+                  else analysis.error or "question route has its own draft")
         _log_event(f"[{case_nbr}] first response: skipped ({reason})")
     else:
         try:
@@ -316,7 +317,7 @@ def _analyze_and_enqueue(store: HandsfreeStore, case_nbr: str,
     # waiting on the customer (nothing to ask), or the overview was already
     # sent in an earlier round.
     if (analysis.mode not in ("request_logs", "request_info", "error",
-                              "waiting_customer", "question")
+                              "waiting_customer", "question", "feature_check")
             and not analysis.first_response_done):
         from dataclasses import replace
         fr = replace(analysis, mode="first_response")
@@ -1548,6 +1549,9 @@ def _approve_and_post_locked(draft_id: str, edited_plain: Optional[str],
     if is_public_reply and ECHO_SECTION_START in (rec.get("draft_plain") or ""):
         from .composer import compose_html, strip_echo_section
         plain = strip_echo_section(rec.get("draft_plain") or "")
+        if not plain.replace(AI_MARKER, "").strip():
+            return {"ok": False, "error": "this draft is a note for the reviewer only — it has no "
+                                          "text for the customer", "draft": rec}
         # echo_stripped_by_system: should this post fail, the retry finds a
         # draft that no longer has the section, and usage tracking must not
         # take the system's removal for the reviewer's edit (_track_post).

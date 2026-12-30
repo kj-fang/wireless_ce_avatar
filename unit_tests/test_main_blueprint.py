@@ -83,6 +83,7 @@ class TestMainBlueprintStructure(MainTestBase):
             "/select_attachments": {"GET", "POST"},
             "/download_attachments": {"GET"},
             "/download_result": {"GET"},
+            "/download_result_status": {"GET"},
             "/download_result_bsod": {"GET"},
             "/open_path": {"POST"},
             "/dump_event_txt": {"POST"},
@@ -830,6 +831,38 @@ class TestDownloadResult(MainTestBase):
 
         self.client.get("/download_result")
         self.assertFalse(self.render_kwargs()["has_selectable_attachments"])
+
+    def test_return_token_requires_matching_case_and_results(self):
+        self.set_results(wifi={"logs.zip": [WIFI_ETL_1]})
+        self.seed_session(gather_workflow_id="workflow-1")
+        self.client.get("/download_result")
+        token = self.render_kwargs()["download_result_token"]
+        self.assertTrue(token)
+        self.assertTrue(self.client.get("/download_result_status", query_string={"return_token": token}).json["available"])
+        self.assertEqual(self.client.get("/download_result", query_string={"return_token": token}).status_code, 200)
+        with self.client.session_transaction() as sess:
+            sess["gather_workflow_id"] = "workflow-2"
+        self.assertFalse(self.client.get("/download_result_status", query_string={"return_token": token}).json["available"])
+        self.assertEqual(self.client.get("/download_result", query_string={"return_token": token}).status_code, 409)
+        with self.client.session_transaction() as sess:
+            sess["gather_workflow_id"] = "workflow-1"
+            sess["case_context"] = self.create_mock_case_context(case_nbr="00999999")
+        self.assertFalse(self.client.get("/download_result_status", query_string={"return_token": token}).json["available"])
+        with self.client.session_transaction() as sess:
+            sess["case_context"] = self.create_mock_case_context()
+        self.set_results(wifi={"logs.zip": [WIFI_ETL_3]})
+        self.assertFalse(self.client.get("/download_result_status", query_string={"return_token": token}).json["available"])
+        self.assertFalse(self.client.get("/download_result_status", query_string={"return_token": "invalid"}).json["available"])
+        self.set_results()
+        self.assertFalse(self.client.get("/download_result_status", query_string={"return_token": token}).json["available"])
+        self.client.get("/download_result")
+        self.assertEqual(self.render_kwargs()["download_result_token"], "")
+        self.set_results(wifi={"logs.zip": [WIFI_LOG]})
+        self.client.get("/download_result")
+        self.assertEqual(self.render_kwargs()["download_result_token"], "")
+        with self.client.session_transaction() as sess:
+            sess.pop("case_context")
+        self.assertFalse(self.client.get("/download_result_status", query_string={"return_token": token}).json["available"])
 
     def test_coex_bt_hint_skips_wifi_auto_pick(self):
         """A coexisting BT hint marks files_coexist and skips the wifi auto pick.

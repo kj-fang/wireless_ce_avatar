@@ -206,6 +206,26 @@
             background: var(--accent-hover);
             border-color: var(--accent);
         }
+        .sidebar-log-heading {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .sidebar-return-control {
+            display: inline-flex;
+        }
+        #back-to-download-result {
+            flex: none;
+            width: 26px;
+            height: 26px;
+            padding: 0;
+            font-size: 0.9rem;
+            line-height: 1;
+        }
+        #back-to-download-result:disabled {
+            opacity: 0.5;
+            pointer-events: none;
+        }
         .it-quick-btn-clear {
             color: #888;
             border-color: #e0e0e0;

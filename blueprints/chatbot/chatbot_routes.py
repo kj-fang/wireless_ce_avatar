@@ -1880,6 +1880,11 @@ class AgentRoutes:
         data = request.get_json(silent=True) or {}
         etl_path = data.get("etl_path", "").strip()
         carried_issue_time = str(data.get("issue_time") or "").strip()
+        return_token = data.get("return_token", "")
+        if return_token:
+            from blueprints.main.main_routes import _can_return_to_download_result
+            if not _can_return_to_download_result(return_token):
+                return jsonify({"success": False, "error": "Download results are no longer available."}), 409
         if not etl_path:
             return jsonify({"success": False, "error": "etl_path is required"}), 400
 
@@ -1936,7 +1941,7 @@ class AgentRoutes:
             # skip_prime=True: we call prime_with_context explicitly below (after setting log path)
             agent = self._get_or_create_agent(skip_prime=True)
             agent.current_log_path = log_path
-            if self.profile.reset_conversation_on_prepare:
+            if self.profile.reset_conversation_on_prepare or return_token:
                 agent.reset_conversation()      # fresh conversation for a new file
             agent.prime_with_context(**ctx)
 

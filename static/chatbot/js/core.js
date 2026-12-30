@@ -38,8 +38,58 @@
 
     function isChatStreaming() { return __chatStreaming; }
 
+    (function initDownloadResultButton() {
+        const button = document.getElementById('back-to-download-result');
+        if (!button) return;
+        const token = new URLSearchParams(window.location.search).get('return_token');
+        let available = false;
+        let checking = false;
+
+        window.refreshDownloadResultButton = function () {
+            const busy = isChatStreaming() || window.__echoChatBusy || window.ChatbotSnippets?.busy;
+            button.disabled = !available || checking || !!busy;
+            button.title = busy ? 'Back to Download Results (wait for the current response)' :
+                available ? 'Back to Download Results' : 'Back to Download Results (unavailable)';
+            button.parentElement.title = button.title;
+        };
+
+        async function checkAvailability() {
+            if (!token) return false;
+            try {
+                const query = new URLSearchParams({return_token: token});
+                const response = await fetch(`/download_result_status?${query}`, {cache: 'no-store'});
+                available = response.ok && !!(await response.json()).available;
+            } catch (error) {
+                available = false;
+            }
+            window.refreshDownloadResultButton();
+            return available;
+        }
+
+        button.addEventListener('click', async function () {
+            if (button.disabled) return;
+            checking = true;
+            window.refreshDownloadResultButton();
+            const valid = await checkAvailability();
+            checking = false;
+            window.refreshDownloadResultButton();
+            if (!valid) {
+                alert('The download results are no longer available for this analysis.');
+                return;
+            }
+            if (!button.disabled) {
+                const query = new URLSearchParams({return_token: token});
+                window.location.href = `/download_result?${query}`;
+            }
+        });
+        window.addEventListener('focus', checkAvailability);
+        window.addEventListener('pageshow', checkAvailability);
+        checkAvailability();
+    })();
+
     function setSendBtnStopMode() {
         __chatStreaming = true;
+        window.refreshDownloadResultButton?.();
         window.refreshChatRecipientAvailability?.();
         // Before the early return below: a profile with no Send button still
         // has skill cards, and they must go inert too.
@@ -53,6 +103,7 @@
 
     function setSendBtnSendMode() {
         __chatStreaming = false;
+        window.refreshDownloadResultButton?.();
         window.refreshChatRecipientAvailability?.();
         setSkillCardsEnabled(true);
         window.__streamCtl = null;

@@ -118,6 +118,7 @@
         const message = input.value.trim();
         if (!message || window.__echoChatBusy) return;
         window.__echoChatBusy = true;
+        window.refreshDownloadResultButton?.();
         window.refreshChatRecipientAvailability();
         send.disabled = true;
         appendUserMsg(message);
@@ -139,6 +140,7 @@
             if (!input.value) input.value = message;
         } finally {
             window.__echoChatBusy = false;
+            window.refreshDownloadResultButton?.();
             window.refreshChatRecipientAvailability();
             validateUserInput();
             scrollBottom();
